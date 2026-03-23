@@ -16,6 +16,9 @@ const app = express();
 const httpServer = createServer(app);
 const isProd = process.env.NODE_ENV === "production";
 
+// Render runs behind a proxy; required so secure session cookies are accepted.
+if (isProd) app.set("trust proxy", 1);
+
 declare module "http" {
   interface IncomingMessage {
     rawBody: unknown;
