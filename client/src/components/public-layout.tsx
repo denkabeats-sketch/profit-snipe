@@ -3,9 +3,9 @@ import { Button } from "@/components/ui-elements";
 import { Radar, BookOpen, BarChart2, LayoutDashboard } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-// Public tabs: Dashboard links to login (no dashboard access), How to Use & Backtest are previewable
+// Public tabs: Dashboard routes to home and auth guards decide whether to show landing or dashboard.
 const PUBLIC_TABS = [
-  { path: "/login", label: "Dashboard", icon: LayoutDashboard },
+  { path: "/", label: "Dashboard", icon: LayoutDashboard },
   { path: "/guide", label: "How to Use", icon: BookOpen },
   { path: "/backtest-results", label: "Backtest Results", icon: BarChart2 },
 ] as const;
@@ -46,7 +46,10 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
           <nav className="overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none]" aria-label="Main navigation">
             <div className="flex items-center gap-1 w-max pr-1">
               {PUBLIC_TABS.map(({ path, label, icon: Icon }) => {
-                const isActive = location === path || (path === "/guide" && location.startsWith("/guide")) || (path === "/backtest-results" && location.startsWith("/backtest-results"));
+                const isActive =
+                  (path === "/" ? location === "/" : location === path) ||
+                  (path === "/guide" && location.startsWith("/guide")) ||
+                  (path === "/backtest-results" && location.startsWith("/backtest-results"));
                 return (
                   <Link key={path} href={path}>
                     <span
