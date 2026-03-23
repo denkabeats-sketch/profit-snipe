@@ -97,29 +97,29 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
   return (
     <>
       <div className="flex flex-col gap-4 mb-6">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          <Card className="p-5 relative overflow-hidden group">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <Card className="p-3 sm:p-5 relative overflow-hidden group">
             <div className="absolute top-0 right-0 p-4 opacity-20 group-hover:opacity-40 transition-opacity group-hover:scale-110 duration-500">
               <Activity className="w-12 h-12 text-primary" />
             </div>
-            <p className="text-sm font-medium text-muted-foreground">Total Volume</p>
+            <p className="text-xs sm:text-sm font-medium text-muted-foreground">Total Volume</p>
             <div className="mt-2 flex items-baseline gap-2">
-              <h2 className="text-3xl font-display font-bold text-foreground">
+              <h2 className="text-xl sm:text-3xl font-display font-bold text-foreground">
                 {stats.totalVolume.toLocaleString()}
               </h2>
             </div>
           </Card>
 
-          <Card className="p-5 relative overflow-hidden group">
+          <Card className="p-3 sm:p-5 relative overflow-hidden group">
             <div className="absolute top-0 right-0 p-4 opacity-20 group-hover:opacity-40 transition-opacity group-hover:scale-110 duration-500">
               <BarChart2 className="w-12 h-12 text-foreground" />
             </div>
-            <p className="text-sm font-medium text-muted-foreground mb-3">Call / Put Ratio</p>
+            <p className="text-xs sm:text-sm font-medium text-muted-foreground mb-2 sm:mb-3">Call / Put Ratio</p>
             <div className="flex items-end justify-between mb-2">
-              <span className="text-2xl font-display font-bold text-[hsl(var(--success))]">
+              <span className="text-lg sm:text-2xl font-display font-bold text-[hsl(var(--success))]">
                 {stats.callRatio.toFixed(1)}% <span className="text-sm text-muted-foreground font-sans">C</span>
               </span>
-              <span className="text-2xl font-display font-bold text-[hsl(var(--danger))]">
+              <span className="text-lg sm:text-2xl font-display font-bold text-[hsl(var(--danger))]">
                 {(100 - stats.callRatio).toFixed(1)}% <span className="text-sm text-muted-foreground font-sans">P</span>
               </span>
             </div>
@@ -132,7 +132,7 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
           <Card
             data-testid="card-high-gamma-alerts"
             className={cn(
-              "p-5 relative overflow-hidden group cursor-pointer transition-all",
+              "p-3 sm:p-5 relative overflow-hidden group cursor-pointer transition-all",
               stats.highGammaCount > 0
                 ? "hover:border-[hsl(var(--warning))]/60 hover:bg-[hsl(var(--warning))]/5"
                 : "hover:border-border"
@@ -142,9 +142,9 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
             <div className="absolute top-0 right-0 p-4 opacity-20 group-hover:opacity-40 transition-opacity group-hover:scale-110 duration-500">
               <AlertTriangle className="w-12 h-12 text-[hsl(var(--warning))]" />
             </div>
-            <p className="text-sm font-medium text-muted-foreground">High Gamma Alerts</p>
+            <p className="text-xs sm:text-sm font-medium text-muted-foreground">High Gamma Alerts</p>
             <div className="mt-2 flex items-baseline gap-2">
-              <h2 className={cn("text-3xl font-display font-bold", stats.highGammaCount > 0 && "text-[hsl(var(--warning))] text-glow")}>
+              <h2 className={cn("text-xl sm:text-3xl font-display font-bold", stats.highGammaCount > 0 && "text-[hsl(var(--warning))] text-glow")}>
                 {stats.highGammaCount}
               </h2>
               {stats.highGammaCount > 0 && (
@@ -153,27 +153,27 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
             </div>
           </Card>
 
-          <Card className="p-5 relative overflow-hidden group">
+          <Card className="p-3 sm:p-5 relative overflow-hidden group">
             <div className="absolute top-0 right-0 p-4 opacity-20 group-hover:opacity-40 transition-opacity group-hover:scale-110 duration-500">
               <TrendingUp className="w-12 h-12 text-primary" />
             </div>
-            <p className="text-sm font-medium text-muted-foreground">Most Active Symbol</p>
+            <p className="text-xs sm:text-sm font-medium text-muted-foreground">Most Active Symbol</p>
             <div className="mt-2 flex items-baseline gap-3">
-              <h2 className="text-3xl font-display font-bold text-foreground">{stats.mostActiveSymbol}</h2>
-              <span className="text-sm font-mono text-muted-foreground">{stats.mostActiveVolume.toLocaleString()} vol</span>
+              <h2 className="text-xl sm:text-3xl font-display font-bold text-foreground">{stats.mostActiveSymbol}</h2>
+              <span className="text-xs sm:text-sm font-mono text-muted-foreground">{stats.mostActiveVolume.toLocaleString()} vol</span>
             </div>
           </Card>
         </div>
 
-        <Card className="p-4 bg-primary/5 border-primary/20">
-          <div className="flex items-center justify-between">
+        <Card className="p-3 sm:p-4 bg-primary/5 border-primary/20">
+          <div className="flex flex-col gap-2 sm:gap-3">
             <div className="flex items-center gap-2">
               <Zap className="w-4 h-4 text-primary" />
-              <span className="text-sm font-semibold uppercase tracking-wider">30-Min Opening Range Breakouts</span>
+              <span className="text-xs sm:text-sm font-semibold uppercase tracking-wider">30-Min Opening Range Breakouts</span>
             </div>
-            <div className="flex gap-4">
+            <div className="flex gap-2 sm:gap-4 overflow-x-auto">
               {stats.topBreakouts.map((b) => (
-                <div key={b.symbol} className="flex items-center gap-2 px-3 py-1 bg-card rounded-md border border-border">
+                <div key={b.symbol} className="flex items-center gap-2 px-2 sm:px-3 py-1 bg-card rounded-md border border-border whitespace-nowrap">
                   <span className="text-xs font-bold font-mono">{b.symbol}</span>
                   {b.status === "ABOVE" ? (
                     <Badge variant="success" className="gap-1 h-5 text-[10px]"><ArrowUpRight className="w-3 h-3" /> BREAKOUT</Badge>
@@ -190,7 +190,7 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
       </div>
 
       <Dialog open={gammaDialogOpen} onOpenChange={setGammaDialogOpen}>
-        <DialogContent className="max-w-2xl max-h-[80vh] overflow-hidden flex flex-col">
+        <DialogContent className="w-[calc(100vw-1rem)] sm:w-auto max-w-2xl max-h-[90vh] overflow-hidden flex flex-col p-3 sm:p-6">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-[hsl(var(--warning))]">
               <AlertTriangle className="w-5 h-5" />
@@ -204,13 +204,14 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
             </p>
           </DialogHeader>
 
-          <div className="overflow-y-auto flex-1 -mx-6 px-6">
+          <div className="overflow-y-auto flex-1 sm:-mx-6 sm:px-6">
             {highGammaTrades.length === 0 ? (
               <div className="py-12 text-center text-muted-foreground text-sm">
                 No high gamma trades detected yet.
               </div>
             ) : (
-              <table className="w-full text-left border-collapse font-mono text-sm">
+              <div className="overflow-x-auto">
+              <table className="w-full min-w-[680px] text-left border-collapse font-mono text-sm">
                 <thead className="sticky top-0 bg-background z-10">
                   <tr className="border-b border-border/50">
                     <th className="py-2 pr-4 text-xs font-medium text-muted-foreground font-sans">Time</th>
@@ -275,6 +276,7 @@ export function DashboardStats({ trades }: DashboardStatsProps) {
                   })}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         </DialogContent>

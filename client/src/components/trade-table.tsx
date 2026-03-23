@@ -61,18 +61,18 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
   return (
     <Card className="flex flex-col overflow-hidden">
       <div className="overflow-x-auto flex-1">
-        <table className="w-full text-left border-collapse">
+        <table className="w-full min-w-[840px] text-left border-collapse">
           <thead>
             <tr className="border-b border-border/50 bg-muted/20 backdrop-blur-sm">
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans w-10"></th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Time</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Ticker</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Strike</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Premium</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Size</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">OI</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">IV</th>
-              <th className="px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Gamma</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans w-10"></th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Time</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Ticker</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Strike</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Premium</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Size</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">OI</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">IV</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Gamma</th>
             </tr>
           </thead>
           <tbody className="font-mono text-sm divide-y divide-white/5">
@@ -132,7 +132,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                       window.dispatchEvent(new CustomEvent('open-trade-details', { detail: trade }));
                     }}
                   >
-                    <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                    <td className="px-2 sm:px-4 py-3" onClick={(e) => e.stopPropagation()}>
                       {isFirstOccurrence ? (
                         <Button
                           variant="ghost"
@@ -162,10 +162,10 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
+                    <td className="px-2 sm:px-4 py-3 text-muted-foreground whitespace-nowrap">
                       {formatTimeET(trade.timestamp)}
                     </td>
-                    <td className="px-4 py-3 font-bold text-foreground">
+                    <td className="px-2 sm:px-4 py-3 font-bold text-foreground">
                       <div className="flex items-center gap-2">
                         {trade.symbol}
                         {allFive && (
@@ -199,22 +199,22 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                         ))}
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-right font-medium">
+                    <td className="px-2 sm:px-4 py-3 text-right font-medium">
                       ${Number(trade.strikePrice).toFixed(1)}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono">
+                    <td className="px-2 sm:px-4 py-3 text-right font-mono">
                       ${premium.toFixed(2)}
                     </td>
-                    <td className={cn("px-4 py-3 text-right", cBlock && "text-[hsl(var(--warning))] font-bold")}>
+                    <td className={cn("px-2 sm:px-4 py-3 text-right", cBlock && "text-[hsl(var(--warning))] font-bold")}>
                       {volume.toLocaleString()}
                     </td>
-                    <td className="px-4 py-3 text-right text-muted-foreground">
+                    <td className="px-2 sm:px-4 py-3 text-right text-muted-foreground">
                       {oi.toLocaleString()}
                     </td>
-                    <td className="px-4 py-3 text-right text-muted-foreground">
+                    <td className="px-2 sm:px-4 py-3 text-right text-muted-foreground">
                       {(Number(trade.impliedVolatility) * 100).toFixed(1)}%
                     </td>
-                    <td className={cn("px-4 py-3 text-right", cGamma && "text-[hsl(var(--warning))] font-bold")}>
+                    <td className={cn("px-2 sm:px-4 py-3 text-right", cGamma && "text-[hsl(var(--warning))] font-bold")}>
                       {gamma.toFixed(3)}
                     </td>
                   </tr>

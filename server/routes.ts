@@ -2082,10 +2082,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  // Prevent overlapping scanner runs (setInterval does not await async work).
+  let scannerTickRunning = false;
+
   // Scan every 15 seconds — fires only when at least 3/5 filters + quality gates + market
   // sentiment are satisfied simultaneously, and only during market hours.
   setInterval(async () => {
     if (!isMarketOpen()) return;
+    if (scannerTickRunning) return;
+    scannerTickRunning = true;
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       const trade = await generateQualifiedTrade();
@@ -2184,6 +2189,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
+    } finally {
+      scannerTickRunning = false;
     }
   }, 15_000);
 
@@ -2296,8 +2303,39 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (!isMarketOpen()) return;
     await updateRealPriceState();
     try {
-      const open = await storage.getOpenBacktestPositions();
+      let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) return;
+
+      // Self-heal legacy duplicate opens: keep latest per symbol, close older as VOID.
+      const bySymbol = new Map<string, typeof open>();
+      for (const p of open) {
+        if (!bySymbol.has(p.symbol)) bySymbol.set(p.symbol, []);
+        bySymbol.get(p.symbol)!.push(p);
+      }
+      for (const [symbol, positions] of bySymbol.entries()) {
+        if (positions.length <= 1) continue;
+        positions.sort((a, b) => {
+          const at = a.entryTime ? new Date(a.entryTime as unknown as string).getTime() : 0;
+          const bt = b.entryTime ? new Date(b.entryTime as unknown as string).getTime() : 0;
+          return bt - at;
+        });
+        const keeper = positions[0];
+        for (const dup of positions.slice(1)) {
+          const keepPrice = parseFloat(dup.entryPrice as string ?? "0");
+          await storage.updateBacktestPosition(dup.id, {
+            currentPrice: keepPrice.toFixed(2),
+            exitPrice: keepPrice.toFixed(2),
+            exitTime: new Date(),
+            exitReason: "VOID",
+            pnlPct: "0",
+            status: "CLOSED",
+          });
+          console.warn(`🧹 Deduped open position ${symbol}: closed duplicate id=${dup.id}, kept id=${keeper.id}`);
+        }
+      }
+      open = await storage.getOpenBacktestPositions();
+      if (open.length === 0) return;
+
       const prices = await fetchLivePrices();
       const now = new Date();
       const BASE_TARGET = 20;
@@ -2441,6 +2479,37 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const date = todayET();
       let positions = await storage.getBacktestPositionsByDate(date);
       const prices = await fetchLivePrices();
+
+      // Defensive dedupe for display + data integrity: only one OPEN position per symbol.
+      const openBySymbol = new Map<string, typeof positions>();
+      for (const p of positions) {
+        if (p.status !== "OPEN") continue;
+        if (!openBySymbol.has(p.symbol)) openBySymbol.set(p.symbol, []);
+        openBySymbol.get(p.symbol)!.push(p);
+      }
+      for (const [symbol, rows] of openBySymbol.entries()) {
+        if (rows.length <= 1) continue;
+        rows.sort((a, b) => {
+          const at = a.entryTime ? new Date(a.entryTime as unknown as string).getTime() : 0;
+          const bt = b.entryTime ? new Date(b.entryTime as unknown as string).getTime() : 0;
+          return bt - at;
+        });
+        for (const dup of rows.slice(1)) {
+          const keepPrice = parseFloat(dup.entryPrice as string ?? "0");
+          await storage.updateBacktestPosition(dup.id, {
+            currentPrice: keepPrice.toFixed(2),
+            exitPrice: keepPrice.toFixed(2),
+            exitTime: new Date(),
+            exitReason: "VOID",
+            pnlPct: "0",
+            status: "CLOSED",
+          });
+          console.warn(`🧹 Deduped /api/backtest/today duplicate ${symbol}, closed id=${dup.id}`);
+        }
+      }
+      if ([...openBySymbol.values()].some(rows => rows.length > 1)) {
+        positions = await storage.getBacktestPositionsByDate(date);
+      }
 
       // When market is closed, finalize all open positions so today's totals are complete.
       if (!isMarketOpen()) {

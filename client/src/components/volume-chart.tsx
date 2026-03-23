@@ -556,13 +556,13 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       })()}
 
       <Dialog open={isDetailsOpen} onOpenChange={setIsDetailsOpen}>
-        <DialogContent className="max-w-2xl max-h-[92vh] flex flex-col overflow-hidden bg-card border-border shadow-2xl p-0">
-          <DialogHeader className="px-6 pt-4 pb-3 border-b border-border/50 shrink-0">
+        <DialogContent className="w-[calc(100vw-1rem)] sm:w-auto max-w-2xl max-h-[95vh] sm:max-h-[92vh] flex flex-col overflow-hidden bg-card border-border shadow-2xl p-0">
+          <DialogHeader className="px-3 sm:px-6 pt-3 sm:pt-4 pb-3 border-b border-border/50 shrink-0">
             <div className="flex items-center justify-between">
               <Badge className="text-xs px-2.5 py-0.5 bg-primary/20 text-primary border-primary/30 uppercase tracking-widest font-bold">
                 {highlightedTrade?.symbol} Alert
               </Badge>
-              <div className="flex gap-2">
+              <div className="hidden sm:flex gap-2">
                 <Badge variant="outline" className="font-mono text-xs">
                   IV: {(Number(highlightedTrade?.impliedVolatility) * 100).toFixed(1)}%
                 </Badge>
@@ -571,12 +571,12 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 </Badge>
               </div>
             </div>
-            <DialogTitle className="text-2xl font-display font-bold pt-2 flex items-center gap-3">
+            <DialogTitle className="text-lg sm:text-2xl font-display font-bold pt-2 flex items-center gap-2 sm:gap-3">
               <span className={highlightedTrade?.optionType === "CALL" ? "text-[hsl(var(--success))]" : "text-[hsl(var(--danger))]"}>
                 {highlightedTrade?.optionType}
               </span>
               ${Number(highlightedTrade?.strikePrice).toFixed(2)}
-              <span className="text-sm font-normal text-muted-foreground ml-1">
+              <span className="hidden sm:inline text-sm font-normal text-muted-foreground ml-1">
                 exp{" "}
                 <span className="text-foreground font-bold">
                   {(() => {
@@ -593,9 +593,9 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             </DialogTitle>
           </DialogHeader>
 
-          <div className="overflow-y-auto flex-1 px-6 pb-4">
+          <div className="overflow-y-auto flex-1 px-3 sm:px-6 pb-4">
 
-          <div className="grid grid-cols-3 gap-3 py-2">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 py-2">
             <div className="space-y-1">
               <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Rel. Volume</p>
               <p className="text-lg font-mono font-bold leading-none">
@@ -703,7 +703,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     {passCount}/5 PASSED
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                   {conditions.map(c => (
                     <div
                       key={c.key}
