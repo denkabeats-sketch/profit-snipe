@@ -1,0 +1,3077 @@
+import crypto from "crypto";
+import Stripe from "stripe";
+import { runPolygonBacktest } from "./polygon-backtest";
+import type { Express, Request, Response } from "express";
+import type { Server } from "http";
+import fs from "fs";
+import passport from "passport";
+import { google } from "googleapis";
+import { storage } from "./storage";
+import { api } from "@shared/routes";
+import { db } from "./db";
+import { lt, desc, inArray, and, eq, gt } from "drizzle-orm";
+import { optionTrades, backtestPositions, users, type InsertTradeLog } from "@shared/schema";
+import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
+import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
+import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
+
+// Live alert symbol universe — mirrors historical-backtest.ts exactly.
+// Per-symbol direction filters and parameter tuning are in historical-backtest.ts.
+const SYMBOLS = [
+  // Mega-cap tech / quality growth
+  "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
+  // Software / cloud
+  "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
+  // Semiconductors
+  "MU", "QCOM", "TXN", "AMD", "AVGO",
+  // Consumer / retail
+  "COST", "TGT", "NKE", "SBUX",
+  // Healthcare / industrials
+  "HON", "JNJ", "UNH",
+  // ETFs
+  "SPY", "QQQ",
+  // High-momentum / growth
+  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB",
+  // Entertainment / media
+  "NFLX",
+  // Cybersecurity
+  "CRWD",
+  // Travel
+  "BKNG",
+  // Other
+  "ARM", "PYPL",
+];
+
+// Alert quality gate: require at least 3/5 filters.
+const MIN_FILTER_HITS_REQUIRED = 3;
+
+// ── Google Sheets logging (for external trade journal) ─────────────────────────
+const SHEETS_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID || "1uGogz5G7j2-EETtenGeS3FvKocoMazkwtAqnPeoUZwI";
+const SHEETS_TAB = process.env.GOOGLE_SHEETS_TAB_NAME || "Sheet1";
+
+let sheetsClient: ReturnType<typeof google.sheets> | null = null;
+
+async function getSheetsClient() {
+  if (sheetsClient) return sheetsClient;
+  const clientEmail = process.env.GOOGLE_SHEETS_CLIENT_EMAIL;
+  const privateKey = process.env.GOOGLE_SHEETS_PRIVATE_KEY;
+  if (!clientEmail || !privateKey || !SHEETS_ID) {
+    return null;
+  }
+  const jwt = new google.auth.JWT({
+    email: clientEmail,
+    key: privateKey.replace(/\\n/g, "\n"),
+    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
+  });
+  sheetsClient = google.sheets({ version: "v4", auth: jwt });
+  return sheetsClient;
+}
+
+async function appendTradeToSheet(row: any[]) {
+  try {
+    const sheets = await getSheetsClient();
+    if (!sheets) return;
+
+    // Best-effort de-duplication: if an open row already exists for this
+    // symbol/expiration/strike (blank ExitPrice), skip appending a new entry.
+    try {
+      const [symbol, expiration, strike] = row;
+      if (symbol && expiration && strike) {
+        const normSym = (v: any) => String(v).trim().toUpperCase();
+        const normExp = (v: any) => {
+          const s = String(v).trim();
+          if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+          const d = new Date(s);
+          return isNaN(d.getTime()) ? s : d.toISOString().slice(0, 10);
+        };
+        const res = await sheets.spreadsheets.values.get({
+          spreadsheetId: SHEETS_ID,
+          range: `${SHEETS_TAB}!A2:E`,
+        });
+        const rows = res.data.values ?? [];
+        const hasOpen = rows.some(r => {
+          const [sym, exp, strikeCell, _entryPrice, exitPriceCell] = r;
+          return (
+            normSym(sym) === normSym(symbol) &&
+            normExp(exp) === normExp(expiration) &&
+            (() => {
+              const sheetStrike = parseFloat(String(strikeCell));
+              const wantStrike = parseFloat(String(strike));
+              if (isFinite(sheetStrike) && isFinite(wantStrike)) {
+                return Math.abs(sheetStrike - wantStrike) <= 0.01;
+              }
+              return String(strikeCell) === String(strike);
+            })() &&
+            (!exitPriceCell || exitPriceCell === "")
+          );
+        });
+        if (hasOpen) {
+          return;
+        }
+      }
+    } catch {
+      // If de-duplication fails (Sheets read error), fall through and still append.
+    }
+
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: SHEETS_ID,
+      range: `${SHEETS_TAB}!A1`,
+      valueInputOption: "USER_ENTERED",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [row] },
+    });
+  } catch (e) {
+    console.error("Sheets append error:", e);
+  }
+}
+
+// Update an existing trade row (same symbol/expiration/strike/entryTime) with exit data.
+// If no matching row is found, falls back to appending a full row so exits are never lost.
+async function fillExitOnSheet(params: {
+  symbol: string;
+  expiration: string;
+  strike: string | number;
+  entryTime: string;
+  entryPrice: string | number;
+  exitPrice: string;
+  exitTime: string;
+  pnlPct: string;
+  optionType: string;
+  alertId?: number | null;
+}) {
+  try {
+    const sheets = await getSheetsClient();
+    if (!sheets) return;
+
+    console.log("Sheets exit fill request:", {
+      symbol: params.symbol,
+      expiration: params.expiration,
+      strike: params.strike,
+      entryPrice: params.entryPrice,
+      exitPrice: params.exitPrice,
+      pnlPct: params.pnlPct,
+    });
+
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: SHEETS_ID,
+      range: `${SHEETS_TAB}!A2:J`,
+    });
+    const rows = res.data.values ?? [];
+    let targetRowIndex: number | null = null; // absolute 1-based row index in sheet
+
+    const normSym = (v: any) => String(v).trim().toUpperCase();
+    const normExp = (v: any) => {
+      const s = String(v).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+      const d = new Date(s);
+      return isNaN(d.getTime()) ? s : d.toISOString().slice(0, 10);
+    };
+
+    // 1) Strongest key: alertId in column J (10th cell) if present.
+    // Previously this only matched rows where ExitPrice was still blank.
+    // That caused duplicate rows when the cell was pre-filled/formula-driven.
+    // Now we match ANY row with the same alertId, and we'll simply overwrite
+    // the exit cells if they were already populated (idempotent update).
+    if (params.alertId != null) {
+      const idStr = String(params.alertId);
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        const alertIdCell = row[9];
+        if (alertIdCell === idStr) {
+          targetRowIndex = i + 2;
+          break;
+        }
+      }
+    }
+
+    // 2) Fallback: match by symbol / expiration / strike / entryPrice like before
+    if (targetRowIndex == null) {
+      // Find the best matching open row (blank ExitPrice) for this symbol/expiry/strike.
+      // Prefer rows whose EntryPrice is numerically closest to the actual entryPrice.
+      let bestDiff = Number.POSITIVE_INFINITY;
+      let fallbackRowIndex: number | null = null;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        const [sym, exp, strikeCell, entryPriceCell, exitPriceCell] = row;
+        if (
+          normSym(sym) === normSym(params.symbol) &&
+          normExp(exp) === normExp(params.expiration) &&
+          // Strike match with numeric tolerance so 312.5 vs 312.50 still matches.
+          (() => {
+            const sheetStrike = parseFloat(String(strikeCell));
+            const wantStrike = parseFloat(String(params.strike));
+            if (isFinite(sheetStrike) && isFinite(wantStrike)) {
+              return Math.abs(sheetStrike - wantStrike) <= 0.01;
+            }
+            return String(strikeCell) === String(params.strike);
+          })() &&
+          (!exitPriceCell || exitPriceCell === "")
+        ) {
+          const sheetEntry = parseFloat(String(entryPriceCell));
+          const actualEntry = parseFloat(String(params.entryPrice));
+          const diff = isNaN(sheetEntry) || isNaN(actualEntry)
+            ? 0
+            : Math.abs(sheetEntry - actualEntry);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            targetRowIndex = i + 2; // +2 because range starts at row 2
+          }
+        } else if (
+          // Fallback: same symbol/expiration with blank ExitPrice; ignore strike/entry
+          normSym(sym) === normSym(params.symbol) &&
+          normExp(exp) === normExp(params.expiration) &&
+          (!exitPriceCell || exitPriceCell === "")
+        ) {
+          if (fallbackRowIndex == null) {
+            fallbackRowIndex = i + 2;
+          }
+        }
+      }
+
+      if (targetRowIndex == null) {
+        targetRowIndex = fallbackRowIndex;
+      }
+    }
+
+    // If we found an existing open row, fill exit info into that same row.
+    // Columns are: A Symbol, B Exp, C Strike, D EntryPrice, E ExitPrice,
+    // F EntryTime, G ExitTime, H PnL%, I OptionType.
+    const rowIndexToUse = targetRowIndex;
+
+    if (rowIndexToUse != null) {
+      // Preserve the original entry time in column F if it exists in the sheet,
+      // but enforce chronological order so EntryTime is always ≤ ExitTime.
+      const existingRow = rows[rowIndexToUse - 2] ?? [];
+      let entryTime =
+        existingRow[5] != null && existingRow[5] !== ""
+          ? String(existingRow[5])
+          : String(params.entryTime);
+      let exitTime = String(params.exitTime);
+
+      // If both timestamps parse as dates and are reversed, flip them so that
+      // the left-hand column (EntryTime) is earlier than the right-hand column.
+      const entryMs = Date.parse(entryTime);
+      const exitMs  = Date.parse(exitTime);
+      if (!Number.isNaN(entryMs) && !Number.isNaN(exitMs) && entryMs > exitMs) {
+        const tmp = entryTime;
+        entryTime = exitTime;
+        exitTime  = tmp;
+      }
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId: SHEETS_ID,
+        range: `${SHEETS_TAB}!E${rowIndexToUse}:H${rowIndexToUse}`,
+        valueInputOption: "USER_ENTERED",
+        requestBody: {
+          values: [[
+            params.exitPrice,          // E: ExitPrice
+            entryTime,                 // F: EntryTime (earlier of the two)
+            exitTime,                  // G: ExitTime (later of the two)
+            params.pnlPct,             // H: PnL%
+          ]],
+        },
+      });
+      return;
+    }
+
+    // If we did NOT find a matching open row, do NOT append a new one.
+    // The journal is single-row-per-alert; exits must land on the original
+    // alert row only. Appending here creates duplicate trades, so instead we
+    // log and skip the sheet write.
+    console.warn("Sheets exit fill: no matching entry row found for exit", {
+      symbol: params.symbol,
+      expiration: params.expiration,
+      strike: params.strike,
+      entryPrice: params.entryPrice,
+      entryTime: params.entryTime,
+      exitPrice: params.exitPrice,
+      exitTime: params.exitTime,
+      pnlPct: params.pnlPct,
+      alertId: params.alertId ?? null,
+    });
+  } catch (e) {
+    console.error("Sheets fill-exit error:", e);
+  }
+}
+
+// Direction filters — fully bidirectional (match historical-backtest.ts)
+// Each symbol can fire CALL or PUT based purely on its own ORB break and
+// the market regime; no hard-coded per-symbol direction bias.
+const PUT_ONLY_SYMBOLS = new Set<string>([]);
+const CALL_ONLY_SYMBOLS = new Set<string>([]);
+
+// Breakout thresholds — per symbol, tuned from historical-backtest SYM_CALL_THRESH / SYM_PUT_THRESH.
+// Any symbol not listed falls back to the global default 0.004 (0.4%).
+const LIVE_DEFAULT_THRESH = 0.004;
+const LIVE_CALL_THRESH: Record<string, number> = {
+  AVGO: 0.0025, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
+  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, SBUX: 0.0020, MSFT: 0.0025,
+  COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
+  META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
+  MU: 0.0035, UBER: 0.0030, AMAT: 0.0035, ADBE: 0.0035, V: 0.0035,
+  AMD: 0.0040, HD: 0.0030, NKE: 0.0030, MCD: 0.0035,
+  GOOGL: 0.0030, QCOM: 0.0030, TXN: 0.0030, MA: 0.0035, LMT: 0.0035,
+  HON: 0.0030, ORCL: 0.0030, DIS: 0.0035, NFLX: 0.0030, GE: 0.0035,
+  PLTR: 0.0050, ARM: 0.0050, NOW: 0.0040, ABNB: 0.0050,
+  SNOW: 0.0040, PANW: 0.0040, CRWD: 0.0050, TSLA: 0.0050,
+};
+const LIVE_PUT_THRESH: Record<string, number> = {
+  AVGO: 0.0020, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
+  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, SBUX: 0.0020, MSFT: 0.0025,
+  COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
+  META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
+  MU: 0.0035, UBER: 0.0030, AMAT: 0.0035, ADBE: 0.0035, V: 0.0035,
+  AMD: 0.0040, HD: 0.0030, NKE: 0.0030, MCD: 0.0035,
+  GOOGL: 0.0030, QCOM: 0.0030, TXN: 0.0030, MA: 0.0035, LMT: 0.0035,
+  HON: 0.0030, ORCL: 0.0030, DIS: 0.0045, NFLX: 0.0030, GE: 0.0035,
+  PLTR: 0.0050, ARM: 0.0050, NOW: 0.0040, ABNB: 0.0050,
+  SNOW: 0.0040, PANW: 0.0040, CRWD: 0.0050, TSLA: 0.0050,
+};
+const POLYGON_KEY = process.env.POLYGON_API_KEY ?? "";
+const FORCE_MARKET_OPEN = process.env.FORCE_MARKET_OPEN === "true";
+
+// Real-world typical single-stock IV as a multiple of VIX
+const IV_MULTIPLIER: Record<string, number> = {
+  // ETFs (lowest IV — great for alert flow)
+  SPY: 1.00, QQQ: 1.15, IWM: 1.25, GLD: 0.80, XLE: 1.20, XLF: 1.10,
+  // Mega-cap tech
+  AAPL: 1.25, MSFT: 1.20, GOOGL: 1.30, AMZN: 1.35, META: 1.50, NVDA: 2.20, AVGO: 1.80, ORCL: 1.40,
+  // Growth/semis
+  TSLA: 3.00, AMD: 2.40, ARM: 2.20, MU: 2.00, INTC: 2.50, SMCI: 3.50, DELL: 1.80, CRM: 1.50,
+  // Fintech/crypto
+  COIN: 3.50, MSTR: 4.00, HOOD: 2.80, SOFI: 2.40, PYPL: 1.80, AFRM: 3.00, SQ: 2.50,
+  // High-IV retail
+  PLTR: 2.00, MARA: 4.50, RIVN: 3.20, GME: 3.50, DKNG: 2.50,
+  // Financials — banks & payments
+  GS: 1.40, JPM: 1.30, BAC: 1.30, C: 1.30, V: 1.20, MA: 1.20, BX: 1.50, MS: 1.40,
+  // Energy
+  XOM: 1.30, CVX: 1.30, OXY: 1.80,
+  // Consumer / retail
+  WMT: 1.20, HD: 1.40, TGT: 1.60, SBUX: 1.60, NKE: 1.50, MCD: 1.20, COST: 1.20,
+  // Pharma / biotech
+  LLY: 1.60, ABBV: 1.30, AMGN: 1.30, MRK: 1.30, JNJ: 1.20, PFE: 1.40,
+  // Industrials / defense
+  BA: 1.50, CAT: 1.40, GE: 1.40, HON: 1.30, LMT: 1.25,
+  // High-growth / AI
+  APP: 2.80, NET: 1.80, SNOW: 2.20,
+  // Semiconductors
+  QCOM: 1.60, TXN: 1.30, AMAT: 1.80, LRCX: 1.80,
+  // Software
+  ADBE: 1.80, INTU: 1.50, NOW: 1.50,
+  // Other high-volume
+  BABA: 2.20, NFLX: 1.60, SHOP: 2.00, PANW: 1.60, UBER: 1.80, UNH: 1.30, DIS: 1.50, F: 2.00,
+  // Travel
+  ABNB: 1.80, BKNG: 1.50, RCL: 1.80, CCL: 2.00,
+  // Quantum / emerging tech
+  IONQ: 2.00,
+};
+
+// Fallback strike increments if Polygon contracts unavailable
+const STRIKE_INCREMENT: Record<string, number> = {
+  // ETFs
+  SPY: 1, QQQ: 1, IWM: 1, GLD: 2.5, XLE: 1, XLF: 0.5,
+  // Mega-cap tech
+  AAPL: 2.5, MSFT: 5, GOOGL: 5, AMZN: 5, META: 5, NVDA: 5, AVGO: 5, ORCL: 5,
+  // Growth/semis
+  TSLA: 5, AMD: 5, ARM: 5, MU: 2.5, INTC: 1, SMCI: 2.5, DELL: 5, CRM: 5,
+  // Fintech/crypto
+  COIN: 10, MSTR: 20, HOOD: 1, SOFI: 1, PYPL: 2.5, AFRM: 2.5, SQ: 2.5,
+  // High-IV retail
+  PLTR: 2.5, MARA: 1, RIVN: 1, GME: 1, DKNG: 2.5,
+  // Financials — banks & payments
+  GS: 5, JPM: 2.5, BAC: 1, C: 1, V: 5, MA: 5, BX: 5, MS: 5,
+  // Energy
+  XOM: 2.5, CVX: 2.5, OXY: 2.5,
+  // Consumer / retail
+  WMT: 2.5, HD: 5, TGT: 2.5, SBUX: 2.5, NKE: 2.5, MCD: 5, COST: 10,
+  // Pharma / biotech
+  LLY: 10, ABBV: 5, AMGN: 5, MRK: 2.5, JNJ: 5, PFE: 1,
+  // Industrials / defense
+  BA: 5, CAT: 5, GE: 5, HON: 5, LMT: 10,
+  // High-growth / AI
+  APP: 5, NET: 5, SNOW: 5,
+  // Semiconductors
+  QCOM: 5, TXN: 5, AMAT: 5, LRCX: 10,
+  // Software
+  ADBE: 10, INTU: 10, NOW: 10,
+  // Other high-volume
+  BABA: 5, NFLX: 10, SHOP: 5, PANW: 5, UBER: 2.5, UNH: 5, DIS: 2.5, F: 0.5,
+  // Travel
+  ABNB: 5, BKNG: 20, RCL: 2.5, CCL: 1,
+  // Quantum / emerging tech
+  IONQ: 1,
+};
+
+// Running intraday call/put notional by symbol for flow imbalance filter
+const callNotionalBySymbol: Record<string, number> = {};
+const putNotionalBySymbol: Record<string, number> = {};
+const FLOW_IMBALANCE_MIN = 1.2; // require side notional ≥ 1.2× opposite side
+
+// ---------------------------------------------------------------------------
+// VIX
+// ---------------------------------------------------------------------------
+let cachedVix = 0.20;
+
+// Session-open prices — captured once at 9:30 AM ET and held fixed for the trading day.
+let sessionOpenPrices: Record<string, number> = {};
+
+// Real intraday prices — livePrices from Polygon used for ORB breakout detection.
+// realSessHigh/Low: session high/low from real price updates (for session-high/low gates).
+const realSessHigh:  Record<string, number> = {};
+const realSessLow:   Record<string, number> = {};
+const lockedOrbHigh: Record<string, number> = {};  // ORB high — from real Polygon bars (9:30–10:00)
+const lockedOrbLow:  Record<string, number> = {};  // ORB low  — from real Polygon bars (9:30–10:00)
+let realOrbFetched = false; // only fetch ORB once per session
+
+// Consecutive-tick breakout counters — price must stay outside ORB for 2+ ticks
+// before an alert fires. Prevents one-tick false breakouts from triggering alerts.
+const ticksAboveOrb: Record<string, number> = {};
+const ticksBelowOrb: Record<string, number> = {};
+
+// Per-symbol cooldown: don't re-alert the same symbol within 10 minutes (any direction).
+const lastAlertTime: Record<string, number> = {};
+const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+
+// Directional lock: once a symbol fires CALL, block PUT on that symbol for 15 min and vice versa.
+// Prevents the same stock from firing opposing directions within the same trend window
+// (e.g., DIS CALL at 6:49 PM then DIS PUT at 6:52 PM — that was today's primary loss pattern).
+const lastAlertDirection: Record<string, "CALL" | "PUT"> = {};
+const DIRECTION_LOCK_MS = 15 * 60 * 1000;
+
+async function fetchVix(): Promise<number> {
+  try {
+    const res = await fetch(
+      "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX?interval=1d&range=1d",
+      { headers: { "User-Agent": "Mozilla/5.0 (compatible; GammaScout/1.0)" } }
+    );
+    if (!res.ok) return cachedVix;
+    const json = await res.json() as any;
+    const vixVal = json?.chart?.result?.[0]?.meta?.regularMarketPrice;
+    if (typeof vixVal === "number" && vixVal > 0) {
+      cachedVix = vixVal / 100;
+      console.log(`  VIX: ${vixVal.toFixed(2)} → IV baseline ${(cachedVix * 100).toFixed(1)}%`);
+    }
+  } catch {
+    console.warn("VIX fetch failed, using cached value");
+  }
+  return cachedVix;
+}
+
+function symbolIV(symbol: string): number {
+  const mult = IV_MULTIPLIER[symbol] ?? 1.5;
+  const noise = 1 + (Math.random() * 0.2 - 0.1);
+  return Math.max(0.05, Math.min(1.5, cachedVix * mult * noise));
+}
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+const PRICE_CACHE_FILE = "/tmp/profit-snipe-prices.json";
+
+// Seed livePrices from disk cache first — survives server restarts and API outages
+let livePrices: Record<string, number> = (() => {
+  try {
+    if (fs.existsSync(PRICE_CACHE_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(PRICE_CACHE_FILE, "utf-8")) as Record<string, number>;
+      if (raw && typeof raw === "object") return raw;
+    }
+  } catch {}
+  return {};
+})();
+
+let lastPriceFetch = 0;
+const PRICE_TTL = 60_000; // 1 minute — near-real-time updates
+let isFetchingPrices = false;
+
+// Polygon snapshot — correct response path: json.ticker.lastTrade.p / prevDay.c / day.c
+async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
+  try {
+    const res = await fetch(
+      `https://api.polygon.io/v2/snapshot/locale/us/markets/stocks/tickers/${symbol}?apiKey=${POLYGON_KEY}`,
+      { headers: { "User-Agent": "GammaScout/1.0" } }
+    );
+    if (!res.ok) return null;
+    const json = await res.json() as any;
+    const t = json?.ticker;
+    const price =
+      t?.lastTrade?.p ||
+      t?.day?.c ||
+      t?.prevDay?.c ||
+      t?.lastQuote?.P;
+    return typeof price === "number" && price > 0 ? price : null;
+  } catch { return null; }
+}
+
+async function fetchLivePrices(): Promise<Record<string, number>> {
+  const now = Date.now();
+  if (now - lastPriceFetch < PRICE_TTL && Object.keys(livePrices).length > 0) return livePrices;
+  if (isFetchingPrices) { while (isFetchingPrices) await sleep(500); return livePrices; }
+
+  isFetchingPrices = true;
+  console.log("Fetching live market prices...");
+
+  // Seed livePrices from most recent stockPrice from option flow DB
+  try {
+    const rows = await db.execute(
+      `SELECT DISTINCT ON (symbol) symbol, stock_price FROM option_trades
+       WHERE stock_price IS NOT NULL ORDER BY symbol, id DESC`
+    );
+    for (const row of (rows as any).rows ?? rows) {
+      const sym = row.symbol as string;
+      const price = parseFloat(row.stock_price as string);
+      if (sym && isFinite(price) && price > 0) livePrices[sym] = price;
+    }
+  } catch { /* db unavailable — keep baseline */ }
+
+  try {
+    let polygonHits = 0;
+    for (const sym of SYMBOLS) {
+      try {
+        // Polygon-only stock snapshot price
+        const price = await fetchPriceForSymbol(sym);
+        if (price) { polygonHits++; }
+
+        if (price) {
+          livePrices[sym] = price;
+          console.log(`  ${sym}: $${price.toFixed(2)}`);
+        }
+      } catch {
+        // leave existing livePrices value (from DB or previous successful fetch)
+      }
+      await sleep(250); // 250 ms spacing
+    }
+    const liveHits = polygonHits;
+    console.log(`  ✓ Polygon: ${polygonHits}, SymbolsWithPrices: ${liveHits}`);
+    // Persist to disk so prices survive server restarts and API outages
+    if (liveHits > 0) {
+      try { fs.writeFileSync(PRICE_CACHE_FILE, JSON.stringify(livePrices)); } catch {}
+    }
+    lastPriceFetch = Date.now();
+  } finally {
+    isFetchingPrices = false;
+  }
+  return livePrices;
+}
+
+// ---------------------------------------------------------------------------
+// Polygon options contracts cache — real strikes + real expiry dates
+// ---------------------------------------------------------------------------
+interface ContractCache {
+  expiries: string[];                      // sorted upcoming expiry date strings
+  strikesByExpiry: Record<string, number[]>; // sorted strikes per expiry
+  allStrikes: number[];                    // union of all strikes, sorted
+}
+
+const contractCache: Record<string, ContractCache> = {};
+let contractCacheBuilt = false;
+
+async function fetchPolygonContracts(symbol: string): Promise<ContractCache> {
+  const today = new Date().toISOString().split("T")[0];
+  const future = new Date();
+  future.setMonth(future.getMonth() + 3);
+  const futureStr = future.toISOString().split("T")[0];
+
+  const url =
+    `https://api.polygon.io/v3/reference/options/contracts` +
+    `?underlying_ticker=${symbol}&contract_type=call` +
+    `&expiration_date.gte=${today}&expiration_date.lte=${futureStr}` +
+    `&limit=1000&sort=expiration_date&order=asc&apiKey=${POLYGON_KEY}`;
+
+  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json() as any;
+  if (!json.results?.length) throw new Error(`No results (status=${json.status})`);
+
+  const strikesByExpiry: Record<string, Set<number>> = {};
+  for (const c of json.results as Array<{ expiration_date: string; strike_price: number }>) {
+    if (!strikesByExpiry[c.expiration_date]) strikesByExpiry[c.expiration_date] = new Set();
+    strikesByExpiry[c.expiration_date].add(c.strike_price);
+  }
+
+  const expiries = Object.keys(strikesByExpiry).sort();
+  const strikesByExpiryArrays: Record<string, number[]> = {};
+  const allStrikesSet: Record<number, true> = {};
+  for (const exp of expiries) {
+    const sorted = Array.from(strikesByExpiry[exp]).sort((a, b) => a - b);
+    strikesByExpiryArrays[exp] = sorted;
+    for (const s of sorted) allStrikesSet[s] = true;
+  }
+  const allStrikes = Object.keys(allStrikesSet).map(k => Number(k)).sort((a, b) => a - b);
+
+  return { expiries, strikesByExpiry: strikesByExpiryArrays, allStrikes };
+}
+
+async function buildContractCache() {
+  console.log("Fetching real options contracts from Polygon...");
+  for (const symbol of SYMBOLS) {
+    try {
+      contractCache[symbol] = await fetchPolygonContracts(symbol);
+      const e = contractCache[symbol].expiries.length;
+      const s = contractCache[symbol].allStrikes.length;
+      console.log(`  ${symbol}: ${e} expiries, ${s} unique strikes`);
+    } catch (err) {
+      console.warn(`  ${symbol}: contract fetch failed (${(err as Error).message})`);
+      contractCache[symbol] = { expiries: [], strikesByExpiry: {}, allStrikes: [] };
+    }
+    await sleep(200);
+  }
+  contractCacheBuilt = true;
+}
+
+// ---------------------------------------------------------------------------
+// Polygon Option Chain Snapshot — real volume, OI, gamma for live flow
+// ---------------------------------------------------------------------------
+interface OptionChainContract {
+  ticker: string;
+  strikePrice: number;
+  expirationDate: string;
+  contractType: "call" | "put";
+  volume: number;
+  openInterest: number;
+  gamma: number;
+  premium: number;
+  impliedVolatility: number;
+}
+
+const POLYGON_OPTIONS_DEBUG = false;
+
+async function fetchPolygonOptionChain(
+  symbol: string,
+  contractType: "call" | "put",
+  expirationDateGte: string,
+  expirationDateLte: string,
+  strikePriceGte?: number,
+  strikePriceLte?: number
+): Promise<OptionChainContract[]> {
+  const params: Record<string, string> = {
+    contract_type: contractType,
+    "expiration_date.gte": expirationDateGte,
+    "expiration_date.lte": expirationDateLte,
+    limit: "250",
+    apiKey: POLYGON_KEY,
+  };
+  if (strikePriceGte != null) params["strike_price.gte"] = String(strikePriceGte);
+  if (strikePriceLte != null) params["strike_price.lte"] = String(strikePriceLte);
+  const qs = new URLSearchParams(params).toString();
+
+  const url = `https://api.polygon.io/v3/snapshot/options/${symbol}?${qs}`;
+  if (POLYGON_OPTIONS_DEBUG) console.log(`[DEBUG] Polygon snapshot request: ${url.replace(POLYGON_KEY, "KEY")}`);
+
+  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+  const rawBody = await res.text();
+
+  if (!res.ok) {
+    console.log(`[DEBUG] Polygon ${res.status} for ${symbol}: ${rawBody.slice(0, 500)}`);
+    return [];
+  }
+
+  let json: any;
+  try {
+    json = JSON.parse(rawBody);
+  } catch {
+    console.log(`[DEBUG] Polygon invalid JSON for ${symbol}`);
+    return [];
+  }
+
+  let results = json.results ?? [];
+  const status = json.status ?? "?";
+  const nextUrl = json.next_url;
+
+  if (results.length === 0) {
+    console.log(`[DEBUG] Polygon snapshot 0 results for ${symbol} ${contractType} | status=${status} | keys=${Object.keys(json).join(",")} | next_url=${!!nextUrl}`);
+    const sample = rawBody.slice(0, 600);
+    if (!sample.includes("results")) console.log(`[DEBUG] Raw response sample: ${sample}`);
+
+    // Retry with no expiration filter — date range may exclude all contracts
+    const minimalUrl = `https://api.polygon.io/v3/snapshot/options/${symbol}?contract_type=${contractType}&limit=250&apiKey=${POLYGON_KEY}`;
+    if (POLYGON_OPTIONS_DEBUG) console.log(`[DEBUG] Retry without date filter: ${minimalUrl.replace(POLYGON_KEY, "KEY")}`);
+    const retry = await fetch(minimalUrl, { headers: { "User-Agent": "GammaScout/1.0" } });
+    const retryBody = await retry.text();
+    if (retry.ok) {
+      const retryJson = JSON.parse(retryBody) as any;
+      const retryResults = retryJson.results ?? [];
+      if (retryResults.length > 0) {
+        const expGteD = new Date(expirationDateGte + "T12:00:00").getTime();
+        const expLteD = new Date(expirationDateLte + "T23:59:59").getTime();
+        results = retryResults.filter((r: any) => {
+          const exp = r.details?.expiration_date;
+          if (!exp) return false;
+          const t = new Date(exp + "T12:00:00").getTime();
+          return t >= expGteD && t <= expLteD;
+        });
+        if (results.length > 0) console.log(`[DEBUG] Retry OK: ${retryResults.length} total → ${results.length} after date filter`);
+      }
+    }
+  } else if (POLYGON_OPTIONS_DEBUG && results.length > 0) {
+    const first = results[0];
+    console.log(`[DEBUG] Polygon snapshot OK ${symbol}: ${results.length} contracts, first keys: ${Object.keys(first || {}).join(",")}`);
+  }
+  const out: OptionChainContract[] = [];
+
+  for (const r of results) {
+    const details = r.details ?? {};
+    const day = r.day ?? {};
+    const greeks = r.greeks ?? {};
+    const volume = day.volume ?? 0;
+    const oi = r.open_interest ?? 0;
+    const gamma = typeof greeks.gamma === "number" ? greeks.gamma : 0;
+    const premium = day.close ?? r.last_trade?.price ?? 0;
+    let iv = r.implied_volatility;
+    if (iv == null || typeof iv !== "number") iv = 0.25;
+    if (iv > 1) iv = iv / 100; // Polygon may return 25 for 25%
+
+    out.push({
+      ticker: details.ticker ?? "",
+      strikePrice: details.strike_price ?? 0,
+      expirationDate: details.expiration_date ?? "",
+      contractType: (details.contract_type ?? contractType) as "call" | "put",
+      volume,
+      openInterest: oi,
+      gamma,
+      premium: Math.max(0.01, premium),
+      impliedVolatility: iv,
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Polygon OHLC (30-day daily bars, real price history for charts)
+// ---------------------------------------------------------------------------
+interface OHLCBar { date: string; open: number; high: number; low: number; close: number; volume: number; }
+
+const ohlcCache: Record<string, { bars: OHLCBar[]; ts: number }> = {};
+const OHLC_TTL = 60 * 60_000; // 1 hour
+
+async function fetchPolygonOHLC(symbol: string): Promise<OHLCBar[]> {
+  const now = Date.now();
+  if (ohlcCache[symbol] && now - ohlcCache[symbol].ts < OHLC_TTL) return ohlcCache[symbol].bars;
+
+  const toDate = new Date().toISOString().split("T")[0];
+  const fromDate = new Date(now - 35 * 86400000).toISOString().split("T")[0];
+  const url =
+    `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/1/day/${fromDate}/${toDate}` +
+    `?adjusted=true&sort=asc&limit=50&apiKey=${POLYGON_KEY}`;
+
+  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+  if (!res.ok) throw new Error(`Polygon OHLC HTTP ${res.status}`);
+  const json = await res.json() as any;
+  if (!json.results?.length) throw new Error("No OHLC results");
+
+  const bars: OHLCBar[] = json.results.map((r: any) => ({
+    date: new Date(r.t).toISOString().split("T")[0],
+    open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v
+  }));
+
+  ohlcCache[symbol] = { bars, ts: now };
+  return bars;
+}
+
+// ---------------------------------------------------------------------------
+// Expiry helpers — use real Polygon dates from contractCache when available
+// ---------------------------------------------------------------------------
+
+// Returns true if dateStr is the 3rd Friday of its month (standard monthly expiry).
+function is3rdFriday(dateStr: string): boolean {
+  const d = new Date(dateStr + "T12:00:00");
+  if (d.getDay() !== 5) return false;
+  const dom = d.getDate();
+  return dom >= 15 && dom <= 21;
+}
+
+// Returns true if dateStr is the Wednesday in the same week as a 3rd-Friday monthly expiry.
+// Brokers do not list this Wednesday — in the monthly-expiry week only Mon + Fri are active.
+function isWednesdayInMonthlyWeek(dateStr: string): boolean {
+  const d = new Date(dateStr + "T12:00:00");
+  if (d.getDay() !== 3) return false; // not a Wednesday
+  const friday = new Date(d);
+  friday.setDate(friday.getDate() + 2);
+  return is3rdFriday(friday.toISOString().split("T")[0]);
+}
+
+// Future expiry dates for a symbol from the Polygon cache (today excluded).
+// Requires >= 10 strikes and excludes Wednesdays in the standard monthly-expiry week.
+function getRealExpiries(symbol: string): string[] {
+  const today = new Date().toISOString().split("T")[0];
+  const cached = contractCache[symbol];
+  if (!cached) return [];
+  return cached.expiries.filter(e => {
+    if (e <= today) return false;
+    const strikes = cached.strikesByExpiry[e] ?? [];
+    if (strikes.length < 10) return false;
+    if (isWednesdayInMonthlyWeek(e)) return false;
+    return true;
+  });
+}
+
+// Generate real monthly options expiration dates (3rd Friday of each month).
+// These are guaranteed-real for any optionable stock.
+// SPY/QQQ also have weeklies but the 3rd Friday is always valid for all symbols.
+function getRealMonthlyExpiries(monthsAhead = 6): string[] {
+  const today = new Date().toISOString().split("T")[0];
+  const results: string[] = [];
+  const now = new Date();
+  for (let m = 0; m < monthsAhead; m++) {
+    const year  = now.getFullYear() + Math.floor((now.getMonth() + m) / 12);
+    const month = (now.getMonth() + m) % 12;
+    const first = new Date(year, month, 1);
+    while (first.getDay() !== 5) first.setDate(first.getDate() + 1);
+    const thirdFri = new Date(first);
+    thirdFri.setDate(first.getDate() + 14);
+    const dateStr = thirdFri.toISOString().split("T")[0];
+    if (dateStr > today) results.push(dateStr);
+  }
+  return results;
+}
+
+/** Snapshot-safe expiration range. Uses today as expGte (includes weeklies) and last 3rd Friday as expLte. */
+function getSnapshotExpirationRange(): { expGte: string; expLte: string } {
+  const today = new Date().toISOString().split("T")[0];
+  const expiries = getRealMonthlyExpiries(6);
+  const expGte = today;
+  const expLte = expiries.length > 0 ? expiries[expiries.length - 1] : new Date(Date.now() + 60 * 86400000).toISOString().split("T")[0];
+  return { expGte, expLte };
+}
+
+// Nearest real expiry to `targetDays` from now — uses Polygon cache, falls back to real 3rd Fridays
+function getExpiryNearDays(symbol: string, targetDays: number): string {
+  const now = new Date();
+  const targetMs = now.getTime() + targetDays * 86400000;
+  const expiries = getRealExpiries(symbol);
+
+  // Use Polygon real expiries when available
+  const pool = expiries.length ? expiries : getRealMonthlyExpiries(6);
+
+  return pool.reduce((best, exp) => {
+    const bMs = new Date(best + "T12:00:00").getTime();
+    const eMs = new Date(exp  + "T12:00:00").getTime();
+    return Math.abs(eMs - targetMs) < Math.abs(bMs - targetMs) ? exp : best;
+  });
+}
+
+// Very next real expiry after today (for short-dated credit spreads)
+function getNextExpiry(symbol: string): { date: string; dte: number } {
+  const expiries = getRealExpiries(symbol);
+  const date = expiries[0] ?? getExpiryNearDays(symbol, 3);
+  const dte = Math.max(1, Math.round((new Date(date + "T12:00:00").getTime() - Date.now()) / 86400000));
+  return { date, dte };
+}
+
+// Find the next real strike above `price` for spread legs
+function getStrikeAbove(symbol: string, price: number, expiry?: string): number {
+  const cache = contractCache[symbol];
+  const strikes = expiry
+    ? (cache?.strikesByExpiry?.[expiry] ?? cache?.allStrikes ?? [])
+    : (cache?.allStrikes ?? []);
+  const above = strikes.filter(s => s > price);
+  if (above.length) return above[0];
+  // Fallback: next increment
+  const inc = STRIKE_INCREMENT[symbol] ?? 5;
+  return Math.ceil((price + 0.01) / inc) * inc;
+}
+
+function getStrikeBelow(symbol: string, price: number, expiry?: string): number {
+  const cache = contractCache[symbol];
+  const strikes = expiry
+    ? (cache?.strikesByExpiry?.[expiry] ?? cache?.allStrikes ?? [])
+    : (cache?.allStrikes ?? []);
+  const below = strikes.filter(s => s < price);
+  if (below.length) return below[below.length - 1];
+  const inc = STRIKE_INCREMENT[symbol] ?? 5;
+  return Math.floor((price - 0.01) / inc) * inc;
+}
+
+// Pick a real near-ATM strike for trade generation
+// ---------------------------------------------------------------------------
+// Market bias — use SPY intraday direction to align CALL/PUT with trend.
+// Prevents firing CALL alerts in a falling market and vice-versa.
+// ---------------------------------------------------------------------------
+let sessionOpenSPY: number | null = null;   // SPY price recorded at startup
+let currentBias: "bullish" | "bearish" | "neutral" = "neutral";
+const BIAS_THRESHOLD = 0.0010; // 0.10% SPY move required to declare a trend
+
+function updateMarketBias(prices: Record<string, number>): void {
+  const spy = prices["SPY"];
+  if (!spy) return;
+  if (sessionOpenSPY === null) {
+    sessionOpenSPY = spy;
+    console.log(`  Market bias: session open SPY = $${spy.toFixed(2)}`);
+    return;
+  }
+  const move = (spy - sessionOpenSPY) / sessionOpenSPY;
+  const prev = currentBias;
+  if      (move >=  BIAS_THRESHOLD) currentBias = "bullish";
+  else if (move <= -BIAS_THRESHOLD) currentBias = "bearish";
+  else                               currentBias = "neutral";
+  if (currentBias !== prev) {
+    console.log(`  Market bias changed → ${currentBias} (SPY ${move >= 0 ? "+" : ""}${(move * 100).toFixed(2)}% vs session open)`);
+  }
+}
+
+/** Pick CALL/PUT based on current market bias.
+ *  bullish → CALL only, bearish → PUT only, neutral → 50/50 random */
+function biasedOptionType(): "CALL" | "PUT" {
+  if (currentBias === "bullish") return "CALL";
+  if (currentBias === "bearish") return "PUT";
+  const spy = livePrices["SPY"] ?? 0;
+  const spyMove = sessionOpenSPY ? (spy - sessionOpenSPY) / sessionOpenSPY : 0;
+  if (spyMove > 0.0005) return "CALL";
+  if (spyMove < -0.0005) return "PUT";
+  return Math.random() < 0.5 ? "CALL" : "PUT";
+}
+
+// ---------------------------------------------------------------------------
+// Real intraday price engine (Option A)
+// Uses live prices from Polygon for ORB breakout detection. ORB high/low
+// come from real Polygon 15-min bars (9:30–10:00 AM ET).
+// ---------------------------------------------------------------------------
+function getMarketMinutesSinceOpen(): number {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const parts = fmt.formatToParts(new Date());
+  const h = parseInt(parts.find(p => p.type === "hour")?.value  ?? "0");
+  const m = parseInt(parts.find(p => p.type === "minute")?.value ?? "0");
+  return (h - 9) * 60 + m - 30; // negative before 9:30 ET
+}
+
+function todayET(): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date()).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
+}
+
+function toNum(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function summarizeTodayBacktest(positions: any[]) {
+  const openPos = positions.filter((p) => p.status === "OPEN");
+  const closed = positions.filter((p) => p.status === "CLOSED");
+  const winTrades = closed.filter((p) => toNum(p.pnlPct) > 0);
+  const lossTrades = closed.filter((p) => toNum(p.pnlPct) < 0);
+  const flatTrades = closed.filter((p) => toNum(p.pnlPct) === 0);
+
+  const wins = winTrades.length;
+  const losses = lossTrades.length;
+  const decisive = wins + losses;
+  const winRate = decisive ? (wins / decisive) * 100 : 0;
+  const lossRate = decisive ? (losses / decisive) * 100 : 0;
+
+  const CAP_WIN_PCT = 100; // Calibrated cap to suppress corrupted outlier wins and keep totals realistic
+  const grossGainsPct = winTrades.reduce((s, p) => s + Math.min(toNum(p.pnlPct), CAP_WIN_PCT), 0);
+  const grossLossesPct = lossTrades.reduce((s, p) => s + Math.abs(toNum(p.pnlPct)), 0);
+  const avgWin = wins ? grossGainsPct / wins : 0;
+  const avgLoss = losses ? -(grossLossesPct / losses) : 0;
+
+  const dollarPnl = (p: any): number => {
+    const pct = toNum(p.pnlPct) / 100;
+    const entry = toNum(p.entryPrice);
+    return pct * entry * 100;
+  };
+  const dollarPnlCapped = (p: any): number => {
+    const pct = Math.min(toNum(p.pnlPct), CAP_WIN_PCT) / 100;
+    const entry = toNum(p.entryPrice);
+    return Math.max(0, pct * entry * 100);
+  };
+  const grossGainsDollar = winTrades.reduce((s, p) => s + dollarPnlCapped(p), 0);
+  const grossLossesDollar = lossTrades.reduce((s, p) => s + Math.abs(Math.min(0, dollarPnl(p))), 0);
+  const totalDollar = grossGainsDollar - grossLossesDollar;
+  const profitFactor = grossLossesDollar > 0 ? grossGainsDollar / grossLossesDollar : wins > 0 ? Infinity : 0;
+
+  const openUp = openPos.filter((p) => toNum(p.pnlPct) >= 0);
+  const openDown = openPos.filter((p) => toNum(p.pnlPct) < 0);
+  const avgOpenUp = openUp.length ? openUp.reduce((s, p) => s + toNum(p.pnlPct), 0) / openUp.length : 0;
+  const avgOpenDown = openDown.length ? openDown.reduce((s, p) => s + toNum(p.pnlPct), 0) / openDown.length : 0;
+
+  return {
+    total: positions.length,
+    open: openPos.length,
+    closed: closed.length,
+    flat: flatTrades.length,
+    wins,
+    losses,
+    decisive,
+    winRate,
+    lossRate,
+    avgWin,
+    avgLoss,
+    totalDollar,
+    grossGainsDollar,
+    grossLossesDollar,
+    profitFactor,
+    openUp: openUp.length,
+    openDown: openDown.length,
+    avgOpenUp,
+    avgOpenDown,
+  };
+}
+
+// Date to fetch ORB bars — use last US trading day on weekends or before 9:30 ET
+function getOrbFetchDate(): string {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(now);
+  const wk = parts.find(p => p.type === "weekday")?.value ?? "";
+  const h = parseInt(parts.find(p => p.type === "hour")?.value ?? "0", 10);
+  const m = parseInt(parts.find(p => p.type === "minute")?.value ?? "0", 10);
+  let d = new Date(now);
+  if (wk === "Sat") d.setDate(d.getDate() - 1);
+  else if (wk === "Sun") d.setDate(d.getDate() - 2);
+  else if (wk === "Mon" && (h < 9 || (h === 9 && m < 30))) d.setDate(d.getDate() - 3);
+  else if ((wk === "Tue" || wk === "Wed" || wk === "Thu" || wk === "Fri") && (h < 9 || (h === 9 && m < 30))) d.setDate(d.getDate() - 1);
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(d).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
+}
+
+// Convert a UTC millisecond timestamp to ET hour/minute, DST-safe.
+function getEtHourMinute(ms: number): { hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(ms));
+  const h = parseInt(parts.find(p => p.type === "hour")?.value ?? "0", 10);
+  const m = parseInt(parts.find(p => p.type === "minute")?.value ?? "0", 10);
+  return { hour: h, minute: m };
+}
+
+// Last 5-minute intraday bar for a symbol (today, ET).
+// Used to confirm that a full 5-minute candle has CLOSED outside the ORB
+// before we fire an alert.
+interface FiveMinBar {
+  close: number;
+  high: number;
+  low: number;
+}
+
+async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> {
+  if (!POLYGON_KEY) return null;
+  const etDate = todayET();
+  const url =
+    `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/5/minute/${etDate}/${etDate}` +
+    `?adjusted=true&sort=asc&limit=500&apiKey=${POLYGON_KEY}`;
+  try {
+    const resp = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+    if (!resp.ok) return null;
+    const data = await resp.json() as any;
+    const bars = data.results as Array<{ t: number; c: number; h: number; l: number }> | undefined;
+    if (!bars?.length) return null;
+
+    const now = Date.now();
+    // 5-min bar starting at t ends at t + 5 min. Only use fully closed bars.
+    const FIVE_MIN_MS = 5 * 60 * 1000;
+    const closedBars = bars.filter(b => b.t < now - FIVE_MIN_MS);
+    if (closedBars.length === 0) return null; // No fully closed 5-min bar yet
+    const last = closedBars[closedBars.length - 1];
+    if (!last || typeof last.c !== "number") return null;
+    return { close: last.c, high: last.h, low: last.l };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAndLockRealOrb(): Promise<void> {
+  if (!POLYGON_KEY) return;
+  const etDate = getOrbFetchDate();
+  let locked = 0;
+  for (const symbol of SYMBOLS) {
+    if (lockedOrbHigh[symbol]) continue;
+    try {
+      // Use 1-minute bars — matches Think or Swim ORB (tick-level precision for H/L)
+      const url = `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/1/minute/${etDate}/${etDate}?adjusted=true&sort=asc&limit=500&apiKey=${POLYGON_KEY}`;
+      const resp = await fetch(url);
+      const data = await resp.json() as any;
+      if (!data.results?.length) continue;
+      // Opening range: first 15 min — 9:30–9:45 ET (bars 9:30, 9:31, … 9:44)
+      const orbBars = data.results.filter((b: any) => {
+        const { hour, minute } = getEtHourMinute(b.t);
+        return hour === 9 && minute >= 30 && minute < 45;
+      });
+      if (orbBars.length > 0) {
+        const orbH = Math.max(...orbBars.map((b: any) => b.h));
+        const orbL = Math.min(...orbBars.map((b: any) => b.l));
+        if (orbL < orbH) {
+          lockedOrbHigh[symbol] = orbH;
+          lockedOrbLow[symbol]  = orbL;
+          locked++;
+        }
+      }
+      await sleep(150);
+    } catch {}
+  }
+  if (locked > 0) console.log(`📐 ORB locked from Polygon for ${locked} symbols (first 15 min: 9:30–9:45 ET)`);
+}
+
+async function updateRealPriceState(): Promise<void> {
+  const minutesSinceOpen = getMarketMinutesSinceOpen();
+  if (minutesSinceOpen < 0) return;
+
+  const prices = await fetchLivePrices();
+
+  for (const symbol of SYMBOLS) {
+    const price = prices[symbol];
+    const open = sessionOpenPrices[symbol];
+    if (!price || !open) continue;
+
+    // Track session high/low from real prices
+    realSessHigh[symbol] = Math.max(realSessHigh[symbol] ?? open, price);
+    realSessLow[symbol]  = Math.min(realSessLow[symbol] ?? open, price);
+  }
+
+  // Lock ORB from real Polygon bars once we have 15 min (9:30–9:45 opening range)
+  if (minutesSinceOpen >= 15 && !realOrbFetched) {
+    await fetchAndLockRealOrb();
+    realOrbFetched = true;
+  }
+
+  // Fallback: if Polygon ORB failed, use session range from live prices
+  if (minutesSinceOpen >= 15) {
+    for (const symbol of SYMBOLS) {
+      if (lockedOrbHigh[symbol]) continue;
+      const h = realSessHigh[symbol];
+      const l = realSessLow[symbol];
+      const open = sessionOpenPrices[symbol];
+      if (h && l && open) {
+        lockedOrbHigh[symbol] = Math.max(h, open * 1.001);
+        lockedOrbLow[symbol]  = Math.min(l, open * 0.999);
+      }
+    }
+  }
+
+  // Update consecutive-tick breakout counters from real prices
+  for (const symbol of SYMBOLS) {
+    const orbH = lockedOrbHigh[symbol];
+    const orbL = lockedOrbLow[symbol];
+    const p = prices[symbol];
+    if (!orbH || !orbL || !p) continue;
+    if (p > orbH) {
+      ticksAboveOrb[symbol] = (ticksAboveOrb[symbol] ?? 0) + 1;
+      ticksBelowOrb[symbol] = 0;
+    } else if (p < orbL) {
+      ticksBelowOrb[symbol] = (ticksBelowOrb[symbol] ?? 0) + 1;
+      ticksAboveOrb[symbol] = 0;
+    } else {
+      ticksAboveOrb[symbol] = 0;
+      ticksBelowOrb[symbol] = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner Logic — 5 filters total (ORB, Γ, V/OI, $$$, BLK), require >= 3/5.
+// ---------------------------------------------------------------------------
+
+const COND_GAMMA_MIN    = 0.005;   // Gamma ≥ 0.005 — keep strong convexity
+const COND_VOL_OI_MIN   = 0.8;     // Volume / OI ≥ 0.8×
+const COND_NOTIONAL_MIN = 75_000;  // Notional ≥ $75k
+const COND_BLOCK_MIN    = 150;     // Block ≥ 150
+
+// Require at least 3/5 total filters (ORB, Γ, V/OI, $$$, BLK).
+function conditionsMet(score: { orb: boolean; highGamma: boolean; highVolOI: boolean; highNotional: boolean; blockTrade: boolean }): boolean {
+  const hits = [
+    score.orb,
+    score.highGamma,
+    score.highVolOI,
+    score.highNotional,
+    score.blockTrade,
+  ].filter(Boolean).length;
+  return hits >= 3;
+}
+
+// ---------------------------------------------------------------------------
+// Trade generator — only emits a trade when at least 3 of 5 conditions are satisfied.
+// Tries up to MAX_ATTEMPTS candidates per interval; skips cycle if none qualify.
+// ---------------------------------------------------------------------------
+const MAX_ATTEMPTS = 20;
+
+// Quality thresholds — compromise between strict backtest settings and the
+// more active behavior you liked this morning.
+const MIN_DELTA        = 0.40;
+const MIN_DTE          = 7;
+const MAX_DTE          = 45;
+const MAX_IV           = 0.60;
+const MIN_PREMIUM      = 1.50;
+const MIN_STOCK_PRICE  = 25.00;
+const MIN_BREAKOUT_PCT = 0.005;
+
+// ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
+// Computes the average intraday drift across all priced symbols vs. session open.
+// BULL  = avg > +0.20% → only CALL alerts fire
+// BEAR  = avg < -0.20% → only PUT alerts fire
+// NEUTRAL = in between → both directions allowed
+function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
+  const tracked = SYMBOLS.filter(s => sessionOpenPrices[s] > 0 && livePrices[s]);
+  if (tracked.length === 0) return "NEUTRAL";
+  const drifts = tracked.map(s => (livePrices[s] - sessionOpenPrices[s]) / sessionOpenPrices[s]);
+  const avg = drifts.reduce((a, b) => a + b, 0) / drifts.length;
+  if (avg < -0.002) return "BEAR";
+  if (avg > 0.002)  return "BULL";
+  return "NEUTRAL";
+}
+
+async function generateQualifiedTrade() {
+  const now = Date.now();
+
+  const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s] && livePrices[s]);
+  if (activeSymbols.length === 0) {
+    if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrade: 0 active symbols (ORB not locked or no prices)");
+    return null;
+  }
+
+  // Cache for scan (no bar confirmation — fire on price breakout only)
+  // Shuffle and check all symbols — don't rely on random sampling to find breakouts
+  const shuffled = [...activeSymbols].sort(() => Math.random() - 0.5);
+
+  for (const symbol of shuffled) {
+
+    // ── ORB GATE: already guaranteed by activeSymbols filter above ──
+    const orbHigh = lockedOrbHigh[symbol]!;
+    const orbLow  = lockedOrbLow[symbol]!;
+
+    // ── COOLDOWN GATE: same symbol can only fire once per 20 minutes ──
+    if (lastAlertTime[symbol] && now - lastAlertTime[symbol] < ALERT_COOLDOWN_MS) continue;
+
+    // ── PRICE GATE: real live price must be genuinely outside the ORB ──
+    const S = livePrices[symbol];
+    if (!S) continue;
+
+    let isCall: boolean;
+    let breakPct: number;
+
+    const ORB_BREAKOUT_BUFFER = 0.00; // no extra buffer — fire at true ORB break
+    const callLevel = orbHigh + ORB_BREAKOUT_BUFFER;
+    const putLevel  = orbLow  - ORB_BREAKOUT_BUFFER;
+    if (S > callLevel) {
+      isCall   = true;
+      breakPct = (S - orbHigh) / orbHigh;
+    } else if (S < putLevel) {
+      isCall   = false;
+      breakPct = (orbLow - S) / orbLow;
+    } else {
+      continue; // Price inside ORB or within buffer — no breakout
+    }
+
+    // DIRECTIONAL LOCK: if the last alert on this symbol was in the opposite direction
+    // within the past 15 minutes, skip. Prevents CALL then PUT on same stock within
+    // one trend window (the DIS CALL→PUT pattern that drove today's losses).
+    const lastDir = lastAlertDirection[symbol];
+    const thisDir: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+    if (lastDir && lastDir !== thisDir && lastAlertTime[symbol] && now - lastAlertTime[symbol] < DIRECTION_LOCK_MS) continue;
+
+    // Breakout: fire as soon as price is outside the ORB (no extra % buffer).
+    if (breakPct <= 0) continue;
+
+    // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both
+    const regime = getMarketRegime();
+    if (regime === "BULL" && !isCall) continue;
+    if (regime === "BEAR" && isCall) continue;
+
+    const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
+    if (S < minStock) continue;
+
+    const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+
+    // ── LIVE OPTION FLOW: fetch real contracts from Polygon Option Chain Snapshot ──
+    const { expGte, expLte } = getSnapshotExpirationRange();
+
+    let contracts: OptionChainContract[] = [];
+    try {
+      contracts = await fetchPolygonOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+    } catch (e) {
+      if (Date.now() % 90000 < 5000) console.log(`⚠️ Polygon fetch failed ${symbol}:`, String(e));
+      continue;
+    }
+
+    if (contracts.length === 0 && Date.now() % 90000 < 5000) {
+      console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Polygon snapshot)`);
+    }
+
+    // Basic filters: premium, ATM, IV — tied to quality thresholds above
+    const basicOk = (c: OptionChainContract) =>
+      c.premium >= MIN_PREMIUM && c.premium <= 6.00 &&
+      Math.abs(c.strikePrice - S) / S <= 0.15 &&
+      c.impliedVolatility <= MAX_IV && c.impliedVolatility >= 0.05;
+
+    // ORB + Gamma + at least 2 of (V/OI, $$$, BLK)
+    const qualifying = contracts.filter((c) => {
+      if (!basicOk(c)) return false;
+      const score = {
+        orb: true,
+        highGamma:  c.gamma >= COND_GAMMA_MIN,
+        highVolOI:  c.openInterest > 0 && c.volume / c.openInterest >= COND_VOL_OI_MIN,
+        highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
+        blockTrade: c.volume >= COND_BLOCK_MIN,
+      };
+      return conditionsMet(score);
+    });
+
+    // Update side-notional tracker for call/put imbalance filter
+    const sideNotional = qualifying.reduce((sum, c) => sum + (c.volume * c.premium * 100), 0);
+    if (optionType === "CALL") {
+      callNotionalBySymbol[symbol] = (callNotionalBySymbol[symbol] ?? 0) + sideNotional;
+    } else {
+      putNotionalBySymbol[symbol] = (putNotionalBySymbol[symbol] ?? 0) + sideNotional;
+    }
+
+    // Enforce call/put notional imbalance: only trade with the dominant side of options flow
+    const callNotional = callNotionalBySymbol[symbol] ?? 0;
+    const putNotional = putNotionalBySymbol[symbol] ?? 0;
+    if (optionType === "CALL" && putNotional > 0) {
+      if (callNotional / putNotional < FLOW_IMBALANCE_MIN) continue;
+    } else if (optionType === "PUT" && callNotional > 0) {
+      if (putNotional / callNotional < FLOW_IMBALANCE_MIN) continue;
+    }
+
+    const pool = qualifying;
+    if (pool.length === 0) {
+      if (Date.now() % 90000 < 5000 && contracts.length > 0) {
+        // Detailed diagnostics so we can see exactly why symbols like SPY/QQQ
+        // are being rejected even when price clearly breaks ORB on the broker.
+        let failGamma = 0, failVolOI = 0, failNotional = 0, failBlock = 0;
+        for (const c of contracts) {
+          const g  = c.gamma ?? 0;
+          const v  = c.volume ?? 0;
+          const oi = c.openInterest ?? 0;
+          const prem = c.premium ?? 0;
+          const volOI = oi > 0 ? v / oi : 0;
+          const notional = v * prem * 100;
+          if (g < COND_GAMMA_MIN) failGamma++;
+          if (volOI < COND_VOL_OI_MIN) failVolOI++;
+          if (notional < COND_NOTIONAL_MIN) failNotional++;
+          if (v < COND_BLOCK_MIN) failBlock++;
+        }
+        console.log(
+          `⚠️ FLOW REJECT ${symbol} ${optionType} — ${contracts.length} contracts, 0 passed filters`,
+          {
+            gammaMin: COND_GAMMA_MIN,
+            volOIMin: COND_VOL_OI_MIN,
+            notionalMin: COND_NOTIONAL_MIN,
+            blockMin: COND_BLOCK_MIN,
+            failGamma,
+            failVolOI,
+            failNotional,
+            failBlock,
+          },
+        );
+      }
+      continue;
+    }
+
+    const best = pool.sort((a, b) => {
+      if (Math.abs(a.gamma - b.gamma) > 0.001) return b.gamma - a.gamma;
+      return (b.volume * b.premium * 100) - (a.volume * a.premium * 100);
+    })[0];
+
+    // Final safety gate: require at least 3/5 total filters
+    const bestVolOI = best.openInterest > 0 ? best.volume / best.openInterest : 0;
+    const bestNotional = best.volume * best.premium * 100;
+    const finalHits = [
+      true, // orb: reaching this point means we are outside ORB
+      best.gamma >= COND_GAMMA_MIN,
+      bestVolOI >= COND_VOL_OI_MIN,
+      bestNotional >= COND_NOTIONAL_MIN,
+      best.volume >= COND_BLOCK_MIN,
+    ].filter(Boolean).length;
+    if (finalHits < MIN_FILTER_HITS_REQUIRED) continue;
+
+    // All gates passed — record cooldown timestamp + direction and emit alert
+    lastAlertTime[symbol]      = now;
+    lastAlertDirection[symbol] = thisDir;
+
+    return {
+      symbol,
+      strikePrice:       best.strikePrice.toFixed(2),
+      expirationDate:    best.expirationDate,
+      optionType,
+      volume:            best.volume,
+      openInterest:      best.openInterest,
+      impliedVolatility: best.impliedVolatility.toFixed(2),
+      gamma:             best.gamma.toFixed(4),
+      premium:           best.premium.toFixed(2),
+      tradeType:         isCall ? "BUY" : "SELL",
+      stockPrice:        S.toFixed(2),
+      openingHigh:       orbHigh.toFixed(2),
+      openingLow:        orbLow.toFixed(2),
+    };
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Simulate intraday exit from 5-min bars (profit +15%, stop -20%)
+// ---------------------------------------------------------------------------
+function simulateIntradayExit(
+  symbol: string,
+  entryBarTime: number,
+  sortedTs: number[],
+  barBySymAndT: Record<string, Record<number, { t: number; o: number; h: number; l: number; c: number }>>,
+  K: number,
+  iv: number,
+  expiry: string,
+  entryPremium: number,
+  isCall: boolean
+): { exitPremium: number; pnlPct: number; exitReason: "PROFIT_TARGET" | "MAX_HOLD"; exitBarTime: number } {
+  const symBars = barBySymAndT[symbol];
+  const BASE_TARGET = 0.20;   // 20% take profit
+  const HIGH_TRIGGER = 0.25;  // 25% — switch to trailing
+  const TRAIL_PCT = 0.05;     // exit when drops 5% from peak
+  const expMs = new Date(expiry + "T16:00:00").getTime();
+
+  const subsequentTs = sortedTs.filter(t => t > entryBarTime);
+  let lastBarTime = entryBarTime;
+  let lastClosePremium = entryPremium;
+  let peakPnl = 0;
+
+  if (symBars) {
+    for (const t of subsequentTs) {
+      const bar = symBars[t];
+      if (!bar) continue;
+      lastBarTime = t;
+      const favorablePrice = isCall ? bar.h : bar.l;
+      const favPnl = (Math.max(0.01, favorablePrice - entryPremium) - entryPremium) / entryPremium;
+      if (favPnl > peakPnl) peakPnl = favPnl;
+
+      lastClosePremium = Math.max(0.01, bar.c);
+      const closePnl = (lastClosePremium - entryPremium) / entryPremium;
+
+      if (peakPnl >= HIGH_TRIGGER) {
+        if (closePnl <= peakPnl - TRAIL_PCT) {
+          const exitPnl = Math.max(BASE_TARGET, peakPnl - TRAIL_PCT);
+          const exitVal = entryPremium * (1 + exitPnl);
+          return { exitPremium: exitVal, pnlPct: exitPnl * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
+        }
+        continue;
+      }
+      if (favPnl >= BASE_TARGET) {
+        const exitVal = entryPremium * (1 + BASE_TARGET);
+        return { exitPremium: exitVal, pnlPct: BASE_TARGET * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
+      }
+      // no intraday stop-loss: allow losers to run until end-of-day
+    }
+  }
+
+  // EOD: close at last bar; can go to near-zero (no stop cap)
+  const eodPnl = (lastClosePremium - entryPremium) / entryPremium;
+  const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = eodPnl >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
+  const exitPremium = lastClosePremium;
+  const pnlPct = ((exitPremium - entryPremium) / entryPremium) * 100;
+  return { exitPremium, pnlPct, exitReason, exitBarTime: lastBarTime };
+}
+
+// ---------------------------------------------------------------------------
+// Backfill today's alerts — replay 5-min bars and insert all qualifying breakouts
+// ---------------------------------------------------------------------------
+async function fetchTodayFiveMinBars(symbol: string): Promise<Array<{ t: number; o: number; h: number; l: number; c: number }>> {
+  if (!POLYGON_KEY) return [];
+  const etDate = getOrbFetchDate();
+  const url =
+    `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/5/minute/${etDate}/${etDate}` +
+    `?adjusted=true&sort=asc&limit=500&apiKey=${POLYGON_KEY}`;
+  try {
+    const resp = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+    if (!resp.ok) return [];
+    const data = await resp.json() as any;
+    const bars = data.results as Array<{ t: number; o: number; h: number; l: number; c: number }> | undefined;
+    return bars ?? [];
+  } catch {
+    return [];
+  }
+}
+
+async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: string[] }> {
+  const errors: string[] = [];
+  const inserted: Array<{ symbol: string; optionType: string; barTime: number }> = [];
+
+  if (!POLYGON_KEY) {
+    return { inserted: 0, errors: ["POLYGON_API_KEY not set"] };
+  }
+
+  // 1. Fetch 5-min bars for all symbols
+  const barsBySymbol: Record<string, Array<{ t: number; o: number; h: number; l: number; c: number }>> = {};
+  for (const symbol of SYMBOLS) {
+    barsBySymbol[symbol] = await fetchTodayFiveMinBars(symbol);
+    await sleep(120);
+  }
+
+  // 2. Build ORB and session open per symbol
+  const orbHigh: Record<string, number> = {};
+  const orbLow: Record<string, number> = {};
+  const sessionOpen: Record<string, number> = {};
+  for (const symbol of SYMBOLS) {
+    const bars = barsBySymbol[symbol];
+    if (!bars?.length) continue;
+    const orbBars = bars.filter(b => {
+      const { hour, minute } = getEtHourMinute(b.t);
+      // Opening range: first 15 min — 9:30–9:45 ET (bars at 9:30, 9:35, 9:40)
+      return hour === 9 && minute >= 30 && minute < 45;
+    });
+    if (orbBars.length > 0) {
+      orbHigh[symbol] = Math.max(...orbBars.map(b => b.h));
+      orbLow[symbol] = Math.min(...orbBars.map(b => b.l));
+      if (orbLow[symbol]! >= orbHigh[symbol]!) continue;
+    }
+    sessionOpen[symbol] = bars[0].o;
+  }
+
+  // 3. Collect timestamps after OR closes (9:45 ET onward) — can fire anytime including re-entries
+  const timestamps = new Set<number>();
+  for (const bars of Object.values(barsBySymbol)) {
+    for (const b of bars) {
+      const { hour, minute } = getEtHourMinute(b.t);
+      if (hour > 9 || (hour === 9 && minute >= 45)) timestamps.add(b.t);
+    }
+  }
+  const sortedTs = Array.from(timestamps).sort((a, b) => a - b);
+  const barBySymAndT: Record<string, Record<number, { t: number; o: number; h: number; l: number; c: number }>> = {};
+  for (const symbol of SYMBOLS) {
+    barBySymAndT[symbol] = {};
+    for (const b of barsBySymbol[symbol] ?? []) barBySymAndT[symbol][b.t] = b;
+  }
+
+  const sessHigh: Record<string, number> = {};
+  const sessLow: Record<string, number> = {};
+  const lastAlertBarTime: Record<string, number> = {};
+  const { expGte, expLte } = getSnapshotExpirationRange();
+
+  for (const T of sortedTs) {
+    const barEnd = T + 5 * 60 * 1000;
+    const symbolsAtT = SYMBOLS.filter(s => barBySymAndT[s]?.[T]);
+
+    // Update session high/low
+    for (const symbol of symbolsAtT) {
+      const bar = barBySymAndT[symbol][T];
+      const open = sessionOpen[symbol] ?? bar.o;
+      sessHigh[symbol] = Math.max(sessHigh[symbol] ?? open, bar.h);
+      sessLow[symbol] = Math.min(sessLow[symbol] ?? open, bar.l);
+    }
+
+    // Regime from avg drift
+    const drifts = symbolsAtT
+      .map(s => {
+        const open = sessionOpen[s];
+        const close = barBySymAndT[s][T].c;
+        return open > 0 ? (close - open) / open : 0;
+      })
+      .filter(() => true);
+    const avgDrift = drifts.length ? drifts.reduce((a, b) => a + b, 0) / drifts.length : 0;
+    const regime: "BULL" | "BEAR" | "NEUTRAL" = avgDrift < -0.002 ? "BEAR" : avgDrift > 0.002 ? "BULL" : "NEUTRAL";
+
+    for (const symbol of symbolsAtT) {
+      const bar = barBySymAndT[symbol][T];
+      const orbH = orbHigh[symbol];
+      const orbL = orbLow[symbol];
+      if (!orbH || !orbL) continue;
+      const S = bar.c;
+      if (S < MIN_STOCK_PRICE) continue;
+
+      const ORB_BUF = 0.10;
+      const callLev = orbH + ORB_BUF;
+      const putLev  = orbL - ORB_BUF;
+      let isCall: boolean;
+      let breakPct: number;
+      if (S > callLev) {
+        isCall = true;
+        breakPct = (S - orbH) / orbH;
+      } else if (S < putLev) {
+        isCall = false;
+        breakPct = (orbL - S) / orbL;
+      } else continue;
+
+      // Backfill: also treat any true ORB break as sufficient.
+      if (breakPct <= 0) continue;
+      const minStockBackfill = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
+      if (S < minStockBackfill) continue;
+
+      // Regime filter: BULL→CALL only, BEAR→PUT only
+      if (regime === "BULL" && !isCall) continue;
+      if (regime === "BEAR" && isCall) continue;
+
+      if (lastAlertBarTime[symbol] && barEnd - lastAlertBarTime[symbol] < 20 * 60 * 1000) continue;
+
+      let contracts: OptionChainContract[] = [];
+      try {
+        contracts = await fetchPolygonOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+        await sleep(200);
+      } catch {
+        continue;
+      }
+
+      const basicOkBackfill = (c: OptionChainContract) =>
+        c.premium >= 0.50 && c.premium <= 2.50 &&
+        Math.abs(c.strikePrice - S) / S <= 0.15 &&
+        c.impliedVolatility <= 0.90 && c.impliedVolatility >= 0.05;
+
+      const qualifying = contracts.filter((c) => {
+        if (!basicOkBackfill(c)) return false;
+        const score = {
+          orb: true,
+          highGamma: c.gamma >= COND_GAMMA_MIN,
+          highVolOI: c.openInterest > 0 && c.volume / c.openInterest >= COND_VOL_OI_MIN,
+          highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
+          blockTrade: c.volume >= COND_BLOCK_MIN,
+        };
+        return conditionsMet(score);
+      });
+      const pool = qualifying;
+      if (pool.length === 0) continue;
+
+      const best = pool.sort((a, b) => {
+        if (Math.abs(a.gamma - b.gamma) > 0.001) return b.gamma - a.gamma;
+        return (b.volume * b.premium * 100) - (a.volume * a.premium * 100);
+      })[0];
+
+      // Final safety gate for backfill too: require at least 3/5 total filters
+      const bestVolOI = best.openInterest > 0 ? best.volume / best.openInterest : 0;
+      const bestNotional = best.volume * best.premium * 100;
+      const finalHits = [
+        true, // orb: reaching this point means we are outside ORB
+        best.gamma >= COND_GAMMA_MIN,
+        bestVolOI >= COND_VOL_OI_MIN,
+        bestNotional >= COND_NOTIONAL_MIN,
+        best.volume >= COND_BLOCK_MIN,
+      ].filter(Boolean).length;
+      if (finalHits < MIN_FILTER_HITS_REQUIRED) continue;
+
+      lastAlertBarTime[symbol] = barEnd;
+
+      try {
+        // Skip if an identical alert already exists (symbol + expiry + strike)
+        const existing = await db.select({ id: optionTrades.id }).from(optionTrades).where(
+          and(
+            eq(optionTrades.symbol, symbol),
+            eq(optionTrades.expirationDate, best.expirationDate),
+            eq(optionTrades.strikePrice, String(best.strikePrice.toFixed(2))),
+          ),
+        ).limit(1);
+        if (existing.length > 0) continue;
+
+        // Insert via storage so the global 3-filter guard is always enforced.
+        const row = await storage.insertTrade({
+          symbol,
+          strikePrice: String(best.strikePrice.toFixed(2)),
+          expirationDate: best.expirationDate,
+          optionType: isCall ? "CALL" : "PUT",
+          volume: best.volume,
+          openInterest: best.openInterest,
+          impliedVolatility: String(best.impliedVolatility.toFixed(2)),
+          gamma: String(best.gamma.toFixed(4)),
+          premium: String(best.premium.toFixed(2)),
+          tradeType: isCall ? "BUY" : "SELL",
+          stockPrice: String(S.toFixed(2)),
+          openingHigh: String(orbH.toFixed(2)),
+          openingLow: String(orbL.toFixed(2)),
+          timestamp: new Date(barEnd),
+        } as any);
+        if (row) {
+          inserted.push({ symbol, optionType: isCall ? "CALL" : "PUT", barTime: barEnd });
+        }
+      } catch (e) {
+        errors.push(`${symbol} ${isCall ? "CALL" : "PUT"} @ ${new Date(barEnd).toISOString()}: ${String(e)}`);
+      }
+    }
+  }
+
+  return { inserted: inserted.length, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Route registration
+// ---------------------------------------------------------------------------
+export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  app.use((req, res, next) => {
+    if (!req.path.startsWith("/api")) return next();
+    if (req.path.startsWith("/api/auth")) return next();
+    if (req.path === "/api/stripe/webhook") return next();
+    if (req.isAuthenticated?.()) return next();
+    res.status(401).json({ message: "Please log in" });
+  });
+
+  app.post("/api/auth/register", async (req, res) => {
+    const { email, password } = req.body ?? {};
+    const trimmed = sanitizeEmail(email);
+    if (!trimmed) return res.status(400).json({ message: "Valid email required" });
+    if (!isValidPassword(password)) return res.status(400).json({ message: "Password must be 8–256 characters" });
+    const pass = String(password).trim();
+    try {
+      const [existing] = await db.select().from(users).where(eq(users.email, trimmed));
+      if (existing) return res.status(409).json({ message: "Email already registered" });
+      await db.insert(users).values({ email: trimmed, passwordHash: hashPassword(pass), plan: null });
+      res.json({ ok: true, message: "Account created. Please log in." });
+    } catch (err) {
+      console.error("Register error:", err);
+      res.status(500).json({ message: "Registration failed" });
+    }
+  });
+
+  app.post("/api/auth/login", (req, res, next) => {
+    passport.authenticate("local", (err: unknown, user: unknown, info: { message?: string }) => {
+      if (err) return next(err);
+      if (!user) return res.status(401).json({ message: info?.message ?? "Invalid email or password" });
+      req.login(user as Express.User, (loginErr) => {
+        if (loginErr) return next(loginErr);
+        const u = user as { id: number; email: string; plan?: string | null };
+        const plan = sessionPlanFromDb(u.email, u.plan ?? null);
+        res.json({ ok: true, user: { id: u.id, email: u.email, plan } });
+      });
+    })(req, res, next);
+  });
+
+  app.post("/api/auth/logout", (req, res, next) => {
+    req.logout((err) => {
+      if (err) return next(err);
+      res.json({ ok: true });
+    });
+  });
+
+  app.get("/api/auth/me", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Not logged in" });
+    const u = req.user as { id: number; email: string; plan?: string | null };
+    const plan = sessionPlanFromDb(u.email, u.plan ?? null);
+    res.json({ user: { id: u.id, email: u.email, plan, isAdmin: isAdminEmail(u.email) } });
+  });
+
+  const PLAN_RANK = { starter: 1, pro: 2, premium: 3 } as const;
+
+  app.patch("/api/auth/plan", async (req, res) => {
+    const expectedSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    const webhookSecret = req.headers["x-webhook-secret"];
+    if (!expectedSecret || typeof webhookSecret !== "string") {
+      return res.status(403).json({ message: "Plan updates require payment verification" });
+    }
+    try {
+      const a = Buffer.from(expectedSecret, "utf8");
+      const b = Buffer.from(webhookSecret, "utf8");
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(403).json({ message: "Plan updates require payment verification" });
+      }
+    } catch {
+      return res.status(403).json({ message: "Plan updates require payment verification" });
+    }
+    const userId = sanitizeId(req.body?.userId ?? req.body?.user_id);
+    const planRaw = req.body?.plan;
+    if (!userId || !isValidPlan(planRaw)) {
+      return res.status(400).json({ message: "userId and plan (starter|pro|premium) required" });
+    }
+    const plan = String(planRaw).toLowerCase();
+    try {
+      const [user] = await db.select({ plan: users.plan }).from(users).where(eq(users.id, userId));
+      if (!user) return res.status(404).json({ message: "User not found" });
+      const currentRank = user.plan ? (PLAN_RANK[user.plan as keyof typeof PLAN_RANK] ?? 0) : 0;
+      const newRank = PLAN_RANK[plan as keyof typeof PLAN_RANK];
+      if (newRank <= currentRank) {
+        return res.status(400).json({ message: "Downgrades not allowed. Purchase required to upgrade." });
+      }
+      await db.update(users).set({ plan }).where(eq(users.id, userId));
+      res.json({ ok: true, plan });
+    } catch { res.status(500).json({ message: "Failed to update plan" }); }
+  });
+
+  const STRIPE_PRODUCTS: Record<string, string | undefined> = {
+    starter: process.env.STRIPE_PRODUCT_STARTER,
+    pro: process.env.STRIPE_PRODUCT_PRO,
+    premium: process.env.STRIPE_PRODUCT_PREMIUM,
+  };
+
+  app.post("/api/checkout/create-session", async (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const planRaw = req.body?.plan;
+    if (!isValidPlan(planRaw)) return res.status(400).json({ message: "Invalid plan" });
+    const plan = String(planRaw).toLowerCase();
+    const productId = STRIPE_PRODUCTS[plan];
+    const sk = process.env.STRIPE_SECRET_KEY;
+    if (!sk || !productId) {
+      return res.status(503).json({ message: "Checkout is not configured. Set Stripe keys and STRIPE_PRODUCT_* in .env" });
+    }
+    const uid = (req.user as { id: number }).id;
+    const port = process.env.PORT || "5000";
+    const baseUrl = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/$/, "");
+
+    try {
+      const stripe = new Stripe(sk);
+      const prices = await stripe.prices.list({ product: productId, active: true, limit: 5 });
+      const recurring = prices.data.find((p) => p.type === "recurring");
+      const priceId = recurring?.id ?? prices.data[0]?.id;
+      if (!priceId) {
+        return res.status(500).json({ message: "No active price found for this product in Stripe" });
+      }
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        line_items: [{ price: priceId, quantity: 1 }],
+        success_url: `${baseUrl}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${baseUrl}/pricing`,
+        metadata: { userId: String(uid), plan },
+        client_reference_id: String(uid),
+      });
+
+      if (!session.url) return res.status(500).json({ message: "No checkout URL returned" });
+      res.json({ url: session.url });
+    } catch (e) {
+      console.error("Stripe checkout session error:", e);
+      res.status(500).json({ message: "Could not start checkout" });
+    }
+  });
+
+  const destructiveClearEnabled = process.env.ALLOW_DESTRUCTIVE_CLEAR === "true";
+  const requireDestructiveClear = (res: any) => {
+    if (destructiveClearEnabled) return true;
+    res.status(403).json({
+      message: "Clear endpoint disabled. Set ALLOW_DESTRUCTIVE_CLEAR=true to enable.",
+    });
+    return false;
+  };
+
+  // Preserve all prior trades/positions across restarts.
+  // Manual cleanup remains available via /api/trades/clear.
+
+  // Kick off price + contract initialization in background so the HTTP port
+  // opens immediately (avoids startup timeout from external rate limits).
+  let prices: Record<string, number> = {};
+  (async () => {
+    try {
+      const [p] = await Promise.all([
+        fetchLivePrices(),
+        fetchVix(),
+        buildContractCache(),
+      ]);
+      prices = p;
+
+      // Record session-open SPY price to anchor the market bias baseline
+      updateMarketBias(prices);
+
+      // Capture session-open prices at startup (best-effort; refreshed at 9:30 AM ET)
+      sessionOpenPrices = { ...prices };
+      console.log(`📌 Session-open prices captured: ${Object.keys(sessionOpenPrices).length} symbols`);
+
+      // Initialize real session high/low from current prices.
+      // If we're already >15 min into the market, updateRealPriceState will lock ORB from Polygon.
+      const minsElapsed = getMarketMinutesSinceOpen();
+      for (const symbol of SYMBOLS) {
+        const open = prices[symbol];
+        if (!open) continue;
+        realSessHigh[symbol] = open;
+        realSessLow[symbol]  = open;
+      }
+      if (minsElapsed >= 15) {
+        updateRealPriceState().then(() =>
+          console.log(`📐 ORB initialized from real bars for ${SYMBOLS.length} symbols (${Math.round(minsElapsed)} min into session)`));
+      }
+    } catch (err) {
+      console.error("Startup price init error:", err);
+    }
+  })();
+
+  // Every minute: if it's exactly 9:30 AM ET on a weekday, re-anchor session-open prices
+  setInterval(async () => {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+    });
+    const parts = fmt.formatToParts(new Date());
+    const weekday = parts.find(p => p.type === "weekday")?.value ?? "";
+    const h = parseInt(parts.find(p => p.type === "hour")?.value ?? "0");
+    const m = parseInt(parts.find(p => p.type === "minute")?.value ?? "0");
+    if (!["Sat","Sun"].includes(weekday) && h === 9 && m === 30) {
+      const fresh = await fetchLivePrices();
+      sessionOpenPrices = { ...fresh };
+      console.log(`📌 9:30 AM ET — session-open prices refreshed for ${Object.keys(sessionOpenPrices).length} symbols`);
+
+      // Auto-reset daily: clear ONLY in-memory session state so today starts fresh
+      // (do NOT delete option_trades or backtest_positions intraday)
+      // Cooldowns & counters
+      Object.keys(lastAlertTime).forEach(k => delete lastAlertTime[k]);
+      Object.keys(lastAlertDirection).forEach(k => delete lastAlertDirection[k]);
+      Object.keys(ticksAboveOrb).forEach(k => delete ticksAboveOrb[k]);
+      Object.keys(ticksBelowOrb).forEach(k => delete ticksBelowOrb[k]);
+      // ORB state — MUST be cleared so today's 15-min range builds fresh
+      // (without this, yesterday's locked ORB levels persist and no breakouts fire)
+      Object.keys(lockedOrbHigh).forEach(k => delete lockedOrbHigh[k]);
+      Object.keys(lockedOrbLow).forEach(k => delete lockedOrbLow[k]);
+      realOrbFetched = false;
+      Object.keys(realSessHigh).forEach(k => delete realSessHigh[k]);
+      Object.keys(realSessLow).forEach(k => delete realSessLow[k]);
+      console.log(`🔔 9:30 AM ET — daily reset complete: alerts + ORB + real price state cleared for fresh session`);
+    }
+  }, 60_000);
+
+  // Refresh VIX hourly
+  setInterval(fetchVix, 60 * 60_000);
+
+  // Refresh contracts every 12 hours
+  setInterval(buildContractCache, 12 * 60 * 60_000);
+
+  // Returns true during regular US market hours (9:30–16:00 ET, Mon–Fri)
+  // Uses Intl.DateTimeFormat to reliably extract ET time parts regardless of server timezone.
+  function isMarketOpen(): boolean {
+    if (FORCE_MARKET_OPEN) return true;
+    const now = new Date();
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const parts = fmt.formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const weekday = get("weekday");
+    const hour = parseInt(get("hour"), 10);
+    const minute = parseInt(get("minute"), 10);
+    if (["Sat", "Sun"].includes(weekday)) return false;
+    const totalMins = hour * 60 + minute;
+    return totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
+  }
+
+  // Market status endpoint — frontend polls this so it always matches server truth
+  app.get("/api/market-status", (_req, res) => {
+    const now = new Date();
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+    const parts = fmt.formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const weekday = get("weekday");
+    const hour = parseInt(get("hour"), 10);
+    const minute = parseInt(get("minute"), 10);
+    const second = parseInt(get("second"), 10);
+    const isWeekday = !["Sat", "Sun"].includes(weekday);
+    const totalMins = hour * 60 + minute;
+    const open = isWeekday && totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
+
+    // Compute seconds until next 9:30 AM ET open
+    let secondsUntilOpen = 0;
+    if (!open) {
+      const currentTotalSecs = hour * 3600 + minute * 60 + second;
+      const openSecs = 9 * 3600 + 30 * 60;
+      const dayOrder = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+      const dayIdx = dayOrder.indexOf(weekday);
+      if (isWeekday && currentTotalSecs < openSecs) {
+        // Before open today
+        secondsUntilOpen = openSecs - currentTotalSecs;
+      } else {
+        // After close, or weekend — find next weekday open
+        const secsLeftToday = 86400 - currentTotalSecs;
+        let daysAhead = 1;
+        let nextDay = (dayIdx + 1) % 7;
+        while (nextDay === 0 || nextDay === 6) { daysAhead++; nextDay = (dayIdx + daysAhead) % 7; }
+        secondsUntilOpen = secsLeftToday + (daysAhead - 1) * 86400 + openSecs;
+      }
+    }
+
+    const regime = getMarketRegime();
+    res.json({ open, currentTimeET: `${get("hour")}:${get("minute")} ET`, secondsUntilOpen, regime });
+  });
+
+  // ORB status endpoint — fetch real 30-min bars and calculate actual ORB (pro/premium only)
+  app.get("/api/orb-status", async (req, res) => {
+    const plan = sessionPlanFromDb(
+      (req.user as { email?: string })?.email,
+      (req.user as { plan?: string | null })?.plan ?? null
+    );
+    if (!plan || !["pro", "premium"].includes(plan)) {
+      return res.status(403).json({ message: "ORB panel requires Pro or Premium plan" });
+    }
+    try {
+      // Force a fresh price fetch for every ORB status request so the UI
+      // cards always reflect current prices, even if the cached prices
+      // are still within PRICE_TTL from other server activity.
+      lastPriceFetch = 0;
+      const currentPrices = await fetchLivePrices();
+      
+      const etDate = getOrbFetchDate();
+      
+      const result = [];
+      
+      for (const symbol of SYMBOLS) {
+        const current = currentPrices[symbol] ?? null;
+        let orbHigh = 0;
+        let orbLow = 999999;
+        
+        try {
+          // Fetch 1-min bars — matches Think or Swim ORB precision
+          const url = `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/1/minute/${etDate}/${etDate}?adjusted=true&sort=asc&limit=500&apiKey=${process.env.POLYGON_API_KEY || ""}`;
+          const resp = await fetch(url);
+          const data = await resp.json() as any;
+          
+          if (data.results?.length) {
+            // Filter to first 15 min (9:30–9:45 ET) — bars 9:30, 9:31, … 9:44
+            const orbBars = data.results.filter((b: any) => {
+              const { hour, minute } = getEtHourMinute(b.t);
+              return hour === 9 && minute >= 30 && minute < 45;
+            });
+            
+            if (orbBars.length > 0) {
+              orbHigh = Math.max(...orbBars.map((b: any) => b.h));
+              orbLow  = Math.min(...orbBars.map((b: any) => b.l));
+            }
+          }
+        } catch (e) {
+          // Fallback if bars fail
+          orbHigh = (current ?? 0) * 1.01;
+          orbLow  = (current ?? 0) * 0.99;
+        }
+        
+        if (orbLow === 999999 || orbHigh === 0) {
+          orbHigh = (current ?? 0) * 1.01;
+          orbLow  = (current ?? 0) * 0.99;
+        }
+        
+        const status: "ABOVE" | "BELOW" | "INSIDE" =
+          current == null      ? "INSIDE"
+          : current > orbHigh  ? "ABOVE"
+          : current < orbLow   ? "BELOW"
+          : "INSIDE";
+        
+        const distPct = current == null ? 0
+          : current > orbHigh ? ((current - orbHigh) / orbHigh) * 100
+          : current < orbLow  ? ((orbLow - current) / orbLow) * 100
+          : Math.min(((orbHigh - current) / orbHigh) * 100, ((current - orbLow) / orbLow) * 100);
+        
+        result.push({
+          symbol, current,
+          orbHigh: parseFloat(orbHigh.toFixed(2)),
+          orbLow:  parseFloat(orbLow.toFixed(2)),
+          iv: parseFloat((cachedVix).toFixed(1)),
+          status,
+          distPct: parseFloat(distPct.toFixed(2)),
+        });
+      }
+      
+      result.sort((a, b) => {
+        const order = { ABOVE: 0, BELOW: 1, INSIDE: 2 };
+        if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
+        return b.distPct - a.distPct;
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ message: "Failed to fetch ORB status" });
+    }
+  });
+
+  // Manually trigger ORB fetch and lock (from today's 9:30–10:00 Polygon bars) — pro/premium only
+  app.post("/api/orb/lock", async (req, res) => {
+    const plan = sessionPlanFromDb(
+      (req.user as { email?: string })?.email,
+      (req.user as { plan?: string | null })?.plan ?? null
+    );
+    if (!plan || !["pro", "premium"].includes(plan)) {
+      return res.status(403).json({ message: "ORB panel requires Pro or Premium plan" });
+    }
+    try {
+      const mins = getMarketMinutesSinceOpen();
+      if (mins < 15) {
+        return res.json({ ok: false, message: "ORB needs first 15 min (9:30–9:45); wait until after 9:45 AM ET" });
+      }
+      realOrbFetched = false; // allow fetch
+      await updateRealPriceState();
+      const count = Object.keys(lockedOrbHigh).length;
+      res.json({ ok: true, locked: count, message: `ORB locked for ${count} symbols` });
+    } catch (err) {
+      res.status(500).json({ ok: false, message: (err as Error).message });
+    }
+  });
+
+  // Scan every 15 seconds — fires only when at least 3/5 filters + quality gates + market
+  // sentiment are satisfied simultaneously, and only during market hours.
+  setInterval(async () => {
+    if (!isMarketOpen()) return;
+    try {
+      await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
+      const trade = await generateQualifiedTrade();
+      if (trade) {
+        // Hard guard: only one open backtest position per symbol at a time.
+        const openPositions = await storage.getOpenBacktestPositions();
+        if (openPositions.some(p => p.symbol === trade.symbol)) {
+          return;
+        }
+
+        // Hard de-duplication window: if we've already fired this exact
+        // symbol/expiry/strike alert in the past ALERT_COOLDOWN_MS, skip it.
+        const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
+        const existing = await db.select({ id: optionTrades.id }).from(optionTrades).where(
+          and(
+            eq(optionTrades.symbol, trade.symbol),
+            eq(optionTrades.expirationDate, trade.expirationDate),
+            eq(optionTrades.strikePrice, trade.strikePrice),
+            gt(optionTrades.timestamp, cutoff),
+          )
+        ).limit(1);
+        if (existing.length > 0) {
+          return;
+        }
+
+        const inserted = await storage.insertTrade(trade as any);
+        console.log(`🎯 Alert: ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters confirmed`);
+
+        // Auto-create backtest position — track OPTION PREMIUM P&L using live option quotes only.
+        // Entry premium is taken from the live Polygon option price when available, otherwise we
+        // fall back to the premium on the alert itself. No Black-Scholes modelling is used here.
+        const direction = trade.optionType.toUpperCase() === "CALL" ? "LONG" : "SHORT";
+        const livePrices = await fetchLivePrices();
+        const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
+
+        const strike = parseFloat(trade.strikePrice);
+        const expiry = trade.expirationDate;
+        const optionType = trade.optionType as "CALL" | "PUT";
+
+        let liveOptionPremium: number | null = null;
+        if (!Number.isNaN(strike) && expiry) {
+          const occTicker = buildOccTicker(trade.symbol, strike, expiry, optionType);
+          const quote = await fetchLiveOptionPrice(trade.symbol, occTicker);
+          if (quote != null) {
+            liveOptionPremium = quote;
+          }
+        }
+
+        const rawEntryPremium =
+          liveOptionPremium ??
+          (trade.premium != null ? parseFloat(String(trade.premium)) : NaN);
+
+        const entryPremiumNumber = !Number.isNaN(rawEntryPremium) && rawEntryPremium > 0
+          ? rawEntryPremium
+          : 1.0;
+
+        const entryPremium = entryPremiumNumber.toFixed(2);
+
+        // Fire-and-forget: log the alert + pricing context to Google Sheets so you
+        // have a permanent external record of every live signal.
+        void appendTradeToSheet([
+          trade.symbol,                 // A: Symbol
+          trade.expirationDate,         // B: Expiration
+          trade.strikePrice,            // C: Strike
+          entryPremium,                 // D: EntryPrice (option premium at entry)
+          "",                           // E: ExitPrice (filled when closed)
+          new Date().toISOString(),     // F: EntryTime
+          "",                           // G: ExitTime (filled when closed)
+          "",                           // H: PnL% (fills only on exit rows)
+          trade.optionType,             // I: CALL or PUT
+          inserted.id,                  // J: alertId (backtestPositions.alertId)
+        ]);
+
+        await storage.insertBacktestPosition({
+          alertId: inserted.id,
+          symbol: trade.symbol,
+          direction,
+          strategy: "SINGLE",
+          strikePrice: trade.strikePrice,
+          optionIV: trade.impliedVolatility,
+          expirationDate: trade.expirationDate,
+          optionType: trade.optionType,
+          stockEntryPrice: String(realStockNow),  // real stock price at alert time
+          entryPrice: entryPremium,               // option premium from live quote / alert
+          currentPrice: entryPremium,
+          exitPrice: null,
+          exitTime: null,
+          exitReason: null,
+          pnlPct: "0",
+          status: "OPEN",
+          tradeDate: todayET(),
+        });
+        console.log(
+          `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
+        );
+      }
+    } catch (err) {
+      console.error("Error inserting qualified trade:", err);
+    }
+  }, 15_000);
+
+  // Build OCC option ticker: O:AAPL250418C00150000
+  function buildOccTicker(symbol: string, strike: number, expiry: string, optionType: string): string {
+    const d = new Date(expiry + "T12:00:00");
+    const y = String(d.getFullYear()).slice(-2);
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    const cp = (optionType ?? "CALL").toUpperCase().startsWith("C") ? "C" : "P";
+    const strStrike = String(Math.round(strike * 1000)).padStart(8, "0");
+    return `O:${symbol}${y}${m}${day}${cp}${strStrike}`;
+  }
+
+  // Fetch live option price from Polygon; returns null if unavailable.
+  // Prefer bid/ask midpoint, else last_trade, else day.close — all real Polygon data.
+  async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
+    if (!POLYGON_KEY) return null;
+    const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+      if (!res.ok) return null;
+      const json = await res.json() as any;
+      const r = json.results;
+      if (!r) return null;
+      const bid = typeof r.last_quote?.bid === "number" && r.last_quote.bid > 0 ? r.last_quote.bid : null;
+      const ask = typeof r.last_quote?.ask === "number" && r.last_quote.ask > 0 ? r.last_quote.ask : null;
+      const lastTrade = typeof r.last_trade?.price === "number" && r.last_trade.price > 0 ? r.last_trade.price : null;
+      const dayClose = typeof r.day?.close === "number" && r.day.close > 0 ? r.day.close : null;
+      const price = (bid != null && ask != null) ? (bid + ask) / 2 : lastTrade ?? dayClose;
+      if (typeof price === "number" && price > 0) return Math.max(0.01, price);
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  // Fetch live option quote (bid/ask/last) from Polygon for a specific contract.
+  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null } | null> {
+    if (!POLYGON_KEY) return null;
+    const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+      if (!res.ok) return null;
+      const json = await res.json() as any;
+      const r = json.results;
+      if (!r) return null;
+      const bid  = typeof r.last_quote?.bid === "number"  && r.last_quote.bid  > 0 ? r.last_quote.bid  : null;
+      const ask  = typeof r.last_quote?.ask === "number"  && r.last_quote.ask  > 0 ? r.last_quote.ask  : null;
+      const last = typeof r.last_trade?.price === "number" && r.last_trade.price > 0 ? r.last_trade.price : null;
+      if (bid === null && ask === null && last === null) return null;
+      return { bid, ask, last };
+    } catch {
+      return null;
+    }
+  }
+
+  // Reprice an option position: use live Polygon price only. If unavailable, keep entry price flat.
+  async function repriceOptionPositionAsync(pos: {
+    entryPrice: string | null;
+    strikePrice?: string | null;
+    optionIV?: string | null;
+    expirationDate?: string | null;
+    optionType?: string | null;
+    symbol?: string | null;
+  }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean }> {
+    const entryPremium = parseFloat(pos.entryPrice as string);
+    const strike = parseFloat(pos.strikePrice as string);
+    const iv = parseFloat(pos.optionIV as string);
+    const expiry = pos.expirationDate as string;
+    const symbol = pos.symbol as string;
+    if (!strike || !expiry || isNaN(entryPremium) || !symbol) {
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+    }
+
+    const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
+    const livePrice = await fetchLiveOptionPrice(symbol, ticker);
+    if (livePrice != null) {
+      const pnlPct = ((livePrice - entryPremium) / entryPremium) * 100;
+      return { currentPremium: livePrice, pnlPct, fromLive: true };
+    }
+
+    // Polygon-only exact contract mode: if no live quote is available, keep at entry (flat).
+    return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+  }
+
+  // Sync version for callers that already have stock price (no model fallback)
+  function repriceOptionPosition(pos: {
+    entryPrice: string | null;
+    strikePrice?: string | null;
+    optionIV?: string | null;
+    expirationDate?: string | null;
+    optionType?: string | null;
+  }, currentStockPrice: number): { currentPremium: number; pnlPct: number } {
+    const entryPremium = parseFloat(pos.entryPrice as string);
+    const strike = parseFloat(pos.strikePrice as string);
+    const iv = parseFloat(pos.optionIV as string);
+    const expiry = pos.expirationDate as string;
+    // If missing repricing data, or no live quote path here, keep position flat.
+    if (!strike || !expiry || isNaN(entryPremium)) {
+      return { currentPremium: entryPremium, pnlPct: 0 };
+    }
+
+    return { currentPremium: entryPremium, pnlPct: 0 };
+  }
+
+  // Peak PnL per position for trailing (15% base, 25%+ trail -5%)
+  const peakPnlByPosId: Record<number, number> = {};
+
+  // Backtest monitor — 15% base target; once past 25%, trail -5% from peak
+  setInterval(async () => {
+    if (!isMarketOpen()) return;
+    await updateRealPriceState();
+    try {
+      const open = await storage.getOpenBacktestPositions();
+      if (open.length === 0) return;
+      const prices = await fetchLivePrices();
+      const now = new Date();
+      const BASE_TARGET = 20;
+      const HIGH_TRIGGER = 25;
+      const TRAIL_PCT = 5;
+      const STOP_LOSS_PCT = -50; // hard stop at -50% option premium (restored)
+
+      for (const pos of open) {
+        const currentStock = prices[pos.symbol];
+        if (currentStock == null) continue;
+        const { currentPremium, pnlPct } = await repriceOptionPositionAsync(pos);
+        if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
+        const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
+        peakPnlByPosId[pos.id] = peak;
+
+        // Hard stop-loss: close if option is down 50% or more from entry.
+        if (pnlPct <= STOP_LOSS_PCT) {
+          delete peakPnlByPosId[pos.id];
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: now,
+            exitReason: "STOP_LOSS",
+            pnlPct: pnlPct.toFixed(2),
+            status: "CLOSED",
+          });
+          void fillExitOnSheet({
+            symbol: pos.symbol,
+            expiration: pos.expirationDate as string,
+            strike: pos.strikePrice as string,
+            entryPrice: pos.entryPrice as string,
+            entryTime: (pos.entryTime as any)?.toString() ?? "",
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: now.toISOString(),
+            pnlPct: pnlPct.toFixed(2),
+            optionType: pos.optionType as string,
+            alertId: pos.alertId ?? null,
+          });
+          console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
+        } else if (peak >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT) {
+          delete peakPnlByPosId[pos.id];
+          const exitPnl = Math.max(BASE_TARGET, peak - TRAIL_PCT);
+          const entryPremium = parseFloat(pos.entryPrice as string);
+          const exitPremium = entryPremium * (1 + exitPnl / 100);
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: exitPremium.toFixed(2),
+            exitPrice: exitPremium.toFixed(2),
+            exitTime: now,
+            exitReason: "PROFIT_TARGET",
+            pnlPct: exitPnl.toFixed(2),
+            status: "CLOSED",
+          });
+          void fillExitOnSheet({
+            symbol: pos.symbol,
+            expiration: pos.expirationDate as string,
+            strike: pos.strikePrice as string,
+            entryPrice: pos.entryPrice as string,
+            entryTime: (pos.entryTime as any)?.toString() ?? "",
+            exitPrice: exitPremium.toFixed(2),
+            exitTime: now.toISOString(),
+            pnlPct: exitPnl.toFixed(2),
+            optionType: pos.optionType as string,
+            alertId: pos.alertId ?? null,
+          });
+          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: +${exitPnl.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
+        } else if (pnlPct >= BASE_TARGET && peak < HIGH_TRIGGER) {
+          delete peakPnlByPosId[pos.id];
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: now,
+            exitReason: "PROFIT_TARGET",
+            pnlPct: pnlPct.toFixed(2),
+            status: "CLOSED",
+          });
+          void fillExitOnSheet({
+            symbol: pos.symbol,
+            expiration: pos.expirationDate as string,
+            strike: pos.strikePrice as string,
+            entryPrice: pos.entryPrice as string,
+            entryTime: (pos.entryTime as any)?.toString() ?? "",
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: now.toISOString(),
+            pnlPct: pnlPct.toFixed(2),
+            optionType: pos.optionType as string,
+            alertId: pos.alertId ?? null,
+          });
+          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: +${pnlPct.toFixed(1)}% (target ${BASE_TARGET}%)`);
+        } else {
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            pnlPct: pnlPct.toFixed(2),
+          });
+        }
+      }
+    } catch (err) {
+      console.error("Backtest monitor error:", err);
+    }
+  }, 30_000);
+
+  // EOD bell — close all remaining open backtest positions at 4:00 PM ET
+  // so the day has a finalized total P&L snapshot.
+  setInterval(async () => {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    const parts = fmt.formatToParts(new Date());
+    const get = (t: string) => parts.find(p => p.type === t)?.value ?? "";
+    const h = parseInt(get("hour")), m = parseInt(get("minute")), s = parseInt(get("second"));
+    // Trigger once in the window 16:00:00–16:00:29.
+    if (h !== 16 || m !== 0 || s > 29) return;
+    try {
+      const open = await storage.getOpenBacktestPositions();
+      if (open.length === 0) return;
+      const prices = await fetchLivePrices();
+      const now = new Date();
+      for (const pos of open) {
+        const currentStock = prices[pos.symbol];
+        const { currentPremium, pnlPct } = currentStock != null && pos.strikePrice && pos.expirationDate
+          ? await repriceOptionPositionAsync(pos)
+          : { currentPremium: parseFloat(pos.entryPrice as string), pnlPct: 0 };
+        const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = pnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
+        await storage.updateBacktestPosition(pos.id, {
+          currentPrice: currentPremium.toFixed(2),
+          exitPrice: currentPremium.toFixed(2),
+          exitTime: now,
+          exitReason,
+          pnlPct: pnlPct.toFixed(2),
+          status: "CLOSED",
+        });
+      }
+      console.log(`🔔 EOD bell close complete: ${open.length} position(s) closed`);
+    } catch (err) {
+      console.error("EOD bell close error:", err);
+    }
+  }, 15_000);
+
+  // --- Backtest API endpoints ---
+  app.get("/api/backtest/today", async (_req, res) => {
+    try {
+      const date = todayET();
+      let positions = await storage.getBacktestPositionsByDate(date);
+      const prices = await fetchLivePrices();
+
+      // When market is closed, finalize all open positions so today's totals are complete.
+      if (!isMarketOpen()) {
+        const open = positions.filter(p => p.status === "OPEN");
+        for (const pos of open) {
+          const currentStock = prices[pos.symbol];
+          const { currentPremium, pnlPct } = currentStock != null && pos.strikePrice && pos.expirationDate
+            ? await repriceOptionPositionAsync(pos)
+            : { currentPremium: parseFloat(pos.entryPrice as string), pnlPct: 0 };
+          const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = pnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
+          const recordedPnl = pnlPct;
+          const exitPrice = currentPremium;
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: exitPrice.toFixed(2),
+            exitPrice: exitPrice.toFixed(2),
+            exitTime: new Date(),
+            exitReason,
+            pnlPct: recordedPnl.toFixed(2),
+            status: "CLOSED",
+          });
+        }
+        if (open.length > 0) positions = await storage.getBacktestPositionsByDate(date);
+      }
+
+      // Reprice remaining open positions for display (live Polygon price when available)
+      const enriched = await Promise.all(positions.map(async (p) => {
+        if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
+          const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
+          return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
+        }
+        return p;
+      }));
+      res.json(enriched);
+    } catch (err) {
+      res.status(500).json({ message: "Failed to fetch backtest positions" });
+    }
+  });
+
+  // Server source-of-truth summary for today's live backtest cards.
+  // Includes restored rows and any newly inserted valid trades.
+  app.get("/api/backtest/today-summary", async (_req, res) => {
+    try {
+      const date = todayET();
+      let positions = await storage.getBacktestPositionsByDate(date);
+      const prices = await fetchLivePrices();
+
+      // Mirror /api/backtest/today behavior.
+      if (!isMarketOpen()) {
+        const open = positions.filter(p => p.status === "OPEN");
+        for (const pos of open) {
+          const currentStock = prices[pos.symbol];
+          const { currentPremium, pnlPct } = currentStock != null && pos.strikePrice && pos.expirationDate
+            ? await repriceOptionPositionAsync(pos)
+            : { currentPremium: parseFloat(pos.entryPrice as string), pnlPct: 0 };
+          const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = pnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: new Date(),
+            exitReason,
+            pnlPct: pnlPct.toFixed(2),
+            status: "CLOSED",
+          });
+        }
+        if (open.length > 0) positions = await storage.getBacktestPositionsByDate(date);
+      }
+
+      const enriched = await Promise.all(positions.map(async (p) => {
+        if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
+          const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
+          return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
+        }
+        return p;
+      }));
+
+      res.json(summarizeTodayBacktest(enriched as any[]));
+    } catch (_err) {
+      res.status(500).json({ message: "Failed to fetch backtest summary" });
+    }
+  });
+
+  // Clear all backtest positions (admin only)
+  app.post("/api/backtest/clear", async (req, res) => {
+    if (!requireDestructiveClear(res)) return;
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) {
+      return res.status(403).json({ message: "Admin only" });
+    }
+    try {
+      const count = await storage.clearBacktestPositions();
+      res.json({ cleared: count });
+    } catch (err) {
+      res.status(500).json({ message: String(err) });
+    }
+  });
+
+  // Historical backtest — starts background job, returns immediately
+  app.post("/api/backtest/historical", async (req, res) => {
+    try {
+      const months = Math.min(60, Math.max(1, parseInt((req.query.months as string) ?? "24") || 24));
+      if (backtestJob.status === "running") {
+        return res.json({ status: "running", progress: backtestJob.progress, symbolsDone: backtestJob.symbolsDone, symbolsTotal: backtestJob.symbolsTotal });
+      }
+      startBacktestJob(months);
+      res.json({ status: "started", symbolsTotal: backtestJob.symbolsTotal, estimatedMinutes: 1 });
+    } catch (err) {
+      console.error("Historical backtest error:", err);
+      res.status(500).json({ message: "Historical backtest failed" });
+    }
+  });
+
+  // Historical backtest status — poll this after starting the job
+  app.get("/api/backtest/historical/status", (_req, res) => {
+    const j = backtestJob;
+    if (j.status === "done" && j.result) {
+      return res.json({ status: "done", progress: 100, symbolsDone: j.symbolsDone, symbolsTotal: j.symbolsTotal, result: j.result });
+    }
+    if (j.status === "error") {
+      return res.json({ status: "error", error: j.error });
+    }
+    res.json({ status: j.status, progress: j.progress, symbolsDone: j.symbolsDone, symbolsTotal: j.symbolsTotal });
+  });
+
+  // Live prices endpoint
+  app.get("/api/prices", async (_req, res) => {
+    try { res.json(await fetchLivePrices()); }
+    catch { res.status(500).json({ message: "Failed to fetch live prices" }); }
+  });
+
+  // Real option flow (call + put volume) per symbol — for Volume Distribution chart
+  const optionsFlowCache: { data: Record<string, { callVol: number; putVol: number }>; ts: number } = { data: {}, ts: 0 };
+  const OPTIONS_FLOW_TTL = 10 * 1000; // 10s (near real-time)
+
+  async function fetchOptionsFlow(): Promise<Record<string, { callVol: number; putVol: number }>> {
+    const { expGte, expLte } = getSnapshotExpirationRange();
+    const symbolsToFetch = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "META", "TSLA", "AMD", "PLTR", "AMZN", "GOOGL", "COIN"];
+    const flow: Record<string, { callVol: number; putVol: number }> = {};
+    for (const symbol of symbolsToFetch) {
+      try {
+        const [calls, puts] = await Promise.all([
+          fetchPolygonOptionChain(symbol, "call", expGte, expLte),
+          fetchPolygonOptionChain(symbol, "put", expGte, expLte),
+        ]);
+        flow[symbol] = {
+          callVol: calls.reduce((s, c) => s + (c.volume ?? 0), 0),
+          putVol:  puts.reduce((s, p) => s + (p.volume ?? 0), 0),
+        };
+        // no artificial delay between symbols — keep flow data fresh
+      } catch {
+        flow[symbol] = { callVol: 0, putVol: 0 };
+      }
+    }
+    return flow;
+  }
+
+  app.get("/api/options-flow", async (_req, res) => {
+    try {
+      const now = Date.now();
+      if (Object.keys(optionsFlowCache.data).length > 0 && now - optionsFlowCache.ts < OPTIONS_FLOW_TTL) {
+        return res.json(optionsFlowCache.data);
+      }
+      const flow = await fetchOptionsFlow();
+      optionsFlowCache.data = flow;
+      optionsFlowCache.ts = now;
+      res.json(flow);
+    } catch (err) {
+      console.error("Options flow fetch error:", err);
+      res.status(500).json({ message: "Failed to fetch options flow" });
+    }
+  });
+
+  // Warm options-flow cache on startup so Volume Distribution has data
+  setTimeout(async () => {
+    try {
+      const flow = await fetchOptionsFlow();
+      optionsFlowCache.data = flow;
+      optionsFlowCache.ts = Date.now();
+      console.log("📊 Options flow cache warmed for Volume Distribution");
+    } catch (e) {
+      console.warn("Options flow warm failed:", String(e));
+    }
+  }, 20_000);
+
+  // Real 30-day daily OHLC from Polygon
+  app.get("/api/backtest/polygon", async (req, res) => {
+    try {
+      const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
+      const rawMonths = Number(req.query.months);
+      const months = Number.isFinite(rawMonths) ? Math.min(60, Math.max(1, Math.round(rawMonths))) : 24;
+      const result = await runPolygonBacktest(sym, months);
+      res.json(result);
+    } catch (err) {
+      console.error("Polygon backtest error:", err);
+      res.status(500).json({ message: "Polygon backtest failed", error: String(err) });
+    }
+  });
+
+  app.get("/api/ohlc", async (req, res) => {
+    const symbol = sanitizeSymbol(req.query.symbol);
+    if (!symbol || !SYMBOLS.includes(symbol)) {
+      return res.status(400).json({ message: "Invalid or missing symbol" });
+    }
+    try {
+      const bars = await fetchPolygonOHLC(symbol);
+      res.json(bars);
+    } catch (err) {
+      console.error("OHLC fetch error:", err);
+      res.status(500).json({ message: "Failed to fetch OHLC data" });
+    }
+  });
+
+  // Options pricing via live Polygon quotes + real spread strikes from Polygon
+  app.get("/api/options-chain", async (req, res) => {
+    const symbol = sanitizeSymbol(req.query.symbol);
+    const strike = String(req.query.strike ?? "").trim();
+    const type = String(req.query.type ?? "").trim().toLowerCase();
+    const ivParam = req.query.iv as string | undefined;
+    const tradeTypeParam = req.query.tradeType as string | undefined;
+    const expiryParam = req.query.expiry as string | undefined;
+    if (!symbol || !strike || !type || !["call", "put"].includes(type)) {
+      return res.status(400).json({ message: "Missing or invalid symbol, strike, or type (call|put)" });
+    }
+
+    try {
+      const prices = await fetchLivePrices();
+      const S = prices[symbol];
+      if (!S) return res.status(404).json({ message: `No live price for ${symbol}` });
+
+      const K = Number(strike);
+      if (!Number.isFinite(K) || K <= 0 || K > 1e6) return res.status(400).json({ message: "Invalid strike price" });
+      const ivNum = ivParam ? Number(ivParam) : 0.25;
+      const iv = Number.isFinite(ivNum) && ivNum > 0 && ivNum < 5 ? ivNum : 0.25;
+      const contractType = type as "call" | "put";
+      const tradeType = tradeTypeParam?.toUpperCase() === "SELL" ? "SELL" : "BUY";
+
+      // Option TYPE drives strategy direction: CALL flow → call strategies, PUT flow → put strategies.
+      // The BUY/SELL side reflects who was the aggressor (market sentiment) but the strategy
+      // always follows the option type — unusual CALL activity means trade the call side.
+      const isBullish = contractType === "call";
+
+      const expiry = (typeof expiryParam === "string" && expiryParam.length <= 10 && expiryParam.match(/^\d{4}-\d{2}-\d{2}$/))
+        ? expiryParam
+        : null;
+
+      const singleType  = isBullish ? "call" : "put";
+      const creditType  = isBullish ? "put"  : "call";  // Bull Put Credit / Bear Call Credit
+      const debitType   = isBullish ? "call" : "put";   // Bull Call Debit / Bear Put Debit
+
+      // Credit spread: very next real expiry from Polygon (shortest theta decay)
+      const { date: creditExpiry, dte: creditDTE } = getNextExpiry(symbol);
+
+      // Single option: use the detected trade's own expiry
+      const tradeExpiry = expiry ?? getExpiryNearDays(symbol, 14);
+      const tradeDTE = Math.max(1, Math.round(
+        (new Date(tradeExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
+      ));
+
+      // Debit spread: real Polygon date closest to 2 weeks out (independent of trade expiry)
+      const debitExpiry = getExpiryNearDays(symbol, 14);
+      const debitDTE = Math.max(1, Math.round(
+        (new Date(debitExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
+      ));
+
+      // Spread strikes via Polygon contract cache
+      const creditSoldStrike   = K;
+      const creditBoughtStrike = isBullish
+        ? getStrikeBelow(symbol, K)
+        : getStrikeAbove(symbol, K);
+
+      const debitBoughtStrike = K;
+      const debitSoldStrike   = isBullish
+        ? getStrikeAbove(symbol, K)
+        : getStrikeBelow(symbol, K);
+
+      // Build all legs purely from live Polygon quotes when available; if a quote is
+      // missing, leave that leg undefined so the frontend can treat it as unavailable.
+      const singleTicker = buildOccTicker(symbol, K, tradeExpiry, singleType);
+      const debitBuyTicker = buildOccTicker(symbol, debitBoughtStrike, debitExpiry, debitType);
+      const debitSellTicker = buildOccTicker(symbol, debitSoldStrike, debitExpiry, debitType);
+      const creditSoldTicker = buildOccTicker(symbol, creditSoldStrike, creditExpiry, creditType);
+      const creditBoughtTicker = buildOccTicker(symbol, creditBoughtStrike, creditExpiry, creditType);
+
+      const [singleQ, debitBuyQ, debitSellQ, creditSoldQ, creditBoughtQ] = await Promise.all([
+        fetchLiveOptionQuote(symbol, singleTicker),
+        fetchLiveOptionQuote(symbol, debitBuyTicker),
+        fetchLiveOptionQuote(symbol, debitSellTicker),
+        fetchLiveOptionQuote(symbol, creditSoldTicker),
+        fetchLiveOptionQuote(symbol, creditBoughtTicker),
+      ]);
+
+      const buildLeg = (q: { bid: number | null; ask: number | null; last: number | null } | null) => {
+        if (!q) return null;
+        const mid = (() => {
+          if (q.bid != null && q.ask != null) return (q.bid + q.ask) / 2;
+          if (q.last != null) return q.last;
+          if (q.bid != null) return q.bid;
+          if (q.ask != null) return q.ask;
+          return null;
+        })();
+        if (mid == null || mid <= 0) return null;
+        const spread = Math.max(0.01, mid * 0.04);
+        const bid = q.bid ?? Math.max(0.01, mid - spread / 2);
+        const ask = q.ask ?? mid + spread / 2;
+        const last = q.last ?? mid;
+        return {
+          bid: Math.max(0.01, bid),
+          ask,
+          last,
+          iv,
+          delta: 0,
+          gamma: 0,
+        };
+      };
+
+      const mainLeg        = buildLeg(singleQ);
+      const debitBoughtLeg = buildLeg(debitBuyQ);
+      const debitSoldLeg   = buildLeg(debitSellQ);
+      const creditSoldLeg  = buildLeg(creditSoldQ);
+      const creditBoughtLeg= buildLeg(creditBoughtQ);
+
+      res.json({
+        single:           mainLeg,
+        creditSoldLeg,
+        creditBoughtLeg,
+        debitBoughtLeg,
+        debitSoldLeg,
+        spotPrice:        S,
+        tradeExpiry,
+        debitExpiry,
+        creditExpiry,
+        creditDTE,
+        creditSoldStrike,
+        creditBoughtStrike,
+        debitBoughtStrike,
+        debitSoldStrike,
+        isBullish,
+        singleType,
+        creditType,
+        debitType,
+        pricingModel: "Live Polygon quotes (spread strikes)",
+      });
+    } catch (err) {
+      console.error("Options pricing error:", err);
+      res.status(500).json({ message: "Failed to price options" });
+    }
+  });
+
+  const ALERTS_VISIBLE_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
+  app.get(api.trades.list.path, async (req, res) => {
+    try {
+      const plan = sessionPlanFromDb(
+        (req.user as { email?: string })?.email,
+        (req.user as { plan?: string | null })?.plan ?? null
+      );
+      const limit = plan && ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS] != null
+        ? ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS]
+        : 3;
+
+      const trades = await storage.getLatestTrades(300);
+      const passesDisplayGate = (t: any) => {
+        const gamma = Number(t.gamma);
+        const volume = Number(t.volume);
+        const oi = Number(t.openInterest);
+        const premium = Number(t.premium);
+        const spot = Number(t.stockPrice);
+        const orbHigh = Number(t.openingHigh);
+        const orbLow = Number(t.openingLow);
+        const isCall = String(t.optionType).toUpperCase() === "CALL";
+
+        const cOrb = isCall ? spot > orbHigh : spot < orbLow;
+        const cGamma = gamma >= COND_GAMMA_MIN;
+        const cVolOI = oi > 0 && (volume / oi) >= COND_VOL_OI_MIN;
+        const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
+        const cBlock = volume >= COND_BLOCK_MIN;
+        const totalHits = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
+        return totalHits >= 3;
+      };
+
+      const seen: Record<string, boolean> = {};
+      const unique = trades.filter((t) => {
+        if (!passesDisplayGate(t)) return false;
+        const key = `${t.symbol}|${t.expirationDate}|${t.strikePrice}`;
+        if (seen[key]) return false;
+        seen[key] = true;
+        return true;
+      });
+      res.json(unique.slice(0, limit));
+    } catch {
+      res.status(500).json({ message: "Failed to fetch trades" });
+    }
+  });
+
+  app.get(api.trades.latest.path, async (_req, res) => {
+    try {
+      const trades = await storage.getLatestTrades(100);
+      const latestValid = trades.find((t) => {
+        const gamma = Number(t.gamma);
+        const volume = Number(t.volume);
+        const oi = Number(t.openInterest);
+        const premium = Number(t.premium);
+        const spot = Number(t.stockPrice);
+        const orbHigh = Number(t.openingHigh);
+        const orbLow = Number(t.openingLow);
+        const isCall = String(t.optionType).toUpperCase() === "CALL";
+        const cOrb = isCall ? spot > orbHigh : spot < orbLow;
+        const cGamma = gamma >= COND_GAMMA_MIN;
+        const cVolOI = oi > 0 && (volume / oi) >= COND_VOL_OI_MIN;
+        const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
+        const cBlock = volume >= COND_BLOCK_MIN;
+        const totalHits = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
+        return totalHits >= 3;
+      });
+      if (!latestValid) return res.status(404).json({ message: "No trades found" });
+      res.json(latestValid);
+    } catch { res.status(500).json({ message: "Failed to fetch latest trade" }); }
+  });
+
+  const WATCHLIST_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
+
+  app.get("/api/watchlist", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    try { res.json(await storage.getWatchlist(uid)); }
+    catch { res.status(500).json({ message: "Failed to fetch watchlist" }); }
+  });
+
+  app.post("/api/watchlist", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    const symbol = sanitizeSymbol(req.body?.symbol);
+    if (!symbol) return res.status(400).json({ message: "Valid stock symbol required (1–5 letters)" });
+    try {
+      const plan = sessionPlanFromDb(
+        (req.user as { email?: string })?.email,
+        (req.user as { plan?: string | null })?.plan ?? null
+      );
+      const limit = plan && WATCHLIST_LIMITS[plan as keyof typeof WATCHLIST_LIMITS] != null
+        ? WATCHLIST_LIMITS[plan as keyof typeof WATCHLIST_LIMITS]
+        : 0;
+      const current = await storage.getWatchlist(uid);
+      if (current.length >= limit && !current.some((w: { symbol: string }) => w.symbol === symbol)) {
+        return res.status(403).json({ message: `Watchlist limit (${limit}) reached. Upgrade to add more.` });
+      }
+      res.json(await storage.addToWatchlist(uid, symbol));
+    } catch { res.status(500).json({ message: "Failed to add to watchlist" }); }
+  });
+
+  app.delete("/api/watchlist/:symbol", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    const symbol = sanitizeSymbol(req.params.symbol);
+    if (!symbol) return res.status(400).json({ message: "Valid stock symbol required" });
+    try { await storage.removeFromWatchlist(uid, symbol); res.sendStatus(200); }
+    catch { res.status(500).json({ message: "Failed to remove from watchlist" }); }
+  });
+
+  // ── Trade Journal endpoints (user-scoped) ─────────────────────────────────
+  app.get("/api/trade-logs", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    try { res.json(await storage.getTradeLogs(uid)); }
+    catch { res.status(500).json({ message: "Failed to fetch trade logs" }); }
+  });
+
+  app.post("/api/trade-logs", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    try {
+      const { insertTradeLogSchema } = await import("@shared/schema");
+      const body = { ...req.body };
+      delete (body as Record<string, unknown>).userId;
+      const parsed = insertTradeLogSchema.safeParse(body);
+      if (!parsed.success) return res.status(400).json({ message: "Invalid trade log data", errors: parsed.error.flatten() });
+      const { userId: _u, ...log } = parsed.data as InsertTradeLog & { userId?: unknown };
+      if (!sanitizeSymbol(log.symbol)) return res.status(400).json({ message: "Invalid symbol" });
+      res.status(201).json(await storage.insertTradeLog(uid, log));
+    } catch { res.status(500).json({ message: "Failed to save trade log" }); }
+  });
+
+  app.patch("/api/trade-logs/:id/exit", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    try {
+      const id = sanitizeId(req.params.id);
+      if (!id) return res.status(400).json({ message: "Invalid trade log id" });
+      const exitPrice = String(req.body?.exitPrice ?? "").trim();
+      const num = parseFloat(exitPrice);
+      if (!exitPrice || !Number.isFinite(num) || num < 0) return res.status(400).json({ message: "Valid exitPrice required" });
+      const updated = await storage.updateTradeLog(uid, id, { exitPrice, exitedAt: new Date() });
+      res.json(updated);
+    } catch { res.status(500).json({ message: "Failed to update trade log" }); }
+  });
+
+  app.delete("/api/trade-logs/:id", async (req, res) => {
+    const uid = (req.user as { id: number })?.id;
+    if (!uid) return res.status(401).json({ message: "Please log in" });
+    const id = sanitizeId(req.params.id);
+    if (!id) return res.status(400).json({ message: "Invalid trade log id" });
+    try { await storage.deleteTradeLog(uid, id); res.sendStatus(200); }
+    catch { res.status(500).json({ message: "Failed to delete trade log" }); }
+  });
+
+  // Backfill today's alerts — replay 5-min bars from last trading day, insert qualifying breakouts
+  app.post("/api/backfill-todays-alerts", async (_req, res) => {
+    try {
+      const etDate = getOrbFetchDate();
+      console.log(`📥 Backfill starting — fetching 5-min bars for ${etDate} (last trading day)`);
+      const result = await backfillTodaysAlerts();
+      console.log(`📥 Backfill done: ${result.inserted} alerts inserted${result.errors.length ? `, ${result.errors.length} errors` : ""}`);
+      res.json({ ...result, message: `Inserted ${result.inserted} alerts from ${etDate}` });
+    } catch (e) {
+      console.error("Backfill error:", e);
+      res.status(500).json({ message: "Backfill failed", error: String(e) });
+    }
+  });
+
+  // ── Debug: manual test alert (disabled in production) ─────────────────────────
+  app.post("/api/debug/test-alert", async (req, res) => {
+    if (process.env.NODE_ENV === "production") {
+      return res.status(404).json({ message: "Not found" });
+    }
+    try {
+      const now = new Date();
+      const symbol = "TEST";
+      const expiration = todayET(); // yyyy-mm-dd
+      const strike = "100.00";
+      const optionType: "CALL" | "PUT" = "CALL";
+      const entryPremium = "1.23";
+
+      const inserted = await storage.insertTrade({
+        // minimal InsertOptionTrade shape
+        symbol,
+        strikePrice: strike,
+        expirationDate: expiration,
+        optionType,
+        volume: 1,
+        openInterest: 1,
+        impliedVolatility: "0.30",
+        gamma: "0.0100",
+        premium: entryPremium,
+        tradeType: "BUY",
+        strategy: "SINGLE",
+        stockPrice: "100.00",
+        openingHigh: "100.00",
+        openingLow: "100.00",
+        timestamp: now,
+      } as any);
+
+      // Log to Sheets (if configured)
+      await appendTradeToSheet([
+        symbol,            // A: Symbol
+        expiration,        // B: Expiration
+        strike,            // C: Strike
+        entryPremium,      // D: EntryPrice
+        "",                // E: ExitPrice
+        now.toISOString(), // F: EntryTime
+        "",                // G: ExitTime
+        "",                // H: PnL%
+        optionType,        // I: CALL or PUT
+        (inserted as any).id, // J: alertId
+      ]);
+
+      // Insert simple backtest position so Backtest → Today's Live sees it
+      await storage.insertBacktestPosition({
+        alertId: (inserted as any).id,
+        symbol,
+        direction: "LONG",
+        strategy: "SINGLE",
+        strikePrice: strike,
+        optionIV: "0.30",
+        expirationDate: expiration,
+        optionType,
+        stockEntryPrice: "100.00",
+        entryPrice: entryPremium,
+        currentPrice: entryPremium,
+        exitPrice: null,
+        exitTime: null,
+        exitReason: null,
+        pnlPct: "0",
+        status: "OPEN",
+        tradeDate: todayET(),
+      } as any);
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Test alert error:", err);
+      res.status(500).json({ ok: false, message: String(err) });
+    }
+  });
+
+  // Clear all today's live scanner trades and intraday simulation positions (admin only)
+  app.post("/api/trades/clear", async (req, res) => {
+    if (!requireDestructiveClear(res)) return;
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) {
+      return res.status(403).json({ message: "Admin only" });
+    }
+    try {
+      const [alerts] = await Promise.all([
+        db.delete(optionTrades).returning({ id: optionTrades.id }),
+        db.delete(backtestPositions),
+      ]);
+      res.json({ deleted: alerts.length, message: "Live alerts and intraday positions cleared" });
+    } catch (err) {
+      res.status(500).json({ message: "Failed to clear trades" });
+    }
+  });
+
+  // ── Auto-run historical backtest ─────────────────────────────────────────────
+  // Fires 45 seconds after startup so prices are already loaded, then re-runs
+  // every 24 hours so the report always reflects fresh market data.
+  setTimeout(() => {
+    if (backtestJob.status === "idle") {
+      console.log("🤖 Auto-starting 24-month historical backtest...");
+      startBacktestJob(24);
+    }
+  }, 45_000);
+
+  const scheduleDailyBacktest = () => {
+    const now  = new Date();
+    const next = new Date();
+    next.setHours(6, 5, 0, 0); // 6:05 AM ET daily
+    if (next <= now) next.setDate(next.getDate() + 1);
+    const msUntil = next.getTime() - now.getTime();
+    setTimeout(() => {
+      console.log("🔄 Daily 6 AM backtest refresh starting...");
+      if (backtestJob.status !== "running") startBacktestJob(24);
+      scheduleDailyBacktest();
+    }, msUntil);
+  };
+  scheduleDailyBacktest();
+
+  return httpServer;
+}

@@ -1,0 +1,1248 @@
+import { useMemo, useEffect, useState } from "react";
+import { useQuery, useMutation } from "@tanstack/react-query";
+import { Card, Badge, cn, Button } from "./ui-elements";
+import { type OptionTradesListResponse } from "@shared/routes";
+import { 
+  BarChart, 
+  Bar, 
+  XAxis, 
+  YAxis, 
+  Tooltip, 
+  ResponsiveContainer, 
+  Cell,
+  LineChart,
+  Line,
+  ReferenceLine,
+  AreaChart,
+  Area,
+  Label,
+  ComposedChart
+} from "recharts";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { format } from "date-fns";
+import { Zap, Activity, TrendingUp, TrendingDown, Radar, Loader2, BookOpen, CheckCircle2, ShieldCheck, ChevronDown, ChevronUp, Target } from "lucide-react";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
+
+interface VolumeChartProps {
+  trades: OptionTradesListResponse;
+}
+
+function formatTimeET(value: string | Date): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(new Date(value));
+}
+
+const PUT_ONLY  = new Set(["CRM","RCL","MU","BA","META","ADBE","NKE","UNH","TGT","SHOP","DIS","MA","AMD","CRWD","AMAT","SNOW","JNJ","LMT","NET","CAT","ABNB"]);
+const CALL_ONLY = new Set(["GE","TXN","V","TSLA","AMZN","NVDA","COST","PANW","HD","NFLX","GOOGL","UBER","NOW","ARM","AAPL","MSFT","HON","APP","SPY","QQQ"]);
+
+export function VolumeChart({ trades }: VolumeChartProps) {
+  const [highlightedTrade, setHighlightedTrade] = useState<any>(null);
+  const [isDetailsOpen, setIsDetailsOpen] = useState(false);
+  const [activeAlert, setActiveAlert] = useState<string | null>(null);
+  const [orbExpanded, setOrbExpanded] = useState(true);
+  const { toast } = useToast();
+
+  // Log-trade form state
+  const [logFormOpen, setLogFormOpen] = useState(false);
+  const [logStrategy, setLogStrategy] = useState<"SINGLE" | "CREDIT_SPREAD" | "DEBIT_SPREAD">("SINGLE");
+  const [logContracts, setLogContracts] = useState(1);
+  const [logEntryPrice, setLogEntryPrice] = useState("");
+  const [logMidPrice, setLogMidPrice] = useState<string | null>(null); // mid price for slippage comparison
+  const [logNotes, setLogNotes] = useState("");
+  const [logSaved, setLogSaved] = useState(false);
+
+  // Compute the next Friday on or after 14 days from now (options always expire on Fridays)
+  const twoWeekExpiryDate = useMemo(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 14);
+    while (d.getDay() !== 5) d.setDate(d.getDate() + 1);
+    return d;
+  }, []);
+
+  // Live spot prices — near real-time
+  const { data: livePrices } = useQuery<Record<string, number>>({
+    queryKey: ["/api/prices"],
+    refetchInterval: 5_000,
+    staleTime: 0,
+  });
+
+  // ORB scanner status for all symbols — near real-time
+  const { data: orbStatus = [] } = useQuery<any[]>({
+    queryKey: ["/api/orb-status"],
+    refetchInterval: 5_000,
+    staleTime: 0,
+  });
+
+  // Real option flow (call + put volume) from Polygon — near real-time
+  const { data: optionsFlow = {} } = useQuery<Record<string, { callVol: number; putVol: number }>>({
+    queryKey: ["/api/options-flow"],
+    refetchInterval: 10_000,
+    staleTime: 0,
+  });
+
+  // Real 30-day OHLC from Polygon (fetched when dialog opens)
+  const { data: ohlcBars } = useQuery<any[]>({
+    queryKey: ["/api/ohlc", highlightedTrade?.symbol],
+    enabled: isDetailsOpen && !!highlightedTrade?.symbol,
+    staleTime: 60 * 60_000,
+    queryFn: async () => {
+      const res = await fetch(`/api/ohlc?symbol=${highlightedTrade.symbol}`);
+      if (!res.ok) return [];
+      return res.json();
+    },
+  });
+
+  const { data: optionsChain, isLoading: isLoadingChain } = useQuery<any>({
+    queryKey: [
+      "/api/options-chain",
+      highlightedTrade?.symbol,
+      highlightedTrade?.strikePrice,
+      highlightedTrade?.optionType,
+      highlightedTrade?.tradeType,
+      highlightedTrade?.expirationDate,
+    ],
+    enabled: isDetailsOpen && !!highlightedTrade?.symbol,
+    staleTime: 60_000,
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        symbol: highlightedTrade.symbol,
+        strike: String(Number(highlightedTrade.strikePrice)),
+        type: highlightedTrade.optionType,
+        iv: String(highlightedTrade.impliedVolatility ?? 0.25),
+        tradeType: highlightedTrade.tradeType ?? "BUY",
+        expiry: highlightedTrade.expirationDate ?? "",
+      });
+      const res = await fetch(`/api/options-chain?${params}`);
+      if (!res.ok) return null;
+      return res.json();
+    },
+  });
+
+  useEffect(() => {
+    if (activeAlert) {
+      const timer = setTimeout(() => setActiveAlert(null), 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [activeAlert]);
+
+  useEffect(() => {
+    // Set a default ticker if none selected to ensure "the chart" is always visible
+    if (!highlightedTrade && trades.length > 0) {
+      setHighlightedTrade(trades[0]);
+    }
+  }, [trades, highlightedTrade]);
+
+  useEffect(() => {
+    const handleHighlight = (e: any) => {
+      setHighlightedTrade(e.detail);
+    };
+    const handleOpenDetails = (e: any) => {
+      setHighlightedTrade(e.detail);
+      setIsDetailsOpen(true);
+    };
+    window.addEventListener('highlight-trade', handleHighlight);
+    window.addEventListener('open-trade-details', handleOpenDetails);
+    return () => {
+      window.removeEventListener('highlight-trade', handleHighlight);
+      window.removeEventListener('open-trade-details', handleOpenDetails);
+    };
+  }, []);
+
+  // Reset log form when the detail dialog is closed
+  useEffect(() => {
+    if (!isDetailsOpen) {
+      setLogFormOpen(false);
+      setLogSaved(false);
+      setLogStrategy("SINGLE");
+      setLogContracts(1);
+      setLogEntryPrice("");
+      setLogMidPrice(null);
+      setLogNotes("");
+    }
+  }, [isDetailsOpen]);
+
+  // Auto-fill entry price when strategy selection or live pricing changes
+  const optionsChainForLog = useQuery<any>({
+    queryKey: [
+      "/api/options-chain",
+      highlightedTrade?.symbol,
+      highlightedTrade?.strikePrice,
+      highlightedTrade?.optionType,
+      highlightedTrade?.tradeType,
+      highlightedTrade?.expirationDate,
+    ],
+    enabled: false, // we only use the cached result here — the main query below does the fetching
+    staleTime: Infinity,
+  });
+
+  useEffect(() => {
+    if (!logFormOpen) return;
+    const chain = optionsChainForLog.data;
+    const prem = Number(highlightedTrade?.premium ?? 0);
+    const midOf = (leg: any) => leg ? ((leg.bid + leg.ask) / 2) : 0;
+
+    if (logStrategy === "SINGLE") {
+      const mid   = chain?.single ? midOf(chain.single)   : prem;
+      // Fill at ask — buyers pay the ask, not the mid
+      const fill  = chain?.single ? chain.single.ask       : prem * 1.05;
+      setLogMidPrice(mid.toFixed(2));
+      setLogEntryPrice(Math.max(0.01, fill).toFixed(2));
+    } else if (logStrategy === "CREDIT_SPREAD") {
+      // Sell at bid, buy protection at ask — both legs move against you vs mid
+      const mid  = chain?.creditSoldLeg && chain?.creditBoughtLeg
+        ? midOf(chain.creditSoldLeg) - midOf(chain.creditBoughtLeg)
+        : prem * 0.62;
+      const fill = chain?.creditSoldLeg && chain?.creditBoughtLeg
+        ? chain.creditSoldLeg.bid - chain.creditBoughtLeg.ask   // sold @ bid, bought @ ask
+        : prem * 0.62 * 0.93;
+      setLogMidPrice(Math.max(0, mid).toFixed(2));
+      setLogEntryPrice(Math.max(0, fill).toFixed(2));
+    } else {
+      // Debit spread: buy at ask, sell protection at bid
+      const mid  = chain?.debitBoughtLeg && chain?.debitSoldLeg
+        ? midOf(chain.debitBoughtLeg) - midOf(chain.debitSoldLeg)
+        : prem * 0.72 * 0.62;
+      const fill = chain?.debitBoughtLeg && chain?.debitSoldLeg
+        ? chain.debitBoughtLeg.ask - chain.debitSoldLeg.bid     // bought @ ask, sold @ bid
+        : prem * 0.72 * 0.62 * 1.07;
+      setLogMidPrice(Math.max(0, mid).toFixed(2));
+      setLogEntryPrice(Math.max(0, fill).toFixed(2));
+    }
+  }, [logStrategy, logFormOpen, optionsChainForLog.data, highlightedTrade]);
+
+  // Mutation to save a trade log
+  const logMutation = useMutation({
+    mutationFn: (payload: any) => apiRequest("POST", "/api/trade-logs", payload),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/trade-logs"] });
+      setLogSaved(true);
+      toast({ title: "Trade logged!", description: `${highlightedTrade?.symbol} ${logStrategy.replace("_", " ")} saved to your journal.` });
+    },
+    onError: () => toast({ title: "Failed to log trade", variant: "destructive" }),
+  });
+
+  const chartData = useMemo(() => {
+    const tradeMap: Record<string, { calls: number; puts: number }> = {};
+    trades.forEach((t) => {
+      if (!tradeMap[t.symbol]) tradeMap[t.symbol] = { calls: 0, puts: 0 };
+      const vol = Number(t.volume) || 0;
+      if (t.optionType.toUpperCase() === "CALL") tradeMap[t.symbol].calls += vol;
+      else tradeMap[t.symbol].puts += vol;
+    });
+
+    const scored = orbStatus.map((o: any) => {
+      const score = o.status !== "INSIDE"
+        ? 10000 + o.distPct * 800
+        : Math.max(500, 5000 - o.distPct * 900);
+      const isPut  = PUT_ONLY.has(o.symbol);
+      const isCall = CALL_ONLY.has(o.symbol);
+
+      // 1) Real Polygon option flow (preferred)
+      const flow = optionsFlow[o.symbol];
+      let calls: number;
+      let puts: number;
+      if (flow && (flow.callVol > 0 || flow.putVol > 0)) {
+        calls = flow.callVol;
+        puts  = flow.putVol;
+      } else if (tradeMap[o.symbol]) {
+        calls = tradeMap[o.symbol].calls;
+        puts  = tradeMap[o.symbol].puts;
+      } else {
+        calls = isCall ? score : isPut ? score * 0.12 : score * 0.5;
+        puts  = isPut  ? score : isCall ? score * 0.12 : score * 0.5;
+      }
+
+      return {
+        symbol: o.symbol,
+        calls,
+        puts,
+        total: calls + puts,
+        avgGamma: 0,
+        gammaCount: 1,
+        broken: o.status !== "INSIDE",
+      };
+    });
+
+    return scored
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 8);
+  }, [orbStatus, trades, optionsFlow]);
+
+  const gammaTrendData = useMemo(() => {
+    if (!highlightedTrade) return [];
+
+    const spot    = livePrices?.[highlightedTrade.symbol] ?? Number(highlightedTrade.stockPrice);
+    const iv      = Number(highlightedTrade.impliedVolatility) || 0.35;
+    const DTE     = 21;
+    const T       = DTE / 365;
+    const r       = 0.045;
+    const detectedStrike = Number(highlightedTrade.strikePrice);
+    const detectedVol    = Number(highlightedTrade.volume) || 10000;
+
+    // Determine strike spacing based on stock price
+    const spacing = spot < 30 ? 0.5 : spot < 60 ? 1 : spot < 150 ? 2.5 : spot < 300 ? 5 : spot < 600 ? 10 : spot < 1500 ? 25 : 50;
+
+    // Build 13 strikes centred near ATM
+    const centerStrike = Math.round(spot / spacing) * spacing;
+    const strikes: number[] = [];
+    for (let i = -6; i <= 6; i++) strikes.push(parseFloat((centerStrike + i * spacing).toFixed(4)));
+
+    return strikes.map(K => {
+      const d1   = (Math.log(spot / K) + (r + 0.5 * iv * iv) * T) / (iv * Math.sqrt(T));
+      const phi  = Math.exp(-0.5 * d1 * d1) / Math.sqrt(2 * Math.PI);
+      const gamma = phi / (spot * iv * Math.sqrt(T));
+
+      // Simulate OI concentration — denser near ATM, lighter OTM
+      const moneyness = Math.abs(K - spot) / (spot * iv);
+      const oiSim     = Math.exp(-0.5 * moneyness * moneyness) * detectedVol;
+      // Boost volume at the detected strike to show the actual signal
+      const volume = Math.abs(K - detectedStrike) < spacing * 0.6 ? detectedVol : oiSim * 0.6;
+
+      return {
+        strike: K,
+        gamma: parseFloat(gamma.toFixed(6)),
+        volume: Math.round(volume),
+        isDetected: Math.abs(K - detectedStrike) < spacing * 0.6,
+      };
+    }).sort((a, b) => a.strike - b.strike);
+  }, [highlightedTrade, livePrices]);
+
+
+  const CustomTooltip = ({ active, payload, label }: any) => {
+    if (active && payload && payload.length) {
+      return (
+        <div className="bg-card/95 border border-border p-3 rounded-lg shadow-xl backdrop-blur-md">
+          <p className="font-display font-bold mb-2">Strike: ${label}</p>
+          <div className="space-y-1 font-mono text-sm">
+            {payload[0] && payload[0].name === "calls" ? (
+              <>
+                <p className="text-[hsl(var(--success))]">Calls: {payload[0].value?.toLocaleString()}</p>
+                <p className="text-[hsl(var(--danger))]">Puts: {payload[1]?.value?.toLocaleString()}</p>
+              </>
+            ) : (
+              <>
+                <p className="text-primary font-bold">Gamma: {Number(payload[0]?.value || 0).toFixed(4)}</p>
+                {payload[1] && <p className="text-secondary">Volume: {payload[1].value?.toLocaleString()}</p>}
+              </>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return null;
+  };
+
+  return (
+    <div className="flex flex-col gap-6">
+      {activeAlert && (
+        <div className="fixed top-6 right-6 z-[100] animate-in fade-in slide-in-from-top-4 duration-500">
+          <div className="bg-primary border-2 border-primary-foreground/20 text-primary-foreground px-6 py-4 rounded-xl shadow-2xl backdrop-blur-xl flex items-center gap-4 min-w-[300px]">
+            <Zap className="w-6 h-6 animate-pulse" />
+            <div className="flex flex-col">
+              <span className="text-xs font-black uppercase tracking-[0.2em] opacity-70">System Execution</span>
+              <span className="font-display font-bold text-sm tracking-tight">{activeAlert}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <Card className="h-full min-h-[300px] flex flex-col p-5">
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="font-display font-semibold text-foreground">Volume Distribution</h3>
+          {Object.keys(optionsFlow).length > 0 && (
+            <span className="text-[10px] text-emerald-400/80 font-medium uppercase tracking-wider">Live Option Flow</span>
+          )}
+        </div>
+        <div className="flex-1 w-full min-h-[250px]">
+          {chartData.length > 0 ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
+                <XAxis 
+                  dataKey="symbol" 
+                  axisLine={false} 
+                  tickLine={false} 
+                  tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 12, fontFamily: 'var(--font-mono)' }} 
+                  dy={10}
+                />
+                <YAxis 
+                  axisLine={false} 
+                  tickLine={false} 
+                  tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 12, fontFamily: 'var(--font-mono)' }}
+                  tickFormatter={(val) => val >= 1000 ? `${(val/1000).toFixed(1)}k` : val}
+                />
+                <Tooltip cursor={{ fill: 'hsl(var(--muted)/0.5)' }} content={<CustomTooltip />} />
+                <Bar dataKey="calls" stackId="a" fill="hsl(var(--success))" radius={[0, 0, 4, 4]}>
+                  {chartData.map((entry, index) => (
+                    <Cell 
+                      key={`cell-${index}`} 
+                      fill={highlightedTrade?.symbol === entry.symbol ? 'hsl(var(--primary))' : 'hsl(var(--success))'} 
+                    />
+                  ))}
+                </Bar>
+                <Bar dataKey="puts" stackId="a" fill="hsl(var(--danger))" radius={[4, 4, 0, 0]}>
+                  {chartData.map((entry, index) => (
+                    <Cell 
+                      key={`cell-${index}`} 
+                      fill={highlightedTrade?.symbol === entry.symbol ? 'hsl(var(--primary)/0.8)' : 'hsl(var(--danger))'} 
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          ) : (
+            <div className="w-full h-full flex items-center justify-center text-muted-foreground text-sm">
+              Insufficient data
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {highlightedTrade && (() => {
+        const liveSpot = livePrices?.[highlightedTrade.symbol];
+        const spotDisplay = liveSpot ?? Number(highlightedTrade.stockPrice);
+        const detectedStrike = Number(highlightedTrade.strikePrice);
+        const pctFromSpot = liveSpot ? ((detectedStrike - liveSpot) / liveSpot * 100) : null;
+        const otmLabel = pctFromSpot !== null
+          ? `${Math.abs(pctFromSpot).toFixed(1)}% ${pctFromSpot > 0 ? 'OTM' : 'ITM'}`
+          : null;
+        return (
+          <Card className="p-5 flex flex-col gap-4 animate-in fade-in slide-in-from-right-4 duration-300 border-primary/20 bg-primary/5">
+            <div className="flex items-center justify-between">
+              <div className="space-y-1">
+                <h3 className="font-display font-semibold text-lg text-foreground flex items-center gap-2">
+                  <Activity className="w-5 h-5 text-primary" />
+                  Gamma Distribution · {highlightedTrade.symbol}
+                </h3>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Badge variant="outline" className="font-mono" data-testid="badge-live-spot">
+                    {liveSpot ? '● LIVE' : 'SPOT'} ${spotDisplay.toFixed(2)}
+                  </Badge>
+                  <Badge variant="outline" className="font-mono text-[10px]" data-testid="badge-detected-strike">
+                    Strike ${(() => { const v = detectedStrike; return v % 1 === 0 ? v.toFixed(0) : v.toFixed(2); })()} {highlightedTrade.optionType}
+                  </Badge>
+                  {otmLabel && (
+                    <Badge className="font-mono text-[10px] bg-amber-500/20 text-amber-400 border-none" data-testid="badge-otm">
+                      {otmLabel}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => setIsDetailsOpen(true)}
+                className="h-9 shadow-lg shadow-primary/20"
+                data-testid="button-analyze-trade"
+              >
+                Analyze Trade
+              </Button>
+            </div>
+
+            <div className="h-[300px] w-full relative border border-border/50 rounded-lg bg-background/50 overflow-x-auto overflow-y-hidden">
+              {gammaTrendData.length > 1 ? (
+                <div style={{ minWidth: `${Math.max(gammaTrendData.length * 68, 700)}px`, height: '100%' }}>
+                <ComposedChart width={Math.max(gammaTrendData.length * 68, 700)} height={300} data={gammaTrendData} margin={{ top: 16, right: 24, left: -10, bottom: 28 }}>
+                    <defs>
+                      <linearGradient id="gammaGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%"  stopColor="hsl(var(--primary))" stopOpacity={0.35}/>
+                        <stop offset="95%" stopColor="hsl(var(--primary))" stopOpacity={0}/>
+                      </linearGradient>
+                    </defs>
+                    <XAxis
+                      dataKey="strike"
+                      type="number"
+                      domain={['dataMin - 5', 'dataMax + 5']}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 10, fontFamily: 'var(--font-mono)' }}
+                      tickFormatter={(v) => `$${v}`}
+                      label={{ value: 'Strike Price', position: 'insideBottom', offset: -10, fill: 'hsl(var(--muted-foreground))', fontSize: 10 }}
+                    />
+                    <YAxis
+                      yAxisId="vol"
+                      orientation="right"
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 9 }}
+                      tickFormatter={(v) => v >= 1000 ? `${(v/1000).toFixed(0)}k` : v}
+                      width={36}
+                    />
+                    <YAxis
+                      yAxisId="gamma"
+                      orientation="left"
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 9 }}
+                      tickFormatter={(v) => v.toFixed(3)}
+                      width={42}
+                    />
+                    <Tooltip
+                      content={({ active, payload, label }) => {
+                        if (!active || !payload?.length) return null;
+                        return (
+                          <div className="bg-card/95 border border-border p-2 rounded-lg shadow-xl text-[10px] font-mono">
+                            <p className="text-muted-foreground mb-1">Strike ${label}</p>
+                            {payload.map((p: any) => (
+                              <p key={p.name} style={{ color: p.color }}>
+                                {p.name === 'volume' ? `Volume: ${Number(p.value).toLocaleString()}` : `Gamma: ${Number(p.value).toFixed(4)}`}
+                              </p>
+                            ))}
+                          </div>
+                        );
+                      }}
+                    />
+                    <Bar yAxisId="vol" dataKey="volume" name="volume" fill="hsl(var(--success)/0.25)" radius={[2,2,0,0]}>
+                      {gammaTrendData.map((entry, i) => (
+                        <Cell
+                          key={i}
+                          fill={(entry as any).isDetected
+                            ? 'hsl(var(--primary)/0.70)'
+                            : entry.strike > (liveSpot ?? spotDisplay)
+                              ? 'hsl(var(--success)/0.35)'
+                              : 'hsl(var(--danger)/0.35)'}
+                        />
+                      ))}
+                    </Bar>
+                    <Area
+                      yAxisId="gamma"
+                      type="monotone"
+                      dataKey="gamma"
+                      name="gamma"
+                      stroke="hsl(var(--primary))"
+                      fill="url(#gammaGrad)"
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                    {liveSpot && (
+                      <ReferenceLine yAxisId="gamma" x={liveSpot} stroke="hsl(var(--primary))" strokeWidth={2}>
+                        <Label value="SPOT" position="top" fill="hsl(var(--primary))" fontSize={10} fontWeight="bold" />
+                      </ReferenceLine>
+                    )}
+                    <ReferenceLine yAxisId="gamma" x={detectedStrike} stroke="hsl(var(--warning))" strokeDasharray="4 3" strokeWidth={1.5}>
+                      <Label value={`K $${(() => { const v = detectedStrike; return v % 1 === 0 ? v.toFixed(0) : v.toFixed(2); })()}`} position="insideTopRight" fill="hsl(var(--warning))" fontSize={9} />
+                    </ReferenceLine>
+                  </ComposedChart>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center h-full text-muted-foreground text-xs gap-2">
+                  <Activity className="w-6 h-6 opacity-30" />
+                  <span>Accumulating flow data for {highlightedTrade.symbol}…</span>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 text-[10px] uppercase tracking-tighter font-semibold border-t border-border/50 pt-3">
+              <div className="flex items-center gap-1.5 text-primary">
+                <div className="w-3 h-3 rounded-sm bg-primary/30 border border-primary/60" />
+                Gamma Exposure
+              </div>
+              <div className="flex items-center gap-1.5 text-emerald-400">
+                <div className="w-3 h-3 rounded-sm bg-emerald-500/35 border border-emerald-500/50" />
+                Call Side Vol
+              </div>
+              <div className="flex items-center gap-1.5 text-red-400">
+                <div className="w-3 h-3 rounded-sm bg-red-500/35 border border-red-500/50" />
+                Put Side Vol
+              </div>
+            </div>
+          </Card>
+        );
+      })()}
+
+      <Dialog open={isDetailsOpen} onOpenChange={setIsDetailsOpen}>
+        <DialogContent className="max-w-2xl max-h-[92vh] flex flex-col overflow-hidden bg-card border-border shadow-2xl p-0">
+          <DialogHeader className="px-6 pt-4 pb-3 border-b border-border/50 shrink-0">
+            <div className="flex items-center justify-between">
+              <Badge className="text-xs px-2.5 py-0.5 bg-primary/20 text-primary border-primary/30 uppercase tracking-widest font-bold">
+                {highlightedTrade?.symbol} Alert
+              </Badge>
+              <div className="flex gap-2">
+                <Badge variant="outline" className="font-mono text-xs">
+                  IV: {(Number(highlightedTrade?.impliedVolatility) * 100).toFixed(1)}%
+                </Badge>
+                <Badge variant="outline" className="font-mono text-xs">
+                  Gamma: {Number(highlightedTrade?.gamma).toFixed(4)}
+                </Badge>
+              </div>
+            </div>
+            <DialogTitle className="text-2xl font-display font-bold pt-2 flex items-center gap-3">
+              <span className={highlightedTrade?.optionType === "CALL" ? "text-[hsl(var(--success))]" : "text-[hsl(var(--danger))]"}>
+                {highlightedTrade?.optionType}
+              </span>
+              ${Number(highlightedTrade?.strikePrice).toFixed(2)}
+              <span className="text-sm font-normal text-muted-foreground ml-1">
+                exp{" "}
+                <span className="text-foreground font-bold">
+                  {(() => {
+                    const raw = highlightedTrade?.expirationDate;
+                    if (raw && raw.match(/^\d{4}-\d{2}-\d{2}$/)) {
+                      return format(new Date(raw + "T12:00:00"), "MMM d, yyyy");
+                    }
+                    return optionsChain?.tradeExpiry
+                      ? format(new Date(optionsChain.tradeExpiry + "T12:00:00"), "MMM d, yyyy")
+                      : format(twoWeekExpiryDate, "MMM d, yyyy");
+                  })()}
+                </span>
+              </span>
+            </DialogTitle>
+          </DialogHeader>
+
+          <div className="overflow-y-auto flex-1 px-6 pb-4">
+
+          <div className="grid grid-cols-3 gap-3 py-2">
+            <div className="space-y-1">
+              <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Rel. Volume</p>
+              <p className="text-lg font-mono font-bold leading-none">
+                {Number(highlightedTrade?.volume).toLocaleString()}
+                <span className="text-[10px] text-muted-foreground ml-1">Contracts</span>
+              </p>
+              <p className="text-xs font-bold flex items-center gap-1 text-[hsl(var(--warning))]">
+                <TrendingUp className="w-3 h-3" />
+                {((Number(highlightedTrade?.volume) / Number(highlightedTrade?.openInterest)) * 100).toFixed(1)}% vs OI
+              </p>
+            </div>
+            <div className="space-y-1">
+              <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Premium</p>
+              <p className="text-lg font-mono font-bold leading-none text-foreground">
+                ${Number(highlightedTrade?.premium).toFixed(2)}
+              </p>
+              <p className="text-[10px] text-muted-foreground font-medium italic">${(Number(highlightedTrade?.premium) * 100).toLocaleString()}/unit</p>
+            </div>
+            <div className="space-y-1">
+              <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Sentiment</p>
+              <Badge variant={highlightedTrade?.tradeType === "BUY" ? "success" : "danger"} className="h-6 px-3 text-xs font-black italic">
+                {highlightedTrade?.tradeType} SIDE
+              </Badge>
+              <p className="text-[10px] text-muted-foreground font-bold mt-0.5 uppercase">Aggressive</p>
+            </div>
+          </div>
+
+          {/* Signal Conditions — 5-condition scorecard */}
+          {(() => {
+            const t       = highlightedTrade;
+            if (!t) return null;
+            const gamma   = Number(t.gamma);
+            const volume  = Number(t.volume);
+            const oi      = Number(t.openInterest);
+            const prem    = Number(t.premium);
+            const spot    = Number(t.stockPrice);
+            const orbH    = Number(t.openingHigh);
+            const orbL    = Number(t.openingLow);
+            const isCall  = t.optionType?.toUpperCase() === "CALL";
+            const notional = volume * prem * 100;
+            const volOI   = oi > 0 ? volume / oi : 0;
+
+            const conditions = [
+              {
+                key: "ORB",
+                label: "Opening Range Break",
+                pass: isCall ? spot > orbH : spot < orbL,
+                detail: isCall
+                  ? `$${spot.toFixed(2)} > $${orbH.toFixed(2)} high`
+                  : `$${spot.toFixed(2)} < $${orbL.toFixed(2)} low`,
+                color: "orange",
+              },
+              {
+                key: "γ",
+                label: "Gamma Level",
+                pass: gamma >= 0.005,
+                detail: `${gamma.toFixed(4)} ≥ 0.005`,
+                color: "yellow",
+              },
+              {
+                key: "V/OI",
+                label: "Volume / Open Interest",
+                pass: volOI >= 0.8,
+                detail: `${volOI.toFixed(2)}× ratio`,
+                color: "blue",
+              },
+              {
+                key: "$$$",
+                label: "Notional Size",
+                pass: notional >= 75_000,
+                detail: `$${(notional / 1_000).toFixed(0)}k premium flow`,
+                color: "green",
+              },
+              {
+                key: "BLK",
+                label: "Block Trade",
+                pass: volume >= 150,
+                detail: `${volume.toLocaleString()} contracts`,
+                color: "purple",
+              },
+            ] as const;
+
+            const passCount = conditions.filter(c => c.pass).length;
+
+            const colorMap: Record<string, string> = {
+              orange: "text-orange-400 border-orange-400/30 bg-orange-400/5",
+              yellow: "text-yellow-400 border-yellow-400/30 bg-yellow-400/5",
+              blue:   "text-blue-400   border-blue-400/30   bg-blue-400/5",
+              green:  "text-green-400  border-green-400/30  bg-green-400/5",
+              purple: "text-purple-400 border-purple-400/30 bg-purple-400/5",
+            };
+
+            return (
+              <div className="mb-3 rounded-xl border border-border/50 bg-muted/30 p-3">
+                <div className="flex items-center justify-between mb-2">
+                  <h4 className="text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 text-muted-foreground">
+                    <ShieldCheck className="w-3.5 h-3.5" /> Signal Conditions
+                  </h4>
+                  <span className={cn(
+                    "text-[10px] font-black font-mono px-2 py-0.5 rounded border",
+                    passCount >= 3
+                      ? "text-[hsl(var(--warning))] border-[hsl(var(--warning))]/40 bg-[hsl(var(--warning))]/10"
+                      : "text-muted-foreground border-muted/30"
+                  )}>
+                    {passCount}/5 PASSED
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {conditions.map(c => (
+                    <div
+                      key={c.key}
+                      className={cn(
+                        "flex flex-col items-center gap-0.5 border rounded-lg p-1.5 text-center",
+                        c.pass ? colorMap[c.color] : "text-muted-foreground/30 border-muted/15 bg-transparent"
+                      )}
+                    >
+                      <span className="text-[11px] font-black font-mono">{c.key}</span>
+                      <span className="text-[8px] font-semibold uppercase leading-tight opacity-80">{c.label}</span>
+                      <span className="text-[8px] font-mono opacity-70 mt-0.5">{c.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Opening Range Breakdown — clickable expandable panel */}
+          {(() => {
+            const t = highlightedTrade;
+            if (!t) return null;
+            const spot  = Number(t.stockPrice);
+            const orbH  = Number(t.openingHigh);
+            const orbL  = Number(t.openingLow);
+            const isCall = t.optionType?.toUpperCase() === "CALL";
+            const rangeWidth = ((orbH - orbL) / orbL) * 100;
+            const aboveRange = spot > orbH;
+            const belowRange = spot < orbL;
+
+            // Clamp position within range for the visual bar (0–100%)
+            const barPct = Math.max(0, Math.min(100,
+              ((spot - orbL) / (orbH - orbL)) * 100
+            ));
+
+            const statusLabel = aboveRange ? "ABOVE RANGE ↑" : belowRange ? "BELOW RANGE ↓" : "INSIDE RANGE";
+            const statusColor = aboveRange
+              ? "text-emerald-400 border-emerald-400/40 bg-emerald-400/10"
+              : belowRange
+              ? "text-rose-400 border-rose-400/40 bg-rose-400/10"
+              : "text-yellow-400 border-yellow-400/40 bg-yellow-400/10";
+
+            const orbPasses = isCall ? aboveRange : belowRange;
+
+            return (
+              <div className="mb-3 rounded-xl border border-orange-400/20 bg-orange-400/5 overflow-hidden">
+                <button
+                  data-testid="button-orb-expand"
+                  className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-orange-400/10 transition-colors"
+                  onClick={() => setOrbExpanded(v => !v)}
+                >
+                  <div className="flex items-center gap-2">
+                    <Target className="w-3.5 h-3.5 text-orange-400" />
+                    <span className="text-[10px] font-black uppercase tracking-widest text-orange-400">Opening Range Breakdown</span>
+                    <span className={cn("text-[9px] font-black font-mono px-1.5 py-0.5 rounded border", statusColor)}>
+                      {statusLabel}
+                    </span>
+                    {orbPasses && <span className="text-[9px] font-black text-orange-400">✓ ORB TRIGGERED</span>}
+                  </div>
+                  {orbExpanded
+                    ? <ChevronUp className="w-3.5 h-3.5 text-orange-400/60" />
+                    : <ChevronDown className="w-3.5 h-3.5 text-orange-400/60" />}
+                </button>
+
+                {orbExpanded && (
+                  <div className="px-3 pb-3 flex flex-col gap-3">
+                    {/* Key data grid */}
+                    <div className="grid grid-cols-4 gap-2">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">ORB High</span>
+                        <span className="text-xs font-mono font-bold text-emerald-400">${orbH.toFixed(2)}</span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">ORB Low</span>
+                        <span className="text-xs font-mono font-bold text-rose-400">${orbL.toFixed(2)}</span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Current Price</span>
+                        <span className="text-xs font-mono font-bold text-white">${spot.toFixed(2)}</span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Range Width</span>
+                        <span className="text-xs font-mono font-bold text-orange-400">{rangeWidth.toFixed(2)}%</span>
+                      </div>
+                    </div>
+
+                    {/* Visual price bar */}
+                    <div className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[8px] font-mono text-muted-foreground">
+                        <span className="text-rose-400">${orbL.toFixed(2)} LOW</span>
+                        <span className="text-emerald-400">HIGH ${orbH.toFixed(2)}</span>
+                      </div>
+                      <div className="relative h-5 rounded-md bg-muted/40 border border-white/10 overflow-visible">
+                        {/* ORB zone fill */}
+                        <div className="absolute inset-0 rounded-md bg-orange-400/10" />
+                        {/* Low marker */}
+                        <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-rose-400/60" />
+                        {/* High marker */}
+                        <div className="absolute right-0 top-0 bottom-0 w-0.5 bg-emerald-400/60" />
+                        {/* Price cursor */}
+                        <div
+                          className={cn(
+                            "absolute top-0 bottom-0 w-0.5 transition-all",
+                            aboveRange ? "bg-emerald-400" : belowRange ? "bg-rose-400" : "bg-white"
+                          )}
+                          style={{ left: aboveRange ? "100%" : belowRange ? "0%" : `${barPct}%` }}
+                        >
+                          <div className={cn(
+                            "absolute -top-4 left-1/2 -translate-x-1/2 text-[8px] font-mono font-black whitespace-nowrap px-1 rounded",
+                            aboveRange ? "text-emerald-400" : belowRange ? "text-rose-400" : "text-white"
+                          )}>
+                            ${spot.toFixed(2)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-[8px] text-muted-foreground text-center">
+                        {aboveRange
+                          ? `Price is $${(spot - orbH).toFixed(2)} (+${((spot - orbH) / orbH * 100).toFixed(2)}%) above the opening high`
+                          : belowRange
+                          ? `Price is $${(orbL - spot).toFixed(2)} (${((spot - orbL) / orbL * 100).toFixed(2)}%) below the opening low`
+                          : `Price is inside the opening range · ${((spot - orbL) / (orbH - orbL) * 100).toFixed(0)}% from low`}
+                      </div>
+                    </div>
+
+                    {/* Strategy hint */}
+                    <div className={cn(
+                      "rounded-lg border px-2.5 py-1.5 text-[9px] leading-relaxed",
+                      orbPasses
+                        ? "border-orange-400/30 bg-orange-400/5 text-orange-300"
+                        : "border-muted/20 bg-muted/10 text-muted-foreground"
+                    )}>
+                      {orbPasses
+                        ? isCall
+                          ? `✓ CALL ORB signal confirmed — price broke above the ${rangeWidth.toFixed(2)}% opening range. Bullish momentum bias.`
+                          : `✓ PUT ORB signal confirmed — price broke below the ${rangeWidth.toFixed(2)}% opening range. Bearish momentum bias.`
+                        : `ORB not yet triggered. ${isCall ? "Needs price above $" + orbH.toFixed(2) + " to confirm bullish break." : "Needs price below $" + orbL.toFixed(2) + " to confirm bearish break."}`}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+            <div className="mb-3 h-[180px] w-full border border-border/50 rounded-xl bg-slate-950 p-3 relative overflow-hidden shadow-inner">
+            <div className="absolute top-4 left-5 z-10">
+              <div className="flex items-center gap-2">
+                <span className="text-base font-mono font-black text-white tracking-tighter">${Number(highlightedTrade?.stockPrice || 0).toFixed(2)}</span>
+                <Badge className="bg-blue-500 text-white hover:bg-blue-600 text-[10px] font-bold px-2 py-0">SPOT</Badge>
+                {ohlcBars && ohlcBars.length > 1 && (() => {
+                  const last = ohlcBars[ohlcBars.length - 1];
+                  const prev = ohlcBars[ohlcBars.length - 2];
+                  const chg = ((last.close - prev.close) / prev.close * 100);
+                  return (
+                    <span className={`text-[11px] font-bold font-mono ${chg >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {chg >= 0 ? "+" : ""}{chg.toFixed(2)}%
+                    </span>
+                  );
+                })()}
+              </div>
+            </div>
+
+            {ohlcBars && ohlcBars.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={ohlcBars} margin={{ top: 60, right: 10, left: 10, bottom: 10 }}>
+                  <defs>
+                    <linearGradient id="priceGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.25}/>
+                      <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
+                    </linearGradient>
+                  </defs>
+                  <XAxis dataKey="date" tick={{ fontSize: 9, fill: "#64748b" }} tickFormatter={d => format(new Date(d + "T12:00:00"), "MMM d")} interval="preserveStartEnd" />
+                  <YAxis hide domain={["auto", "auto"]} />
+                  <Tooltip
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const d = payload[0].payload;
+                      return (
+                        <div className="bg-slate-900 border border-slate-700 rounded-lg p-2 text-[10px] font-mono">
+                          <p className="text-slate-400 mb-1">{d.date}</p>
+                          <p className="text-white">O: ${d.open.toFixed(2)}</p>
+                          <p className="text-emerald-400">H: ${d.high.toFixed(2)}</p>
+                          <p className="text-rose-400">L: ${d.low.toFixed(2)}</p>
+                          <p className="text-blue-400 font-bold">C: ${d.close.toFixed(2)}</p>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Area type="monotone" dataKey="close" stroke="#3b82f6" strokeWidth={2} fill="url(#priceGrad)" dot={false} isAnimationActive={false} />
+                  <ReferenceLine y={Number(highlightedTrade?.strikePrice)} stroke="#f59e0b" strokeDasharray="4 3" strokeWidth={2}>
+                    <Label value={`STRIKE $${(() => { const v = Number(highlightedTrade?.strikePrice); return v % 1 === 0 ? v.toFixed(0) : v.toFixed(2); })()}`} position="right" fill="#f59e0b" fontSize={9} fontWeight="bold" />
+                  </ReferenceLine>
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="flex items-center justify-center h-full">
+                <Loader2 className="w-5 h-5 animate-spin text-slate-500" />
+              </div>
+            )}
+
+            <div className="absolute bottom-3 right-5 text-[9px] font-black text-slate-600 uppercase tracking-[0.2em]">
+              30-Day Price · Polygon
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-muted/40 border border-white/5 backdrop-blur-sm">
+            <h4 className="text-[10px] font-black uppercase tracking-widest mb-3 flex items-center gap-2 text-yellow-500">
+              <Zap className="w-4 h-4" /> Strategy Breakdown
+            </h4>
+            {(() => {
+              const prem = Number(highlightedTrade?.premium ?? 0);
+              const hasRealData = !!optionsChain && !isLoadingChain;
+
+              // Option TYPE drives strategy direction: CALL flow → call strategies (bullish),
+              // PUT flow → put strategies (bearish). BUY/SELL side is sentiment only.
+              const localBullish = highlightedTrade?.optionType === 'CALL';
+              const isBullish: boolean = hasRealData ? (optionsChain.isBullish ?? localBullish) : localBullish;
+
+              // Option types per leg — from API when available, derived otherwise
+              const singleType  = hasRealData ? (optionsChain.singleType ?? (isBullish ? 'call' : 'put')) : (isBullish ? 'call' : 'put');
+              const creditType  = hasRealData ? (optionsChain.creditType  ?? (isBullish ? 'put'  : 'call')) : (isBullish ? 'put'  : 'call');
+              const debitType   = hasRealData ? (optionsChain.debitType   ?? (isBullish ? 'call' : 'put'))  : (isBullish ? 'call' : 'put');
+
+              // Strike formatter — preserves half-dollar increments ($207.50 not $208)
+              const fmtK = (n: number | string) => { const v = Number(n); return v % 1 === 0 ? v.toFixed(0) : v.toFixed(2); };
+
+              const midOf = (leg: any) => leg ? ((leg.bid + leg.ask) / 2) : null;
+
+              const singleCost = hasRealData && optionsChain.single
+                ? midOf(optionsChain.single) ?? prem
+                : prem;
+              const singleTotal = singleCost * 100;
+
+              const soldLeg = hasRealData && optionsChain.creditSoldLeg
+                ? midOf(optionsChain.creditSoldLeg) ?? prem
+                : prem;
+              const boughtLeg = hasRealData && optionsChain.creditBoughtLeg
+                ? midOf(optionsChain.creditBoughtLeg) ?? prem * 0.38
+                : prem * 0.38;
+              const netCredit = soldLeg - boughtLeg;
+              const creditMaxProfit = netCredit * 100;
+              const creditMaxLoss = (5 - netCredit) * 100;
+
+              const debitBuyLeg = hasRealData && optionsChain.debitBoughtLeg
+                ? midOf(optionsChain.debitBoughtLeg) ?? prem * 0.72
+                : prem * 0.72;
+              const debitSellLeg = hasRealData && optionsChain.debitSoldLeg
+                ? midOf(optionsChain.debitSoldLeg) ?? prem * 0.72 * 0.38
+                : prem * 0.72 * 0.38;
+              const netDebit = debitBuyLeg - debitSellLeg;
+              const debitMaxRisk = netDebit * 100;
+              const debitMaxProfit = (5 - netDebit) * 100;
+              const priceLabel = hasRealData ? "Mid" : "Est";
+
+              // Expiry dates
+              const tradeExpiry = highlightedTrade?.expirationDate;
+              const debitExpiry = optionsChain?.debitExpiry;
+              const creditExpiryDate = optionsChain?.creditExpiry;
+
+              // Spread name labels
+              const creditName = isBullish ? 'Bull Put Credit Spread' : 'Bear Call Credit Spread';
+              const debitName  = isBullish ? 'Bull Call Debit Spread'  : 'Bear Put Debit Spread';
+              const creditDir  = isBullish ? 'above' : 'below';
+
+              return (
+                <div className="grid grid-cols-1 gap-2">
+                  {/* ── Choice 1: Single Option ── */}
+                  <div className="p-3 rounded-xl border-2 border-emerald-500/20 bg-emerald-500/5 flex flex-col gap-1.5 shadow-sm">
+                    <div className="flex justify-between items-center border-b border-emerald-500/10 pb-1.5">
+                      <span className="text-[11px] font-black text-emerald-400 uppercase tracking-wider">Choice 1: Single Option</span>
+                      <div className="flex items-center gap-1.5">
+                        {tradeExpiry && (
+                          <Badge className="bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] border-none font-mono">
+                            Exp {format(new Date(tradeExpiry + "T12:00:00"), "MMM d, yyyy")}
+                          </Badge>
+                        )}
+                        <Badge className="bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30 text-[9px] border-none">High Delta</Badge>
+                      </div>
+                    </div>
+                    <div className="py-1">
+                      <div className="text-lg font-mono font-bold text-white tracking-tight">
+                        <span className="text-emerald-400">BUY</span> {highlightedTrade?.symbol} ${fmtK(highlightedTrade?.strikePrice ?? 0)} {singleType.toUpperCase()}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-4 pt-1 border-t border-emerald-500/10 mt-1">
+                      {isLoadingChain ? (
+                        <div className="flex items-center gap-2 text-muted-foreground text-xs">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Fetching live price...
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Cost/Contract</p>
+                            <p className="text-base font-mono font-bold text-emerald-400">${singleCost.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${singleTotal.toFixed(0)} total)</span></p>
+                          </div>
+                          <div>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Max Risk</p>
+                            <p className="text-base font-mono font-bold text-rose-400">${singleTotal.toFixed(0)}</p>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-muted-foreground leading-relaxed font-medium">
+                      Follow the {highlightedTrade?.optionType} flow — long {singleType} position following the detected {highlightedTrade?.optionType?.toLowerCase()} activity.
+                    </p>
+                  </div>
+
+                  {/* ── Choice 2: Credit Spread ── */}
+                  <div className="p-3 rounded-xl border-2 border-blue-500/20 bg-blue-500/5 flex flex-col gap-1.5 shadow-sm">
+                    <div className="flex justify-between items-center border-b border-blue-500/10 pb-1.5">
+                      <span className="text-[11px] font-black text-blue-400 uppercase tracking-wider">Choice 2: Credit Spread</span>
+                      <div className="flex items-center gap-1.5">
+                        {creditExpiryDate && (
+                          <Badge className="bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] border-none font-mono">
+                            Exp {format(new Date(creditExpiryDate + "T12:00:00"), "MMM d")} ({optionsChain.creditDTE}d)
+                          </Badge>
+                        )}
+                        <Badge className="bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 text-[9px] border-none">Income Play</Badge>
+                      </div>
+                    </div>
+                    <div className="py-1 flex flex-col gap-1">
+                      <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
+                        <span className="text-rose-400 w-10">SELL</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.creditSoldStrike ?? highlightedTrade?.strikePrice ?? 0)} {creditType.toUpperCase()}
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${soldLeg.toFixed(2)}</span>
+                      </div>
+                      <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
+                        <span className="text-emerald-400 w-10">BUY</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.creditBoughtStrike ?? (Number(highlightedTrade?.strikePrice ?? 0) + (isBullish ? -5 : 5)))} {creditType.toUpperCase()}
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${boughtLeg.toFixed(2)}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-4 pt-1 border-t border-blue-500/10 mt-1">
+                      {isLoadingChain ? (
+                        <div className="flex items-center gap-2 text-muted-foreground text-xs">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Fetching live prices...
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Credit</p>
+                            <p className="text-base font-mono font-bold text-emerald-400">${netCredit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${creditMaxProfit.toFixed(0)} max profit)</span></p>
+                          </div>
+                          <div>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Max Risk</p>
+                            <p className="text-base font-mono font-bold text-rose-400">${creditMaxLoss.toFixed(0)}</p>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-muted-foreground leading-relaxed font-medium">
+                      {creditName} — shortest expiry for maximum decay. Profit if {highlightedTrade?.symbol} stays {creditDir} the sold strike at expiry.
+                    </p>
+                  </div>
+
+                  {/* ── Choice 3: Debit Spread ── */}
+                  <div className="p-3 rounded-xl border-2 border-purple-500/20 bg-purple-500/5 flex flex-col gap-1.5 shadow-sm">
+                    <div className="flex justify-between items-center border-b border-purple-500/10 pb-1.5">
+                      <span className="text-[11px] font-black text-purple-400 uppercase tracking-wider">Choice 3: Debit Spread</span>
+                      <div className="flex items-center gap-1.5">
+                        {debitExpiry && (
+                          <Badge className="bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] border-none font-mono">
+                            Exp {format(new Date(debitExpiry + "T12:00:00"), "MMM d, yyyy")}
+                          </Badge>
+                        )}
+                        <Badge className="bg-purple-500/20 text-purple-400 hover:bg-purple-500/30 text-[9px] border-none">Defined Risk</Badge>
+                      </div>
+                    </div>
+                    <div className="py-1 flex flex-col gap-1">
+                      <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
+                        <span className="text-emerald-400 w-10">BUY</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.debitBoughtStrike ?? highlightedTrade?.strikePrice ?? 0)} {debitType.toUpperCase()}
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${debitBuyLeg.toFixed(2)}</span>
+                      </div>
+                      <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
+                        <span className="text-rose-400 w-10">SELL</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.debitSoldStrike ?? (Number(highlightedTrade?.strikePrice ?? 0) + (isBullish ? 5 : -5)))} {debitType.toUpperCase()}
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${debitSellLeg.toFixed(2)}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-4 pt-1 border-t border-purple-500/10 mt-1">
+                      {isLoadingChain ? (
+                        <div className="flex items-center gap-2 text-muted-foreground text-xs">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Fetching live prices...
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Debit</p>
+                            <p className="text-base font-mono font-bold text-rose-400">${netDebit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${debitMaxRisk.toFixed(0)} max risk)</span></p>
+                          </div>
+                          <div>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Max Profit</p>
+                            <p className="text-base font-mono font-bold text-emerald-400">${debitMaxProfit.toFixed(0)}</p>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-muted-foreground leading-relaxed font-medium">
+                      {debitName} — defined-risk directional play following the flow. Pays if price moves {isBullish ? 'above' : 'below'} the bought strike at expiry.
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+          
+          {/* Log Trade section */}
+          <div className="mt-4 border-t border-white/5 pt-4">
+            {!logFormOpen && !logSaved && (
+              <button
+                data-testid="button-log-trade"
+                onClick={() => setLogFormOpen(true)}
+                className="flex items-center gap-2 text-xs font-bold text-primary hover:text-primary/80 transition-colors"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                Log This Trade
+              </button>
+            )}
+            {logSaved && (
+              <div className="flex items-center gap-2 text-xs font-bold text-[hsl(var(--success))]">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Saved to journal!
+                <button
+                  onClick={() => { setLogSaved(false); setLogFormOpen(true); }}
+                  className="ml-2 text-muted-foreground hover:text-white underline transition-colors"
+                >
+                  Edit
+                </button>
+              </div>
+            )}
+            {logFormOpen && !logSaved && (() => {
+              const strategies: Array<{ value: "SINGLE" | "CREDIT_SPREAD" | "DEBIT_SPREAD"; label: string }> = [
+                { value: "SINGLE", label: "Single" },
+                { value: "CREDIT_SPREAD", label: "Credit Spread" },
+                { value: "DEBIT_SPREAD", label: "Debit Spread" },
+              ];
+              return (
+                <div className="space-y-3">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Log Trade to Journal</p>
+                  {/* Strategy selector */}
+                  <div className="flex gap-2">
+                    {strategies.map((s) => (
+                      <button
+                        key={s.value}
+                        data-testid={`button-log-strategy-${s.value}`}
+                        onClick={() => setLogStrategy(s.value)}
+                        className={`text-[11px] font-bold px-3 py-1.5 rounded-md border transition-all ${
+                          logStrategy === s.value
+                            ? "border-primary bg-primary/20 text-primary"
+                            : "border-white/10 bg-white/5 text-muted-foreground hover:border-white/20"
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                  {/* Contracts & Entry price */}
+                  <div className="flex gap-3">
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] text-muted-foreground uppercase tracking-widest font-bold">Contracts</label>
+                      <input
+                        data-testid="input-log-contracts"
+                        type="number"
+                        min={1}
+                        value={logContracts}
+                        onChange={(e) => setLogContracts(Math.max(1, parseInt(e.target.value) || 1))}
+                        className="w-20 bg-white/5 border border-white/10 rounded-md px-2 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1 flex-1">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[10px] text-muted-foreground uppercase tracking-widest font-bold">Est. Fill Price ($ per share)</label>
+                        {logMidPrice && logEntryPrice && logMidPrice !== logEntryPrice && (
+                          <span className="text-[9px] font-mono text-orange-400/80">
+                            mid ${logMidPrice} → fill ${logEntryPrice} (slippage)
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        data-testid="input-log-entry-price"
+                        type="number"
+                        step="0.01"
+                        value={logEntryPrice}
+                        onChange={(e) => setLogEntryPrice(e.target.value)}
+                        className="w-full bg-white/5 border border-white/10 rounded-md px-2 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                  </div>
+                  {/* Notes */}
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[10px] text-muted-foreground uppercase tracking-widest font-bold">Notes (optional)</label>
+                    <textarea
+                      data-testid="input-log-notes"
+                      rows={2}
+                      value={logNotes}
+                      onChange={(e) => setLogNotes(e.target.value)}
+                      placeholder="Trade rationale, setup notes…"
+                      className="w-full bg-white/5 border border-white/10 rounded-md px-2 py-1.5 text-xs font-mono text-muted-foreground placeholder:text-muted-foreground/40 focus:outline-none focus:border-primary resize-none"
+                    />
+                  </div>
+                  {/* Actions */}
+                  <div className="flex gap-2">
+                    <button
+                      data-testid="button-log-submit"
+                      disabled={logMutation.isPending || !logEntryPrice}
+                      onClick={() => {
+                        if (!highlightedTrade) return;
+                        logMutation.mutate({
+                          alertId: highlightedTrade.id,
+                          symbol: highlightedTrade.symbol,
+                          strikePrice: highlightedTrade.strikePrice,
+                          expirationDate: highlightedTrade.expirationDate,
+                          optionType: highlightedTrade.optionType,
+                          chosenStrategy: logStrategy,
+                          contracts: logContracts,
+                          entryPrice: logEntryPrice,
+                          notes: logNotes || null,
+                        });
+                      }}
+                      className="flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-md bg-primary text-black hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {logMutation.isPending ? <Loader2 className="w-3 h-3 animate-spin" /> : <BookOpen className="w-3 h-3" />}
+                      Save to Journal
+                    </button>
+                    <button
+                      onClick={() => setLogFormOpen(false)}
+                      className="text-xs text-muted-foreground hover:text-white transition-colors px-2"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+
+          <div className="flex items-center justify-between pt-3 opacity-50 text-[10px] font-mono font-bold uppercase tracking-widest">
+            <span>Detected at {highlightedTrade ? `${formatTimeET(highlightedTrade.timestamp)} ET` : "--:--:-- ET"}</span>
+            <span className="flex items-center gap-1"><Radar className="w-3 h-3" /> PROFIT SNIPE</span>
+          </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

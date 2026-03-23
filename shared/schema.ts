@@ -1,0 +1,101 @@
+import { pgTable, text, serial, integer, numeric, timestamp, boolean, unique } from "drizzle-orm/pg-core";
+import { createInsertSchema } from "drizzle-zod";
+import { z } from "zod";
+
+export type PlanTier = "starter" | "pro" | "premium";
+
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  email: text("email").notNull().unique(),
+  passwordHash: text("password_hash").notNull(),
+  plan: text("plan"), // null = no plan, must pay; starter | pro | premium
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const insertUserSchema = createInsertSchema(users).omit({ id: true, createdAt: true });
+export type User = typeof users.$inferSelect;
+export type InsertUser = z.infer<typeof insertUserSchema>;
+
+export const optionTrades = pgTable("option_trades", {
+  id: serial("id").primaryKey(),
+  symbol: text("symbol").notNull(),
+  strikePrice: numeric("strike_price").notNull(),
+  expirationDate: text("expiration_date").notNull(),
+  optionType: text("option_type").notNull(), // CALL or PUT
+  volume: integer("volume").notNull(),
+  openInterest: integer("open_interest").notNull(),
+  impliedVolatility: numeric("implied_volatility").notNull(),
+  gamma: numeric("gamma").notNull(),
+  premium: numeric("premium").notNull(),
+  tradeType: text("trade_type").notNull(), // BUY or SELL
+  strategy: text("strategy").default("SINGLE").notNull(),
+  stockPrice: numeric("stock_price"),
+  openingHigh: numeric("opening_high"),
+  openingLow: numeric("opening_low"),
+  timestamp: timestamp("timestamp").defaultNow().notNull(),
+});
+
+export const insertOptionTradeSchema = createInsertSchema(optionTrades).omit({ id: true, timestamp: true });
+
+export const watchlist = pgTable("watchlist", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  symbol: text("symbol").notNull(),
+}, (t) => ({ userSymbol: unique().on(t.userId, t.symbol) }));
+
+export const insertWatchlistSchema = createInsertSchema(watchlist).omit({ id: true });
+export type Watchlist = typeof watchlist.$inferSelect;
+export type InsertWatchlist = z.infer<typeof insertWatchlistSchema>;
+
+// Trade journal — records trades the user actually entered (scoped per user)
+export const tradeLogs = pgTable("trade_logs", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }),
+  alertId: integer("alert_id"),                   // soft ref to option_trades.id
+  symbol: text("symbol").notNull(),
+  strikePrice: numeric("strike_price").notNull(),
+  expirationDate: text("expiration_date").notNull(),
+  optionType: text("option_type").notNull(),       // CALL or PUT
+  chosenStrategy: text("chosen_strategy").notNull(), // SINGLE | CREDIT_SPREAD | DEBIT_SPREAD
+  contracts: integer("contracts").notNull(),
+  entryPrice: numeric("entry_price").notNull(),   // option price per share (the quoted premium, e.g. $1.43)
+  exitPrice: numeric("exit_price"),               // option price per share at exit (null = still open)
+  exitedAt: timestamp("exited_at"),               // when the exit was recorded
+  notes: text("notes"),
+  timestamp: timestamp("timestamp").defaultNow().notNull(),
+});
+
+export const insertTradeLogSchema = createInsertSchema(tradeLogs).omit({ id: true, timestamp: true });
+export const updateTradeLogSchema = createInsertSchema(tradeLogs).pick({ exitPrice: true, exitedAt: true }).partial();
+export type TradeLog = typeof tradeLogs.$inferSelect;
+export type InsertTradeLog = z.infer<typeof insertTradeLogSchema>;
+export type UpdateTradeLog = z.infer<typeof updateTradeLogSchema>;
+
+// Backtest positions — stock trades auto-created from alerts, closed at +25% or EOD bell
+export const backtestPositions = pgTable("backtest_positions", {
+  id: serial("id").primaryKey(),
+  alertId: integer("alert_id").notNull(),
+  symbol: text("symbol").notNull(),
+  direction: text("direction").notNull(),        // LONG | SHORT
+  strategy: text("strategy").notNull(),          // SINGLE | DEBIT_SPREAD | CREDIT_SPREAD
+  // Option repricing fields — kept for compatibility with historical modules; live engine
+  // uses only live Polygon option quotes for repricing, no option pricing model.
+  strikePrice: numeric("strike_price"),
+  optionIV: numeric("option_iv"),
+  expirationDate: text("expiration_date"),
+  optionType: text("option_type"),               // CALL | PUT
+  stockEntryPrice: numeric("stock_entry_price"), // stock price at alert time (for reference)
+  entryPrice: numeric("entry_price").notNull(),  // option premium at entry
+  currentPrice: numeric("current_price"),        // current option premium (repriced)
+  exitPrice: numeric("exit_price"),
+  entryTime: timestamp("entry_time").defaultNow().notNull(),
+  exitTime: timestamp("exit_time"),
+  exitReason: text("exit_reason"),               // PROFIT_TARGET | EOD
+  pnlPct: numeric("pnl_pct"),
+  status: text("status").notNull().default("OPEN"), // OPEN | CLOSED
+  tradeDate: text("trade_date").notNull(),       // YYYY-MM-DD ET
+});
+
+export const insertBacktestPositionSchema = createInsertSchema(backtestPositions).omit({ id: true, entryTime: true });
+export type BacktestPosition = typeof backtestPositions.$inferSelect;
+export type InsertBacktestPosition = z.infer<typeof insertBacktestPositionSchema>;
