@@ -9,7 +9,7 @@ import { google } from "googleapis";
 import { storage } from "./storage";
 import { api } from "@shared/routes";
 import { db } from "./db";
-import { lt, desc, inArray, and, eq, gt } from "drizzle-orm";
+import { lt, desc, inArray, and, eq, gt, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
@@ -1831,6 +1831,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Preserve all prior trades/positions across restarts.
   // Manual cleanup remains available via /api/trades/clear.
 
+  // Hard guarantee: at most one OPEN backtest position per symbol.
+  // This prevents duplicate open rows even if overlapping scanner ticks or retries occur.
+  void db.execute(
+    sql`CREATE UNIQUE INDEX IF NOT EXISTS uniq_backtest_open_symbol
+        ON backtest_positions (symbol)
+        WHERE status = 'OPEN'`
+  ).catch((e) => {
+    console.warn("Could not ensure unique OPEN backtest index:", String(e));
+  });
+
   // Kick off price + contract initialization in background so the HTTP port
   // opens immediately (avoids startup timeout from external rate limits).
   let prices: Record<string, number> = {};
@@ -2306,7 +2316,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) return;
 
-      // Self-heal legacy duplicate opens: keep latest per symbol, close older as VOID.
+      // Detect legacy duplicate opens (non-destructive): keep data intact.
+      // We only prevent future duplicates via lock + unique index.
       const bySymbol = new Map<string, typeof open>();
       for (const p of open) {
         if (!bySymbol.has(p.symbol)) bySymbol.set(p.symbol, []);
@@ -2314,27 +2325,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       for (const [symbol, positions] of bySymbol.entries()) {
         if (positions.length <= 1) continue;
-        positions.sort((a, b) => {
-          const at = a.entryTime ? new Date(a.entryTime as unknown as string).getTime() : 0;
-          const bt = b.entryTime ? new Date(b.entryTime as unknown as string).getTime() : 0;
-          return bt - at;
-        });
-        const keeper = positions[0];
-        for (const dup of positions.slice(1)) {
-          const keepPrice = parseFloat(dup.entryPrice as string ?? "0");
-          await storage.updateBacktestPosition(dup.id, {
-            currentPrice: keepPrice.toFixed(2),
-            exitPrice: keepPrice.toFixed(2),
-            exitTime: new Date(),
-            exitReason: "VOID",
-            pnlPct: "0",
-            status: "CLOSED",
-          });
-          console.warn(`🧹 Deduped open position ${symbol}: closed duplicate id=${dup.id}, kept id=${keeper.id}`);
-        }
+        console.warn(`⚠️ Duplicate OPEN positions detected for ${symbol}: ${positions.length}. Existing rows left unchanged.`);
       }
-      open = await storage.getOpenBacktestPositions();
-      if (open.length === 0) return;
 
       const prices = await fetchLivePrices();
       const now = new Date();
@@ -2480,7 +2472,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       let positions = await storage.getBacktestPositionsByDate(date);
       const prices = await fetchLivePrices();
 
-      // Defensive dedupe for display + data integrity: only one OPEN position per symbol.
+      // Defensive duplicate detection (non-destructive): report only.
       const openBySymbol = new Map<string, typeof positions>();
       for (const p of positions) {
         if (p.status !== "OPEN") continue;
@@ -2489,26 +2481,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       for (const [symbol, rows] of openBySymbol.entries()) {
         if (rows.length <= 1) continue;
-        rows.sort((a, b) => {
-          const at = a.entryTime ? new Date(a.entryTime as unknown as string).getTime() : 0;
-          const bt = b.entryTime ? new Date(b.entryTime as unknown as string).getTime() : 0;
-          return bt - at;
-        });
-        for (const dup of rows.slice(1)) {
-          const keepPrice = parseFloat(dup.entryPrice as string ?? "0");
-          await storage.updateBacktestPosition(dup.id, {
-            currentPrice: keepPrice.toFixed(2),
-            exitPrice: keepPrice.toFixed(2),
-            exitTime: new Date(),
-            exitReason: "VOID",
-            pnlPct: "0",
-            status: "CLOSED",
-          });
-          console.warn(`🧹 Deduped /api/backtest/today duplicate ${symbol}, closed id=${dup.id}`);
-        }
-      }
-      if ([...openBySymbol.values()].some(rows => rows.length > 1)) {
-        positions = await storage.getBacktestPositionsByDate(date);
+        console.warn(`⚠️ Duplicate OPEN positions detected in /api/backtest/today for ${symbol}: ${rows.length}.`);
       }
 
       // When market is closed, finalize all open positions so today's totals are complete.
