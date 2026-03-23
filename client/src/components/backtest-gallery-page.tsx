@@ -102,6 +102,17 @@ export function BacktestGalleryPage({ variant }: { variant: Variant }) {
                   — sharpest (native file pixels at 100% zoom)
                 </p>
               </div>
+
+              {section.highlights.length > 0 && (
+                <div className="mt-4 rounded-lg border border-primary/30 bg-primary/5 p-4">
+                  <h3 className="text-sm font-semibold text-foreground">What changed in this snapshot</h3>
+                  <ul className="mt-2 space-y-1 text-sm text-muted-foreground list-disc pl-5">
+                    {section.highlights.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </section>
           );
         })}
