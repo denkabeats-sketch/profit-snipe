@@ -90,7 +90,7 @@ export function Dashboard() {
   const planLimits = { starter: { orb: false }, pro: { orb: true }, premium: { orb: true } } as const;
   const { orb: hasOrb } = planLimits[plan] ?? planLimits.starter;
   const isAdmin = user?.isAdmin ?? false;
-  const showBacktest = isAdmin && (import.meta.env.DEV || import.meta.env.VITE_SHOW_BACKTEST === "true");
+  const showBacktest = isAdmin;
 
   const regimeBadge = regime === "BULL"
     ? { icon: <TrendingUp className="w-3.5 h-3.5" />, label: "BULL TREND", cls: "bg-emerald-500/10 border-emerald-500/30 text-emerald-400" }
