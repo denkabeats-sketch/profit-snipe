@@ -22,9 +22,10 @@ export function verifyPassword(plain: string, stored: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(derived, "hex"));
 }
 
-// Security-first auth config. Production must rely on environment variables only.
+// Security-first auth config. Keep a legacy email fallback so admin UI does not
+// disappear if ADMIN_EMAIL is accidentally unset in production.
 const isProd = process.env.NODE_ENV === "production";
-const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL ?? "").trim().toLowerCase();
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL ?? "denkabeats@gmail.com").trim().toLowerCase();
 const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD ?? "").trim();
 const TEST_USER_EMAIL = String(process.env.TEST_USER_EMAIL ?? "test@profitsnipe.net").trim().toLowerCase();
 const TEST_USER_PASSWORD = String(process.env.TEST_USER_PASSWORD ?? "").trim();
