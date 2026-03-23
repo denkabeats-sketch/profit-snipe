@@ -11,6 +11,7 @@ export const BACKTEST_SECTIONS: {
   description: string;
   imageSrc: string;
   highlights?: string[];
+  comparisonImageSrc?: string;
 }[] = [
   {
     id: "mar17",
@@ -24,6 +25,7 @@ export const BACKTEST_SECTIONS: {
       "Use this image as the baseline reference for comparison.",
       "Backtest results are historical and can vary by market regime; they are not guaranteed future performance.",
     ],
+    comparisonImageSrc: "/marketing/backtest-mar23.png",
   },
   {
     id: "mar18",

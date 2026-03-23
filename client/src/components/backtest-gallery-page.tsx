@@ -111,6 +111,32 @@ export function BacktestGalleryPage({ variant }: { variant: Variant }) {
                       <li key={item}>{item}</li>
                     ))}
                   </ul>
+                  {section.comparisonImageSrc && (
+                    <div className="mt-4 rounded-md border border-border/60 bg-muted/10 p-2">
+                      <button
+                        type="button"
+                        onClick={() => setLightbox({ src: section.comparisonImageSrc!, alt: `${alt} — Updated snapshot` })}
+                        className={cn(
+                          "group block w-full rounded-md bg-background/50 text-left outline-none",
+                          "ring-offset-background focus-visible:ring-2 focus-visible:ring-primary cursor-zoom-in"
+                        )}
+                        aria-label={`Enlarge updated snapshot for ${alt}`}
+                      >
+                        <img
+                          src={section.comparisonImageSrc}
+                          alt={`${alt} — Updated snapshot`}
+                          className="backtest-screenshot-img block h-auto max-w-full w-auto mx-auto"
+                          loading="lazy"
+                          decoding="async"
+                          fetchPriority="low"
+                          draggable={false}
+                        />
+                      </button>
+                      <p className="mt-2 text-center text-xs text-muted-foreground">
+                        Updated snapshot after filter tighten
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

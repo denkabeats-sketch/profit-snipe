@@ -61,6 +61,8 @@ passport.use(
               passwordHash: hashPassword(TEST_USER_PASSWORD),
               plan: null,
             }).returning();
+          } else if (testUser.plan !== null) {
+            [testUser] = await db.update(users).set({ plan: null }).where(eq(users.id, testUser.id)).returning();
           }
           return done(null, { id: testUser.id, email: testUser.email, plan: testUser.plan ?? null });
         }
