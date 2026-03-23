@@ -2428,42 +2428,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }, 30_000);
 
-  // EOD bell — close all remaining open backtest positions at 4:00 PM ET
-  // so the day has a finalized total P&L snapshot.
-  setInterval(async () => {
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-    });
-    const parts = fmt.formatToParts(new Date());
-    const get = (t: string) => parts.find(p => p.type === t)?.value ?? "";
-    const h = parseInt(get("hour")), m = parseInt(get("minute")), s = parseInt(get("second"));
-    // Trigger once in the window 16:00:00–16:00:29.
-    if (h !== 16 || m !== 0 || s > 29) return;
-    try {
-      const open = await storage.getOpenBacktestPositions();
-      if (open.length === 0) return;
-      const prices = await fetchLivePrices();
-      const now = new Date();
-      for (const pos of open) {
-        const currentStock = prices[pos.symbol];
-        const { currentPremium, pnlPct } = currentStock != null && pos.strikePrice && pos.expirationDate
-          ? await repriceOptionPositionAsync(pos)
-          : { currentPremium: parseFloat(pos.entryPrice as string), pnlPct: 0 };
-        const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = pnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
-        await storage.updateBacktestPosition(pos.id, {
-          currentPrice: currentPremium.toFixed(2),
-          exitPrice: currentPremium.toFixed(2),
-          exitTime: now,
-          exitReason,
-          pnlPct: pnlPct.toFixed(2),
-          status: "CLOSED",
-        });
-      }
-      console.log(`🔔 EOD bell close complete: ${open.length} position(s) closed`);
-    } catch (err) {
-      console.error("EOD bell close error:", err);
-    }
-  }, 15_000);
+  // EOD auto-close intentionally disabled:
+  // positions remain OPEN until strategy exits or manual clear.
 
   // --- Backtest API endpoints ---
   app.get("/api/backtest/today", async (_req, res) => {
@@ -2484,28 +2450,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         console.warn(`⚠️ Duplicate OPEN positions detected in /api/backtest/today for ${symbol}: ${rows.length}.`);
       }
 
-      // When market is closed, finalize all open positions so today's totals are complete.
-      if (!isMarketOpen()) {
-        const open = positions.filter(p => p.status === "OPEN");
-        for (const pos of open) {
-          const currentStock = prices[pos.symbol];
-          const { currentPremium, pnlPct } = currentStock != null && pos.strikePrice && pos.expirationDate
-            ? await repriceOptionPositionAsync(pos)
-            : { currentPremium: parseFloat(pos.entryPrice as string), pnlPct: 0 };
-          const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = pnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
-          const recordedPnl = pnlPct;
-          const exitPrice = currentPremium;
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: exitPrice.toFixed(2),
-            exitPrice: exitPrice.toFixed(2),
-            exitTime: new Date(),
-            exitReason,
-            pnlPct: recordedPnl.toFixed(2),
-            status: "CLOSED",
-          });
-        }
-        if (open.length > 0) positions = await storage.getBacktestPositionsByDate(date);
-      }
+      // Keep positions OPEN after market close; no forced EOD finalization.
 
       // Reprice remaining open positions for display (live Polygon price when available)
       const enriched = await Promise.all(positions.map(async (p) => {
@@ -2529,26 +2474,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       let positions = await storage.getBacktestPositionsByDate(date);
       const prices = await fetchLivePrices();
 
-      // Mirror /api/backtest/today behavior.
-      if (!isMarketOpen()) {
-        const open = positions.filter(p => p.status === "OPEN");
-        for (const pos of open) {
-          const currentStock = prices[pos.symbol];
-          const { currentPremium, pnlPct } = currentStock != null && pos.strikePrice && pos.expirationDate
-            ? await repriceOptionPositionAsync(pos)
-            : { currentPremium: parseFloat(pos.entryPrice as string), pnlPct: 0 };
-          const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = pnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            exitPrice: currentPremium.toFixed(2),
-            exitTime: new Date(),
-            exitReason,
-            pnlPct: pnlPct.toFixed(2),
-            status: "CLOSED",
-          });
-        }
-        if (open.length > 0) positions = await storage.getBacktestPositionsByDate(date);
-      }
+      // Keep positions OPEN after market close; no forced EOD finalization.
 
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
