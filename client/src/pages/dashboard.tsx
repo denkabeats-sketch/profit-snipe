@@ -99,7 +99,7 @@ export function Dashboard() {
     : { icon: <Minus className="w-3.5 h-3.5" />, label: "NEUTRAL", cls: "bg-muted/20 border-border text-muted-foreground" };
 
   return (
-    <div className="p-4 md:p-6 lg:p-8 flex flex-col gap-6 max-w-[1600px] mx-auto">
+    <div className="px-3 py-4 sm:px-4 md:px-6 lg:px-8 flex flex-col gap-5 sm:gap-6 max-w-[1600px] mx-auto">
       {/* Dashboard toolbar */}
       <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-border/50">
         <div className="flex items-center gap-3">
@@ -213,33 +213,33 @@ export function Dashboard() {
             {/* Left Side: Table (2/3 width) */}
             <div className="lg:col-span-2 flex flex-col gap-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <h2 className="text-xl font-display font-semibold flex items-center gap-2">
+                <h2 className="text-lg sm:text-xl font-display font-semibold flex items-center gap-2">
                   <ListFilter className="w-5 h-5 text-primary" />
                   Live Order Flow
                 </h2>
-                <div className="flex items-center gap-2 flex-wrap">
-                <div className="flex items-center bg-card rounded-lg p-1 border border-border">
+                <div className="w-full sm:w-auto overflow-x-auto">
+                <div className="flex items-center bg-card rounded-lg p-1 border border-border w-max min-w-full sm:min-w-0">
                   <button
                     onClick={() => setFilterType("ALL")}
-                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${filterType === "ALL" ? "bg-secondary text-white shadow" : "text-muted-foreground hover:text-white"}`}
+                    className={`px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap ${filterType === "ALL" ? "bg-secondary text-white shadow" : "text-muted-foreground hover:text-white"}`}
                   >
                     ALL
                   </button>
                   <button
                     onClick={() => setFilterType("CALL")}
-                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${filterType === "CALL" ? "bg-[hsl(var(--success))]/20 text-[hsl(var(--success))] shadow" : "text-muted-foreground hover:text-white"}`}
+                    className={`px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap ${filterType === "CALL" ? "bg-[hsl(var(--success))]/20 text-[hsl(var(--success))] shadow" : "text-muted-foreground hover:text-white"}`}
                   >
                     CALLS
                   </button>
                   <button
                     onClick={() => setFilterType("PUT")}
-                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${filterType === "PUT" ? "bg-[hsl(var(--danger))]/20 text-[hsl(var(--danger))] shadow" : "text-muted-foreground hover:text-white"}`}
+                    className={`px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap ${filterType === "PUT" ? "bg-[hsl(var(--danger))]/20 text-[hsl(var(--danger))] shadow" : "text-muted-foreground hover:text-white"}`}
                   >
                     PUTS
                   </button>
                   <button
                     onClick={() => setFilterType("WATCHLIST")}
-                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1 ${filterType === "WATCHLIST" ? "bg-yellow-500/20 text-yellow-500 shadow" : "text-muted-foreground hover:text-white"}`}
+                    className={`px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors flex items-center gap-1 whitespace-nowrap ${filterType === "WATCHLIST" ? "bg-yellow-500/20 text-yellow-500 shadow" : "text-muted-foreground hover:text-white"}`}
                   >
                     WATCHLIST
                     {watchlist.length > 0 && (
