@@ -346,31 +346,31 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-6xl w-[1100px] max-h-[90vh] overflow-y-auto bg-background border-border">
+      <DialogContent className="w-[calc(100vw-1rem)] sm:w-[calc(100vw-2rem)] max-w-6xl sm:max-h-[90vh] max-h-[95vh] overflow-y-auto bg-background border-border p-3 sm:p-6">
         <DialogHeader>
-          <DialogTitle className="font-display text-xl flex items-center gap-2">
+          <DialogTitle className="font-display text-base sm:text-xl flex items-center gap-2 pr-8">
             <BarChart2 className="w-5 h-5 text-primary" />
             {isBellReport ? "Closing Bell Report — Today's Backtest" : "Backtest"}
-            <span className="text-sm font-normal text-muted-foreground ml-1">
+            <span className="hidden sm:inline text-sm font-normal text-muted-foreground ml-1">
               {new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })}
             </span>
           </DialogTitle>
         </DialogHeader>
 
         {/* Tab switcher + clear button */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex gap-1 p-1 bg-card rounded-lg border border-border w-fit">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex gap-1 p-1 bg-card rounded-lg border border-border w-fit overflow-x-auto">
             <button
               data-testid="tab-live-backtest"
               onClick={() => setTab("live")}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${tab === "live" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "live" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
             >
               Today's Live
             </button>
             <button
               data-testid="tab-polygon-backtest"
               onClick={() => setTab("polygon")}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${tab === "polygon" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "polygon" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
             >
               3-Month Polygon (All)
             </button>
@@ -382,7 +382,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 clearLiveMutation.mutate();
               }}
               disabled={clearLiveMutation.isPending}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50 w-fit"
             >
               <Trash2 className="w-3 h-3" />
               Clear Today
@@ -447,8 +447,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         <span className="flex items-center gap-1 text-red-400 font-bold">▼ {display.openDown} down <span className="font-normal text-red-400/70">avg {display.avgOpenDown.toFixed(1)}%</span></span>
                       </div>
                     </div>
-                    <div className="rounded-xl border border-border overflow-hidden">
-                      <table className="w-full text-xs">
+                    <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
+                      <table className="w-full min-w-[760px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
                             <th className="text-left px-3 py-2">Symbol</th>
@@ -516,8 +516,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           <span className={`font-bold ${stratAvg >= 0 ? "text-emerald-400" : "text-red-400"}`}>avg {stratAvg >= 0 ? "+" : ""}{stratAvg.toFixed(1)}%</span>
                         </div>
                       </div>
-                      <div className="rounded-xl border border-border overflow-hidden">
-                        <table className="w-full text-xs">
+                      <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
+                        <table className="w-full min-w-[680px] text-xs">
                           <thead className="bg-card/80 text-muted-foreground">
                             <tr>
                               <th className="text-left px-3 py-2">Symbol</th>
@@ -571,8 +571,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         </button>
                       </div>
                     </div>
-                    <div className="rounded-xl border border-border overflow-hidden">
-                      <table className="w-full text-xs">
+                    <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
+                      <table className="w-full min-w-[980px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
                             <th className="text-left px-3 py-2">Time In (ET)</th>
@@ -692,8 +692,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   </span>
                 </div>
 
-                <div className="rounded-xl border border-border overflow-hidden">
-                  <table className="w-full text-xs">
+                <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
+                  <table className="w-full min-w-[680px] text-xs">
                     <thead className="bg-card/80 text-muted-foreground">
                       <tr>
                         <th className="text-left px-3 py-2">Symbol</th>

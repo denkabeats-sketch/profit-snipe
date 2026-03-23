@@ -106,7 +106,8 @@ export function Dashboard() {
           <h2 className="text-lg font-display font-semibold">Live Scanner</h2>
         </div>
 
-        <div className="flex items-center gap-3 flex-wrap justify-end">
+        <div className="w-full sm:w-auto overflow-x-auto">
+        <div className="flex items-center gap-2 sm:gap-3 w-max min-w-full sm:min-w-0 sm:flex-wrap sm:justify-end">
 
           {/* Market regime badge — BULL / BEAR / NEUTRAL */}
           <div
@@ -124,7 +125,7 @@ export function Dashboard() {
               <span className={!isPaused ? "text-[hsl(var(--success))]" : "text-muted-foreground"}>
                 {!isPaused ? "LIVE" : "PAUSED"}
               </span>
-              {timeET && <span className="text-muted-foreground/60 text-xs font-mono">{timeET}</span>}
+              {timeET && <span className="hidden sm:inline text-muted-foreground/60 text-xs font-mono">{timeET}</span>}
             </div>
           ) : (
             <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-card border border-yellow-500/20 text-sm font-medium">
@@ -148,10 +149,10 @@ export function Dashboard() {
               size="sm"
               data-testid="button-open-backtest"
               onClick={() => { setIsBellReport(false); setBacktestOpen(true); }}
-              className="gap-2"
+              className="gap-2 shrink-0"
             >
               <BarChart2 className="w-4 h-4" />
-              Backtest
+              <span className="hidden sm:inline">Backtest</span>
             </Button>
           )}
 
@@ -160,22 +161,23 @@ export function Dashboard() {
             size="sm"
             data-testid="button-open-journal"
             onClick={() => setJournalOpen(true)}
-            className="gap-2"
+            className="gap-2 shrink-0"
           >
             <BookOpen className="w-4 h-4" />
-            Journal
+            <span className="hidden sm:inline">Journal</span>
           </Button>
 
           <Button
             variant="outline"
             size="sm"
             onClick={() => setIsPaused(!isPaused)}
-            className="gap-2"
+            className="gap-2 shrink-0"
           >
             {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-            {isPaused ? "Resume Feed" : "Pause Feed"}
+            <span className="hidden sm:inline">{isPaused ? "Resume Feed" : "Pause Feed"}</span>
           </Button>
 
+        </div>
         </div>
       </header>
 
