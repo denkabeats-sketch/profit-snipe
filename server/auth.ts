@@ -22,15 +22,18 @@ export function verifyPassword(plain: string, stored: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(derived, "hex"));
 }
 
-// Config from env for production — set in .env to override defaults (never commit real .env)
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? "denkabeats@gmail.com";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "Weezy666@";
-const TEST_USER_EMAIL = process.env.TEST_USER_EMAIL ?? "test@profitsnipe.net";
-const TEST_USER_PASSWORD = process.env.TEST_USER_PASSWORD ?? "Weezy666@";
-const DISABLE_TEST_USER = process.env.DISABLE_TEST_USER === "true";
+// Security-first auth config. Production must rely on environment variables only.
+const isProd = process.env.NODE_ENV === "production";
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL ?? "").trim().toLowerCase();
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD ?? "").trim();
+const TEST_USER_EMAIL = String(process.env.TEST_USER_EMAIL ?? "test@profitsnipe.net").trim().toLowerCase();
+const TEST_USER_PASSWORD = String(process.env.TEST_USER_PASSWORD ?? "").trim();
+const DISABLE_TEST_USER =
+  process.env.DISABLE_TEST_USER === "true" ||
+  (isProd && process.env.DISABLE_TEST_USER !== "false");
 
 export function isAdminEmail(email: string | null | undefined): boolean {
-  return String(email ?? "").trim().toLowerCase() === ADMIN_EMAIL;
+  return ADMIN_EMAIL !== "" && String(email ?? "").trim().toLowerCase() === ADMIN_EMAIL;
 }
 
 function isTestUserEmail(email: string): boolean {
@@ -53,7 +56,7 @@ passport.use(
         const normalized = String(email ?? "").trim().toLowerCase();
         const pass = String(password ?? "").trim();
         if (!normalized) return done(null, false, { message: "Invalid email or password" });
-        if (!DISABLE_TEST_USER && TEST_USER_EMAIL && normalized === TEST_USER_EMAIL && pass === TEST_USER_PASSWORD) {
+        if (!DISABLE_TEST_USER && TEST_USER_EMAIL && TEST_USER_PASSWORD && normalized === TEST_USER_EMAIL && pass === TEST_USER_PASSWORD) {
           let [testUser] = await db.select().from(users).where(eq(users.email, TEST_USER_EMAIL));
           if (!testUser) {
             [testUser] = await db.insert(users).values({
@@ -66,7 +69,7 @@ passport.use(
           }
           return done(null, { id: testUser.id, email: testUser.email, plan: testUser.plan ?? null });
         }
-        if (normalized === ADMIN_EMAIL && pass === ADMIN_PASSWORD) {
+        if (ADMIN_EMAIL && ADMIN_PASSWORD && normalized === ADMIN_EMAIL && pass === ADMIN_PASSWORD) {
           let [admin] = await db.select().from(users).where(eq(users.email, ADMIN_EMAIL));
           if (!admin) {
             [admin] = await db.insert(users).values({
