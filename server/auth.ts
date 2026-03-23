@@ -38,10 +38,10 @@ function isTestUserEmail(email: string): boolean {
   return String(email ?? "").trim().toLowerCase() === TEST_USER_EMAIL;
 }
 
-/** Plan exposed on session / API: admin + demo test user always premium (ignores stale DB). */
+/** Plan exposed on session / API: admin always premium (ignores stale DB). */
 export function sessionPlanFromDb(email: string | null | undefined, dbPlan: string | null | undefined): string | null {
   const e = String(email ?? "").trim().toLowerCase();
-  if (isAdminEmail(e) || isTestUserEmail(e)) return "premium";
+  if (isAdminEmail(e)) return "premium";
   return dbPlan ?? null;
 }
 
@@ -59,12 +59,10 @@ passport.use(
             [testUser] = await db.insert(users).values({
               email: TEST_USER_EMAIL,
               passwordHash: hashPassword(TEST_USER_PASSWORD),
-              plan: "premium",
+              plan: null,
             }).returning();
-          } else {
-            await db.update(users).set({ plan: "premium" }).where(eq(users.id, testUser.id));
           }
-          return done(null, { id: testUser.id, email: testUser.email, plan: "premium" });
+          return done(null, { id: testUser.id, email: testUser.email, plan: testUser.plan ?? null });
         }
         if (normalized === ADMIN_EMAIL && pass === ADMIN_PASSWORD) {
           let [admin] = await db.select().from(users).where(eq(users.email, ADMIN_EMAIL));
