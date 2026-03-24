@@ -1241,7 +1241,6 @@ async function generateQualifiedTrade() {
     return null;
   }
 
-  // Cache for scan (no bar confirmation — fire on price breakout only)
   // Shuffle and check all symbols — don't rely on random sampling to find breakouts
   const shuffled = [...activeSymbols].sort(() => Math.random() - 0.5);
 
@@ -1254,9 +1253,12 @@ async function generateQualifiedTrade() {
     // ── COOLDOWN GATE: same symbol can only fire once per 20 minutes ──
     if (lastAlertTime[symbol] && now - lastAlertTime[symbol] < ALERT_COOLDOWN_MS) continue;
 
-    // ── PRICE GATE: real live price must be genuinely outside the ORB ──
+    // ── PRICE GATE: require a fully CLOSED 5-minute candle outside the ORB ──
     const S = livePrices[symbol];
     if (!S) continue;
+    const lastClosedBar = await getLastFiveMinuteBar(symbol);
+    if (!lastClosedBar) continue;
+    const close5m = lastClosedBar.close;
 
     let isCall: boolean;
     let breakPct: number;
@@ -1264,14 +1266,14 @@ async function generateQualifiedTrade() {
     const ORB_BREAKOUT_BUFFER = 0.00; // no extra buffer — fire at true ORB break
     const callLevel = orbHigh + ORB_BREAKOUT_BUFFER;
     const putLevel  = orbLow  - ORB_BREAKOUT_BUFFER;
-    if (S > callLevel) {
+    if (close5m > callLevel) {
       isCall   = true;
-      breakPct = (S - orbHigh) / orbHigh;
-    } else if (S < putLevel) {
+      breakPct = (close5m - orbHigh) / orbHigh;
+    } else if (close5m < putLevel) {
       isCall   = false;
-      breakPct = (orbLow - S) / orbLow;
+      breakPct = (orbLow - close5m) / orbLow;
     } else {
-      continue; // Price inside ORB or within buffer — no breakout
+      continue; // Last closed 5m candle is inside ORB — no breakout
     }
 
     // DIRECTIONAL LOCK: if the last alert on this symbol was in the opposite direction
@@ -1290,7 +1292,7 @@ async function generateQualifiedTrade() {
     if (regime === "BEAR" && isCall) continue;
 
     const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-    if (S < minStock) continue;
+    if (close5m < minStock) continue;
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
 
@@ -1389,7 +1391,7 @@ async function generateQualifiedTrade() {
     const bestVolOI = best.openInterest > 0 ? best.volume / best.openInterest : 0;
     const bestNotional = best.volume * best.premium * 100;
     const finalHits = [
-      true, // orb: reaching this point means we are outside ORB
+      true, // orb: reaching this point means last closed 5m candle is outside ORB
       best.gamma >= COND_GAMMA_MIN,
       bestVolOI >= COND_VOL_OI_MIN,
       bestNotional >= COND_NOTIONAL_MIN,
@@ -3014,7 +3016,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // Clear all today's live scanner trades and intraday simulation positions (admin only)
+  // Clear live scanner alerts only (admin only).
+  // Does NOT clear backtest positions so historical/backtest state is preserved.
   app.post("/api/trades/clear", async (req, res) => {
     if (!requireDestructiveClear(res)) return;
     const email = (req.user as { email?: string })?.email ?? "";
@@ -3022,11 +3025,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(403).json({ message: "Admin only" });
     }
     try {
-      const [alerts] = await Promise.all([
-        db.delete(optionTrades).returning({ id: optionTrades.id }),
-        db.delete(backtestPositions),
-      ]);
-      res.json({ deleted: alerts.length, message: "Live alerts and intraday positions cleared" });
+      const alerts = await db.delete(optionTrades).returning({ id: optionTrades.id });
+      res.json({ deleted: alerts.length, message: "Live alerts cleared" });
     } catch (err) {
       res.status(500).json({ message: "Failed to clear trades" });
     }
