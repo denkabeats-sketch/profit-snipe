@@ -428,9 +428,9 @@ let realOrbFetched = false; // only fetch ORB once per session
 const ticksAboveOrb: Record<string, number> = {};
 const ticksBelowOrb: Record<string, number> = {};
 
-// Per-symbol cooldown: don't re-alert the same symbol within 10 minutes (any direction).
+// Per-symbol cooldown: don't re-alert the same symbol within 30 minutes (any direction).
 const lastAlertTime: Record<string, number> = {};
-const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 
 // Directional lock: once a symbol fires CALL, block PUT on that symbol for 15 min and vice versa.
 // Prevents the same stock from firing opposing directions within the same trend window
@@ -1599,7 +1599,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       if (regime === "BULL" && !isCall) continue;
       if (regime === "BEAR" && isCall) continue;
 
-      if (lastAlertBarTime[symbol] && barEnd - lastAlertBarTime[symbol] < 20 * 60 * 1000) continue;
+      if (lastAlertBarTime[symbol] && barEnd - lastAlertBarTime[symbol] < ALERT_COOLDOWN_MS) continue;
 
       let contracts: OptionChainContract[] = [];
       try {
