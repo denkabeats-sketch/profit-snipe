@@ -1093,8 +1093,8 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
   }
 }
 
-async function fetchAndLockRealOrb(): Promise<void> {
-  if (!POLYGON_KEY) return;
+async function fetchAndLockRealOrb(): Promise<number> {
+  if (!POLYGON_KEY) return 0;
   const etDate = getOrbFetchDate();
   let locked = 0;
   for (const symbol of SYMBOLS) {
@@ -1123,6 +1123,7 @@ async function fetchAndLockRealOrb(): Promise<void> {
     } catch {}
   }
   if (locked > 0) console.log(`📐 ORB locked from Polygon for ${locked} symbols (first 15 min: 9:30–9:45 ET)`);
+  return locked;
 }
 
 async function updateRealPriceState(): Promise<void> {
@@ -1141,24 +1142,11 @@ async function updateRealPriceState(): Promise<void> {
     realSessLow[symbol]  = Math.min(realSessLow[symbol] ?? open, price);
   }
 
-  // Lock ORB from real Polygon bars once we have 15 min (9:30–9:45 opening range)
-  if (minutesSinceOpen >= 15 && !realOrbFetched) {
-    await fetchAndLockRealOrb();
-    realOrbFetched = true;
-  }
-
-  // Fallback: if Polygon ORB failed, use session range from live prices
+  // Lock ORB from real Polygon bars (9:30–9:45 ET). Keep retrying for symbols
+  // that are not locked yet instead of falling back to synthetic/session ranges.
   if (minutesSinceOpen >= 15) {
-    for (const symbol of SYMBOLS) {
-      if (lockedOrbHigh[symbol]) continue;
-      const h = realSessHigh[symbol];
-      const l = realSessLow[symbol];
-      const open = sessionOpenPrices[symbol];
-      if (h && l && open) {
-        lockedOrbHigh[symbol] = Math.max(h, open * 1.001);
-        lockedOrbLow[symbol]  = Math.min(l, open * 0.999);
-      }
-    }
+    await fetchAndLockRealOrb();
+    realOrbFetched = Object.keys(lockedOrbHigh).length >= SYMBOLS.length;
   }
 
   // Update consecutive-tick breakout counters from real prices
@@ -3026,7 +3014,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     try {
       const alerts = await db.delete(optionTrades).returning({ id: optionTrades.id });
-      res.json({ deleted: alerts.length, message: "Live alerts cleared" });
+      // Reset per-symbol time/direction locks so prior alerts do not suppress new valid alerts.
+      Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+      Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+      res.json({ deleted: alerts.length, message: "Live alerts cleared and cooldown locks reset" });
     } catch (err) {
       res.status(500).json({ message: "Failed to clear trades" });
     }
