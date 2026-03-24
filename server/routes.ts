@@ -627,10 +627,20 @@ interface OptionChainContract {
 
 const POLYGON_OPTIONS_DEBUG = false;
 
+function toQuoteNum(v: unknown): number {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+
+/** Polygon option snapshot: prefer live quote mid, then last trade, then day OHLC (all from Polygon payload). */
 function pickLiveOptionPremium(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
-  const bid = typeof q.bid === "number" ? q.bid : NaN;
-  const ask = typeof q.ask === "number" ? q.ask : NaN;
+  const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
+  const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
   const quoteMid =
     Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
       ? (bid + ask) / 2
@@ -639,8 +649,14 @@ function pickLiveOptionPremium(snapshotRow: any): number {
   if (Number.isFinite(ask) && ask > 0) return ask;
   if (Number.isFinite(bid) && bid > 0) return bid;
 
-  const lastTrade = snapshotRow?.last_trade?.price;
-  if (typeof lastTrade === "number" && lastTrade > 0) return lastTrade;
+  const lastTrade = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
+  if (Number.isFinite(lastTrade) && lastTrade > 0) return lastTrade;
+
+  const day = snapshotRow?.day ?? {};
+  const dayClose = toQuoteNum(day.close ?? day.c);
+  if (Number.isFinite(dayClose) && dayClose > 0) return dayClose;
+  const dayOpen = toQuoteNum(day.open ?? day.o);
+  if (Number.isFinite(dayOpen) && dayOpen > 0) return dayOpen;
 
   return 0;
 }
@@ -2267,11 +2283,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const json = await res.json() as any;
       const r = json.results;
       if (!r) return null;
-      const bid = typeof r.last_quote?.bid === "number" && r.last_quote.bid > 0 ? r.last_quote.bid : null;
-      const ask = typeof r.last_quote?.ask === "number" && r.last_quote.ask > 0 ? r.last_quote.ask : null;
-      const lastTrade = typeof r.last_trade?.price === "number" && r.last_trade.price > 0 ? r.last_trade.price : null;
-      const price = (bid != null && ask != null) ? (bid + ask) / 2 : lastTrade;
-      if (typeof price === "number" && price > 0) return price;
+      const price = pickLiveOptionPremium(r);
+      return price > 0 ? price : null;
     } catch { /* ignore */ }
     return null;
   }
@@ -2286,9 +2299,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const json = await res.json() as any;
       const r = json.results;
       if (!r) return null;
-      const bid  = typeof r.last_quote?.bid === "number"  && r.last_quote.bid  > 0 ? r.last_quote.bid  : null;
-      const ask  = typeof r.last_quote?.ask === "number"  && r.last_quote.ask  > 0 ? r.last_quote.ask  : null;
-      const last = typeof r.last_trade?.price === "number" && r.last_trade.price > 0 ? r.last_trade.price : null;
+      const bidN = toQuoteNum(r.last_quote?.bid);
+      const askN = toQuoteNum(r.last_quote?.ask);
+      const lastN = toQuoteNum(r.last_trade?.price ?? r.last_trade?.p);
+      const bid = bidN > 0 ? bidN : null;
+      const ask = askN > 0 ? askN : null;
+      const last = lastN > 0 ? lastN : null;
       if (bid === null && ask === null && last === null) return null;
       return { bid, ask, last };
     } catch {
