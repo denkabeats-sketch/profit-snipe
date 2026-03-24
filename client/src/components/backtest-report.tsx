@@ -99,13 +99,21 @@ const POLYGON_SYMBOLS = [
 ];
 
 function etDateOffset(daysOffset: number): string {
-  const now = new Date();
-  const etDate = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
-  etDate.setDate(etDate.getDate() + daysOffset);
-  const y = etDate.getFullYear();
-  const m = String(etDate.getMonth() + 1).padStart(2, "0");
-  const d = String(etDate.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const y = Number(parts.find((p) => p.type === "year")?.value ?? "0");
+  const m = Number(parts.find((p) => p.type === "month")?.value ?? "1");
+  const d = Number(parts.find((p) => p.type === "day")?.value ?? "1");
+  const baseUtc = Date.UTC(y, m - 1, d);
+  const shifted = new Date(baseUtc + daysOffset * 24 * 60 * 60 * 1000);
+  const yy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
 }
 
 export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = false }: Props) {
