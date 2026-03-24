@@ -319,6 +319,35 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     byStrategy[p.strategy].push(p);
   }
 
+  /** Per-symbol closed stats — worst contributors to overall win rate first (losses, then low WR, then volume). */
+  type SymClosed = { symbol: string; trades: number; wins: number; losses: number; flat: number; winRate: number };
+  const symClosedMap: Record<string, SymClosed> = {};
+  for (const p of closed) {
+    const sym = String(p.symbol ?? "").trim();
+    if (!sym) continue;
+    if (!symClosedMap[sym]) {
+      symClosedMap[sym] = { symbol: sym, trades: 0, wins: 0, losses: 0, flat: 0, winRate: 0 };
+    }
+    const e = symClosedMap[sym];
+    e.trades++;
+    const pnl = parseFloat(p.pnlPct as string ?? "0");
+    if (pnl > 0) e.wins++;
+    else if (pnl < 0) e.losses++;
+    else e.flat++;
+  }
+  const perSymbolClosed: SymClosed[] = Object.values(symClosedMap)
+    .map((e) => {
+      const dec = e.wins + e.losses;
+      return { ...e, winRate: dec > 0 ? (e.wins / dec) * 100 : 0 };
+    })
+    .sort((a, b) => {
+      if (b.losses !== a.losses) return b.losses - a.losses;
+      const decA = a.wins + a.losses;
+      const decB = b.wins + b.losses;
+      if (decB !== decA) return decB - decA;
+      return a.winRate - b.winRate;
+    });
+
   // Flat list of all today's trades (open + closed), sorted by entry time — easy to
   // screenshot or share as a "trade tape" for the day.
   const allToday = [...positions].sort((a, b) => {
@@ -501,6 +530,45 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   { label: "Avg Loss", value: display.losses ? `${display.avgLoss.toFixed(1)}%` : "—", sub: "per losing close", color: "text-red-400" },
                   { label: "Profit Factor", value: display.profitFactor === Infinity ? "∞" : display.profitFactor > 0 ? `${display.profitFactor.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: display.profitFactor >= 1 ? "text-emerald-400" : display.profitFactor > 0 ? "text-red-400" : "text-muted-foreground" },
                 ]} />
+
+                {perSymbolClosed.length > 0 && (
+                  <div className="rounded-xl border border-border overflow-hidden">
+                    <div className="px-4 py-2 bg-muted/30 border-b border-border/50">
+                      <h3 className="font-display text-xs font-semibold text-foreground uppercase tracking-wide">
+                        Closed trades by symbol
+                      </h3>
+                      <p className="text-[10px] text-muted-foreground mt-0.5">
+                        Sorted by loss count (biggest drag on win rate at the top), then sample size, then win rate.
+                      </p>
+                    </div>
+                    <div className="overflow-x-auto max-h-48 overflow-y-auto">
+                      <table className="w-full text-[11px]">
+                        <thead className="text-muted-foreground bg-card/60 sticky top-0">
+                          <tr>
+                            <th className="text-left px-3 py-1.5 font-medium">Symbol</th>
+                            <th className="text-right px-3 py-1.5 font-medium">Closed</th>
+                            <th className="text-right px-3 py-1.5 font-medium">W</th>
+                            <th className="text-right px-3 py-1.5 font-medium">L</th>
+                            <th className="text-right px-3 py-1.5 font-medium">Win%</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {perSymbolClosed.map((r) => (
+                            <tr key={r.symbol} className="border-t border-border/30 hover:bg-muted/20">
+                              <td className="px-3 py-1.5 font-mono font-bold">{r.symbol}</td>
+                              <td className="px-3 py-1.5 text-right text-muted-foreground">{r.trades}</td>
+                              <td className="px-3 py-1.5 text-right text-emerald-400">{r.wins}</td>
+                              <td className="px-3 py-1.5 text-right text-red-400">{r.losses}</td>
+                              <td className={`px-3 py-1.5 text-right font-bold ${r.winRate >= 50 ? "text-emerald-400" : r.losses > 0 ? "text-orange-400" : "text-muted-foreground"}`}>
+                                {r.wins + r.losses > 0 ? `${r.winRate.toFixed(0)}%` : "—"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
                 {display.closed > 0 && (
                   <div className={`flex items-center justify-between rounded-xl border px-5 py-4 ${display.totalDollar >= 0 ? "bg-emerald-500/5 border-emerald-500/20" : "bg-red-500/5 border-red-500/20"}`}>
