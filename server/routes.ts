@@ -2442,7 +2442,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const date = selectedBacktestDate(req.query.date);
       let positions = await storage.getBacktestPositionsByDate(date);
-      const prices = await fetchLivePrices();
 
       // Defensive duplicate detection (non-destructive): report only.
       const openBySymbol = new Map<string, typeof positions>();
@@ -2461,8 +2460,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Reprice remaining open positions for display (live Polygon price when available)
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
-          const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
-          return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
+          try {
+            const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
+            return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
+          } catch {
+            // Historical rows should still render even if repricing fails.
+            return p;
+          }
         }
         return p;
       }));
@@ -2478,14 +2482,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const date = selectedBacktestDate(req.query.date);
       let positions = await storage.getBacktestPositionsByDate(date);
-      const prices = await fetchLivePrices();
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
-          const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
-          return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
+          try {
+            const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
+            return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
+          } catch {
+            return p;
+          }
         }
         return p;
       }));
