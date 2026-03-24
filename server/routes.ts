@@ -941,6 +941,12 @@ function todayET(): string {
   }).format(new Date()).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
 }
 
+function selectedBacktestDate(raw: unknown): string {
+  const v = String(raw ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
+  return todayET();
+}
+
 function toNum(value: unknown): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
@@ -2432,9 +2438,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // positions remain OPEN until strategy exits or manual clear.
 
   // --- Backtest API endpoints ---
-  app.get("/api/backtest/today", async (_req, res) => {
+  app.get("/api/backtest/today", async (req, res) => {
     try {
-      const date = todayET();
+      const date = selectedBacktestDate(req.query.date);
       let positions = await storage.getBacktestPositionsByDate(date);
       const prices = await fetchLivePrices();
 
@@ -2468,9 +2474,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Server source-of-truth summary for today's live backtest cards.
   // Includes restored rows and any newly inserted valid trades.
-  app.get("/api/backtest/today-summary", async (_req, res) => {
+  app.get("/api/backtest/today-summary", async (req, res) => {
     try {
-      const date = todayET();
+      const date = selectedBacktestDate(req.query.date);
       let positions = await storage.getBacktestPositionsByDate(date);
       const prices = await fetchLivePrices();
 
@@ -2490,7 +2496,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // Clear all backtest positions (admin only)
+  // Clear backtest positions by date (admin only; defaults to today ET)
   app.post("/api/backtest/clear", async (req, res) => {
     if (!requireDestructiveClear(res)) return;
     const email = (req.user as { email?: string })?.email ?? "";
@@ -2498,8 +2504,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(403).json({ message: "Admin only" });
     }
     try {
-      const count = await storage.clearBacktestPositions();
-      res.json({ cleared: count });
+      const date = selectedBacktestDate(req.body?.date);
+      const count = await storage.clearBacktestPositions(date);
+      res.json({ cleared: count, date });
     } catch (err) {
       res.status(500).json({ message: String(err) });
     }

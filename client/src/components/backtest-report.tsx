@@ -98,8 +98,19 @@ const POLYGON_SYMBOLS = [
   "ARM", "PYPL",
 ];
 
+function etDateOffset(daysOffset: number): string {
+  const now = new Date();
+  const etDate = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  etDate.setDate(etDate.getDate() + daysOffset);
+  const y = etDate.getFullYear();
+  const m = String(etDate.getMonth() + 1).padStart(2, "0");
+  const d = String(etDate.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = false }: Props) {
   const [tab, setTab] = useState<"live" | "polygon">("live");
+  const [selectedDate, setSelectedDate] = useState<string>(etDateOffset(0));
   const { toast } = useToast();
   const [pollingHistorical, setPollingHistorical] = useState(false);
 
@@ -110,13 +121,21 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
-    queryKey: ["/api/backtest/today"],
+    queryKey: ["/api/backtest/today", selectedDate],
+    queryFn: async () => {
+      const res = await apiRequest("GET", `/api/backtest/today?date=${encodeURIComponent(selectedDate)}`);
+      return res.json();
+    },
     refetchInterval: open && tab === "live" ? 3_000 : false,
     enabled: open,
   });
 
   const { data: summary } = useQuery<BacktestTodaySummary>({
-    queryKey: ["/api/backtest/today-summary"],
+    queryKey: ["/api/backtest/today-summary", selectedDate],
+    queryFn: async () => {
+      const res = await apiRequest("GET", `/api/backtest/today-summary?date=${encodeURIComponent(selectedDate)}`);
+      return res.json();
+    },
     refetchInterval: open && tab === "live" ? 3_000 : false,
     enabled: open && tab === "live",
   });
@@ -181,13 +200,15 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   const clearLiveMutation = useMutation({
     mutationFn: async () => {
-      // Clear today's backtest positions and live trades on the server
-      await apiRequest("POST", "/api/backtest/clear");
-      await apiRequest("POST", "/api/trades/clear");
+      // Clear selected backtest date positions and current live trades on the server
+      await apiRequest("POST", "/api/backtest/clear", { date: selectedDate });
+      if (selectedDate === etDateOffset(0)) {
+        await apiRequest("POST", "/api/trades/clear");
+      }
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["/api/backtest/today"] });
-      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary"] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today", selectedDate] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", selectedDate] });
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
     },
   });
@@ -198,8 +219,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       return res.json();
     },
     onSuccess: (data: { inserted: number; message?: string; errors?: string[] }) => {
-      qc.invalidateQueries({ queryKey: ["/api/backtest/today"] });
-      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary"] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today", selectedDate] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", selectedDate] });
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
       const n = data?.inserted ?? 0;
       if (n > 0) {
@@ -350,7 +371,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         <DialogHeader>
           <DialogTitle className="font-display text-base sm:text-xl flex items-center gap-2 pr-8">
             <BarChart2 className="w-5 h-5 text-primary" />
-            {isBellReport ? "Closing Bell Report — Today's Backtest" : "Backtest"}
+            {isBellReport ? "Closing Bell Report — Backtest" : "Backtest"}
             <span className="hidden sm:inline text-sm font-normal text-muted-foreground ml-1">
               {new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })}
             </span>
@@ -359,33 +380,57 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
         {/* Tab switcher + clear button */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="flex gap-1 p-1 bg-card rounded-lg border border-border w-fit overflow-x-auto">
-            <button
-              data-testid="tab-live-backtest"
-              onClick={() => setTab("live")}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "live" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            >
-              Today's Live
-            </button>
-            <button
-              data-testid="tab-polygon-backtest"
-              onClick={() => setTab("polygon")}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "polygon" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            >
-              3-Month Polygon (All)
-            </button>
+          <div className="flex flex-wrap gap-2 items-center">
+            <div className="flex gap-1 p-1 bg-card rounded-lg border border-border w-fit overflow-x-auto">
+              <button
+                data-testid="tab-live-backtest"
+                onClick={() => setTab("live")}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "live" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              >
+                Live
+              </button>
+              <button
+                data-testid="tab-polygon-backtest"
+                onClick={() => setTab("polygon")}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "polygon" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              >
+                3-Month Polygon (All)
+              </button>
+            </div>
+            {tab === "live" && (
+              <div className="flex items-center gap-1 p-1 bg-card rounded-lg border border-border">
+                <button
+                  onClick={() => setSelectedDate(etDateOffset(0))}
+                  className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${selectedDate === etDateOffset(0) ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  Today
+                </button>
+                <button
+                  onClick={() => setSelectedDate(etDateOffset(-1))}
+                  className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${selectedDate === etDateOffset(-1) ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  Yesterday
+                </button>
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => setSelectedDate(e.target.value)}
+                  className="h-7 rounded-md bg-background border border-border px-2 text-[11px] text-foreground"
+                />
+              </div>
+            )}
           </div>
-          {isAdmin && (
+          {isAdmin && tab === "live" && (
             <button
               onClick={() => {
-                if (!window.confirm("Clear all live backtest positions for today? This cannot be undone.")) return;
+                if (!window.confirm(`Clear all backtest positions for ${selectedDate}? This cannot be undone.`)) return;
                 clearLiveMutation.mutate();
               }}
               disabled={clearLiveMutation.isPending}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50 w-fit"
             >
               <Trash2 className="w-3 h-3" />
-              Clear Today
+              Clear Date
             </button>
           )}
         </div>
@@ -397,15 +442,15 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               <div className="flex flex-col gap-6">
                 <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                   <BarChart2 className="w-12 h-12 mb-4 opacity-30" />
-                  <p className="font-display text-lg">No alerts today yet</p>
-                  <p className="text-sm mt-1">Alerts fire during market hours (9:45 ET+). Run Backfill Today to replay 5-min bars.</p>
+                  <p className="font-display text-lg">No alerts for {selectedDate} yet</p>
+                  <p className="text-sm mt-1">Alerts fire during market hours (9:45 ET+). Run Backfill to replay 5-min bars.</p>
                   <button
                     onClick={() => backfillMutation.mutate()}
                     disabled={backfillMutation.isPending}
                     className="mt-4 px-4 py-2 rounded-lg bg-primary/20 border border-primary/40 text-primary font-medium text-sm hover:bg-primary/30 disabled:opacity-50 flex items-center gap-2"
                   >
                     {backfillMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-                    Backfill Today
+                    Backfill
                   </button>
                 </div>
                 <div className="border-t border-border/50 pt-6">

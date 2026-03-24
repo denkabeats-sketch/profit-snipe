@@ -58,7 +58,7 @@ export interface IStorage {
   getOpenBacktestPositions(): Promise<BacktestPosition[]>;
   getBacktestPositionsByDate(date: string): Promise<BacktestPosition[]>;
   updateBacktestPosition(id: number, update: Partial<BacktestPosition>): Promise<BacktestPosition>;
-  clearBacktestPositions(): Promise<number>;
+  clearBacktestPositions(tradeDate?: string): Promise<number>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -145,8 +145,12 @@ export class DatabaseStorage implements IStorage {
     return updated;
   }
 
-  async clearBacktestPositions(): Promise<number> {
-    const deleted = await db.delete(backtestPositions).returning({ id: backtestPositions.id });
+  async clearBacktestPositions(tradeDate?: string): Promise<number> {
+    const deleted = tradeDate
+      ? await db.delete(backtestPositions)
+          .where(eq(backtestPositions.tradeDate, tradeDate))
+          .returning({ id: backtestPositions.id })
+      : await db.delete(backtestPositions).returning({ id: backtestPositions.id });
     return deleted.length;
   }
 }
