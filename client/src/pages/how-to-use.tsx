@@ -127,7 +127,7 @@ const sections: GuideSection[] = [
     alertLights: [
       { key: "ORB", meaning: "Opening range breakout—price broke above/below the first 15 minutes’ range." },
       { key: "γ", meaning: "Gamma meets minimum threshold (≥ 0.005)." },
-      { key: "V/OI", meaning: "Volume is at least 0.8× open interest." },
+      { key: "V/OI", meaning: "At least 150 contracts traded today, OI at least 100, and volume ≥ 0.8× open interest." },
       { key: "$$$", meaning: "Notional value ≥ $75k." },
       { key: "BLK", meaning: "Block trade (≥ 150 contracts)." },
     ],

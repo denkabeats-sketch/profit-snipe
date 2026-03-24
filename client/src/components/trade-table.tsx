@@ -3,6 +3,12 @@ import { Link } from "wouter";
 import { Card, Badge, cn, Button } from "./ui-elements";
 import { PLAN_LIMITS } from "@/lib/plans";
 import { type OptionTradesListResponse } from "@shared/routes";
+import {
+  COND_GAMMA_MIN,
+  contractPassesVolOiFilter,
+  COND_NOTIONAL_MIN,
+  COND_BLOCK_MIN,
+} from "@shared/scanner-filters";
 import { Zap, Star, StarOff, Lock } from "lucide-react";
 import { useWatchlist } from "@/hooks/use-watchlist";
 
@@ -103,10 +109,10 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
 
                 // 5-condition scoring — UI thresholds mirror server COND_* values
                 const cOrb        = isCall ? stockPrice > orbHigh : stockPrice < orbLow;
-                const cGamma      = gamma >= 0.005;                          // COND_GAMMA_MIN
-                const cVolOI      = oi > 0 && (volume / oi) >= 0.8;           // COND_VOL_OI_MIN
-                const cNotional   = (volume * premium * 100) >= 75_000;       // COND_NOTIONAL_MIN
-                const cBlock      = volume >= 150;                            // COND_BLOCK_MIN
+                const cGamma      = gamma >= COND_GAMMA_MIN;
+                const cVolOI      = contractPassesVolOiFilter({ volume, openInterest: oi });
+                const cNotional   = (volume * premium * 100) >= COND_NOTIONAL_MIN;
+                const cBlock      = volume >= COND_BLOCK_MIN;
                 const totalHits   = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
                 const allFive     = totalHits === 5;
                 if (totalHits < 3) return null;

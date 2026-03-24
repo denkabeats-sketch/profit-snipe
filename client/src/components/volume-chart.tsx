@@ -2,6 +2,15 @@ import { useMemo, useEffect, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Card, Badge, cn, Button } from "./ui-elements";
 import { type OptionTradesListResponse } from "@shared/routes";
+import {
+  COND_GAMMA_MIN,
+  COND_NOTIONAL_MIN,
+  COND_BLOCK_MIN,
+  COND_VOL_OI_MIN,
+  COND_VOL_OI_MIN_ABS_VOL,
+  COND_VOL_OI_MIN_ABS_OI,
+  contractPassesVolOiFilter,
+} from "@shared/scanner-filters";
 import { 
   BarChart, 
   Bar, 
@@ -636,7 +645,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             const orbL    = Number(t.openingLow);
             const isCall  = t.optionType?.toUpperCase() === "CALL";
             const notional = volume * prem * 100;
-            const volOI   = oi > 0 ? volume / oi : 0;
+            const volOIPass = contractPassesVolOiFilter({ volume, openInterest: oi });
+            const volOI = oi > 0 ? volume / oi : 0;
 
             const conditions = [
               {
@@ -651,28 +661,30 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               {
                 key: "γ",
                 label: "Gamma Level",
-                pass: gamma >= 0.005,
-                detail: `${gamma.toFixed(4)} ≥ 0.005`,
+                pass: gamma >= COND_GAMMA_MIN,
+                detail: `${gamma.toFixed(4)} ≥ ${COND_GAMMA_MIN}`,
                 color: "yellow",
               },
               {
                 key: "V/OI",
                 label: "Volume / Open Interest",
-                pass: volOI >= 0.8,
-                detail: `${volOI.toFixed(2)}× ratio`,
+                pass: volOIPass,
+                detail: volOIPass
+                  ? `${volOI.toFixed(2)}× ratio (vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI})`
+                  : `${volume} vol / ${oi} OI · need ≥${COND_VOL_OI_MIN_ABS_VOL} vol, ≥${COND_VOL_OI_MIN_ABS_OI} OI, ≥${COND_VOL_OI_MIN}×`,
                 color: "blue",
               },
               {
                 key: "$$$",
                 label: "Notional Size",
-                pass: notional >= 75_000,
+                pass: notional >= COND_NOTIONAL_MIN,
                 detail: `$${(notional / 1_000).toFixed(0)}k premium flow`,
                 color: "green",
               },
               {
                 key: "BLK",
                 label: "Block Trade",
-                pass: volume >= 150,
+                pass: volume >= COND_BLOCK_MIN,
                 detail: `${volume.toLocaleString()} contracts`,
                 color: "purple",
               },

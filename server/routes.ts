@@ -8,6 +8,16 @@ import passport from "passport";
 import { google } from "googleapis";
 import { storage } from "./storage";
 import { api } from "@shared/routes";
+import {
+  COND_GAMMA_MIN,
+  COND_VOL_OI_MIN,
+  COND_VOL_OI_MIN_ABS_VOL,
+  COND_VOL_OI_MIN_ABS_OI,
+  COND_NOTIONAL_MIN,
+  COND_BLOCK_MIN,
+  conditionsMet,
+  contractPassesVolOiFilter,
+} from "@shared/scanner-filters";
 import { db } from "./db";
 import { lt, desc, inArray, and, eq, gt, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, type InsertTradeLog } from "@shared/schema";
@@ -1214,24 +1224,8 @@ async function updateRealPriceState(): Promise<void> {
 
 // ---------------------------------------------------------------------------
 // Scanner Logic — 5 filters total (ORB, Γ, V/OI, $$$, BLK), require >= 3/5.
+// Thresholds: @shared/scanner-filters
 // ---------------------------------------------------------------------------
-
-const COND_GAMMA_MIN    = 0.005;   // Gamma ≥ 0.005 — keep strong convexity
-const COND_VOL_OI_MIN   = 0.8;     // Volume / OI ≥ 0.8×
-const COND_NOTIONAL_MIN = 75_000;  // Notional ≥ $75k
-const COND_BLOCK_MIN    = 150;     // Block ≥ 150
-
-// Require at least 3/5 total filters (ORB, Γ, V/OI, $$$, BLK).
-function conditionsMet(score: { orb: boolean; highGamma: boolean; highVolOI: boolean; highNotional: boolean; blockTrade: boolean }): boolean {
-  const hits = [
-    score.orb,
-    score.highGamma,
-    score.highVolOI,
-    score.highNotional,
-    score.blockTrade,
-  ].filter(Boolean).length;
-  return hits >= 3;
-}
 
 // ---------------------------------------------------------------------------
 // Trade generator — only emits a trade when at least 3 of 5 conditions are satisfied.
@@ -1358,7 +1352,7 @@ async function generateQualifiedTrade() {
       const score = {
         orb: true,
         highGamma:  c.gamma >= COND_GAMMA_MIN,
-        highVolOI:  c.openInterest > 0 && c.volume / c.openInterest >= COND_VOL_OI_MIN,
+        highVolOI:  contractPassesVolOiFilter(c),
         highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
         blockTrade: c.volume >= COND_BLOCK_MIN,
       };
@@ -1392,12 +1386,10 @@ async function generateQualifiedTrade() {
         for (const c of contracts) {
           const g  = c.gamma ?? 0;
           const v  = c.volume ?? 0;
-          const oi = c.openInterest ?? 0;
           const prem = c.premium ?? 0;
-          const volOI = oi > 0 ? v / oi : 0;
           const notional = v * prem * 100;
           if (g < COND_GAMMA_MIN) failGamma++;
-          if (volOI < COND_VOL_OI_MIN) failVolOI++;
+          if (!contractPassesVolOiFilter(c)) failVolOI++;
           if (notional < COND_NOTIONAL_MIN) failNotional++;
           if (v < COND_BLOCK_MIN) failBlock++;
         }
@@ -1405,7 +1397,9 @@ async function generateQualifiedTrade() {
           `⚠️ FLOW REJECT ${symbol} ${optionType} — ${contracts.length} contracts, 0 passed filters`,
           {
             gammaMin: COND_GAMMA_MIN,
-            volOIMin: COND_VOL_OI_MIN,
+            volOIMinRatio: COND_VOL_OI_MIN,
+            volOIMinAbsVol: COND_VOL_OI_MIN_ABS_VOL,
+            volOIMinAbsOI: COND_VOL_OI_MIN_ABS_OI,
             notionalMin: COND_NOTIONAL_MIN,
             blockMin: COND_BLOCK_MIN,
             failGamma,
@@ -1424,12 +1418,11 @@ async function generateQualifiedTrade() {
     })[0];
 
     // Final safety gate: require at least 3/5 total filters
-    const bestVolOI = best.openInterest > 0 ? best.volume / best.openInterest : 0;
     const bestNotional = best.volume * best.premium * 100;
     const finalHits = [
       true, // orb: reaching this point means last closed 5m candle is outside ORB
       best.gamma >= COND_GAMMA_MIN,
-      bestVolOI >= COND_VOL_OI_MIN,
+      contractPassesVolOiFilter(best),
       bestNotional >= COND_NOTIONAL_MIN,
       best.volume >= COND_BLOCK_MIN,
     ].filter(Boolean).length;
@@ -1672,7 +1665,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
         const score = {
           orb: true,
           highGamma: c.gamma >= COND_GAMMA_MIN,
-          highVolOI: c.openInterest > 0 && c.volume / c.openInterest >= COND_VOL_OI_MIN,
+          highVolOI: contractPassesVolOiFilter(c),
           highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
           blockTrade: c.volume >= COND_BLOCK_MIN,
         };
@@ -1687,12 +1680,11 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       })[0];
 
       // Final safety gate for backfill too: require at least 3/5 total filters
-      const bestVolOI = best.openInterest > 0 ? best.volume / best.openInterest : 0;
       const bestNotional = best.volume * best.premium * 100;
       const finalHits = [
         true, // orb: reaching this point means we are outside ORB
         best.gamma >= COND_GAMMA_MIN,
-        bestVolOI >= COND_VOL_OI_MIN,
+        contractPassesVolOiFilter(best),
         bestNotional >= COND_NOTIONAL_MIN,
         best.volume >= COND_BLOCK_MIN,
       ].filter(Boolean).length;
@@ -2844,7 +2836,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const cOrb = isCall ? spot > orbHigh : spot < orbLow;
         const cGamma = gamma >= COND_GAMMA_MIN;
-        const cVolOI = oi > 0 && (volume / oi) >= COND_VOL_OI_MIN;
+        const cVolOI = contractPassesVolOiFilter({ volume, openInterest: oi });
         const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
         const cBlock = volume >= COND_BLOCK_MIN;
         const totalHits = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
@@ -2879,7 +2871,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const isCall = String(t.optionType).toUpperCase() === "CALL";
         const cOrb = isCall ? spot > orbHigh : spot < orbLow;
         const cGamma = gamma >= COND_GAMMA_MIN;
-        const cVolOI = oi > 0 && (volume / oi) >= COND_VOL_OI_MIN;
+        const cVolOI = contractPassesVolOiFilter({ volume, openInterest: oi });
         const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
         const cBlock = volume >= COND_BLOCK_MIN;
         const totalHits = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
