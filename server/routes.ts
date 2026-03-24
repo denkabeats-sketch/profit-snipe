@@ -482,7 +482,7 @@ let lastPriceFetch = 0;
 const PRICE_TTL = 60_000; // 1 minute — near-real-time updates
 let isFetchingPrices = false;
 
-// Polygon snapshot — correct response path: json.ticker.lastTrade.p / prevDay.c / day.c
+// Polygon snapshot — strict live-only stock price (quote midpoint or last trade).
 async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
   try {
     const res = await fetch(
@@ -492,11 +492,14 @@ async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
     if (!res.ok) return null;
     const json = await res.json() as any;
     const t = json?.ticker;
-    const price =
-      t?.lastTrade?.p ||
-      t?.day?.c ||
-      t?.prevDay?.c ||
-      t?.lastQuote?.P;
+    const bid = t?.last_quote?.bid ?? t?.last_quote?.bid_price ?? t?.lastQuote?.p;
+    const ask = t?.last_quote?.ask ?? t?.last_quote?.ask_price ?? t?.lastQuote?.P;
+    const quoteMid =
+      typeof bid === "number" && typeof ask === "number" && bid > 0 && ask > 0
+        ? (bid + ask) / 2
+        : null;
+    const lastTrade = t?.lastTrade?.p;
+    const price = quoteMid ?? (typeof lastTrade === "number" && lastTrade > 0 ? lastTrade : null);
     return typeof price === "number" && price > 0 ? price : null;
   } catch { return null; }
 }
@@ -509,18 +512,8 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
   isFetchingPrices = true;
   console.log("Fetching live market prices...");
 
-  // Seed livePrices from most recent stockPrice from option flow DB
-  try {
-    const rows = await db.execute(
-      `SELECT DISTINCT ON (symbol) symbol, stock_price FROM option_trades
-       WHERE stock_price IS NOT NULL ORDER BY symbol, id DESC`
-    );
-    for (const row of (rows as any).rows ?? rows) {
-      const sym = row.symbol as string;
-      const price = parseFloat(row.stock_price as string);
-      if (sym && isFinite(price) && price > 0) livePrices[sym] = price;
-    }
-  } catch { /* db unavailable — keep baseline */ }
+  // NOTE: Do not reseed from DB historical stock prices during runtime.
+  // Old rows can be stale and cause incorrect spot pricing in strategy cards.
 
   try {
     let polygonHits = 0;
@@ -535,7 +528,7 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
           console.log(`  ${sym}: $${price.toFixed(2)}`);
         }
       } catch {
-        // leave existing livePrices value (from DB or previous successful fetch)
+        // Keep last successful live value for this symbol.
       }
       await sleep(250); // 250 ms spacing
     }
@@ -634,6 +627,24 @@ interface OptionChainContract {
 
 const POLYGON_OPTIONS_DEBUG = false;
 
+function pickLiveOptionPremium(snapshotRow: any): number {
+  const q = snapshotRow?.last_quote ?? {};
+  const bid = typeof q.bid === "number" ? q.bid : NaN;
+  const ask = typeof q.ask === "number" ? q.ask : NaN;
+  const quoteMid =
+    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+      ? (bid + ask) / 2
+      : NaN;
+  if (Number.isFinite(quoteMid) && quoteMid > 0) return quoteMid;
+  if (Number.isFinite(ask) && ask > 0) return ask;
+  if (Number.isFinite(bid) && bid > 0) return bid;
+
+  const lastTrade = snapshotRow?.last_trade?.price;
+  if (typeof lastTrade === "number" && lastTrade > 0) return lastTrade;
+
+  return 0;
+}
+
 async function fetchPolygonOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -714,7 +725,7 @@ async function fetchPolygonOptionChain(
     const volume = day.volume ?? 0;
     const oi = r.open_interest ?? 0;
     const gamma = typeof greeks.gamma === "number" ? greeks.gamma : 0;
-    const premium = day.close ?? r.last_trade?.price ?? 0;
+    const premium = pickLiveOptionPremium(r);
     let iv = r.implied_volatility;
     if (iv == null || typeof iv !== "number") iv = 0.25;
     if (iv > 1) iv = iv / 100; // Polygon may return 25 for 25%
@@ -727,7 +738,7 @@ async function fetchPolygonOptionChain(
       volume,
       openInterest: oi,
       gamma,
-      premium: Math.max(0.01, premium),
+      premium,
       impliedVolatility: iv,
     });
   }
@@ -2221,8 +2232,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return `O:${symbol}${y}${m}${day}${cp}${strStrike}`;
   }
 
-  // Fetch live option price from Polygon; returns null if unavailable.
-  // Prefer bid/ask midpoint, else last_trade, else day.close — all real Polygon data.
+  // Fetch strict live option price from Polygon; returns null if unavailable.
+  // Uses quote midpoint first, then last trade. No daily-close fallback.
   async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
     if (!POLYGON_KEY) return null;
     const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
@@ -2235,9 +2246,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const bid = typeof r.last_quote?.bid === "number" && r.last_quote.bid > 0 ? r.last_quote.bid : null;
       const ask = typeof r.last_quote?.ask === "number" && r.last_quote.ask > 0 ? r.last_quote.ask : null;
       const lastTrade = typeof r.last_trade?.price === "number" && r.last_trade.price > 0 ? r.last_trade.price : null;
-      const dayClose = typeof r.day?.close === "number" && r.day.close > 0 ? r.day.close : null;
-      const price = (bid != null && ask != null) ? (bid + ask) / 2 : lastTrade ?? dayClose;
-      if (typeof price === "number" && price > 0) return Math.max(0.01, price);
+      const price = (bid != null && ask != null) ? (bid + ask) / 2 : lastTrade;
+      if (typeof price === "number" && price > 0) return price;
     } catch { /* ignore */ }
     return null;
   }
@@ -2715,21 +2725,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const buildLeg = (q: { bid: number | null; ask: number | null; last: number | null } | null) => {
         if (!q) return null;
-        const mid = (() => {
-          if (q.bid != null && q.ask != null) return (q.bid + q.ask) / 2;
-          if (q.last != null) return q.last;
-          if (q.bid != null) return q.bid;
-          if (q.ask != null) return q.ask;
-          return null;
-        })();
-        if (mid == null || mid <= 0) return null;
-        const spread = Math.max(0.01, mid * 0.04);
-        const bid = q.bid ?? Math.max(0.01, mid - spread / 2);
-        const ask = q.ask ?? mid + spread / 2;
+        if (q.bid == null || q.ask == null || q.bid <= 0 || q.ask <= 0) return null;
+        const mid = (q.bid + q.ask) / 2;
         const last = q.last ?? mid;
         return {
-          bid: Math.max(0.01, bid),
-          ask,
+          bid: q.bid,
+          ask: q.ask,
           last,
           iv,
           delta: 0,
