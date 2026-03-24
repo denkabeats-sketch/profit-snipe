@@ -1223,6 +1223,7 @@ const MAX_IV           = 0.60;
 const MIN_PREMIUM      = 1.50;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
+let lastScannerDiagLogAt = 0;
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
@@ -1242,7 +1243,7 @@ function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
 async function generateQualifiedTrade() {
   const now = Date.now();
 
-  const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s] && livePrices[s]);
+  const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
   if (activeSymbols.length === 0) {
     if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrade: 0 active symbols (ORB not locked or no prices)");
     return null;
@@ -1250,6 +1251,7 @@ async function generateQualifiedTrade() {
 
   // Shuffle and check all symbols — don't rely on random sampling to find breakouts
   const shuffled = [...activeSymbols].sort(() => Math.random() - 0.5);
+  const blocked = { noBar: 0, insideOrb: 0, cooldown: 0, directionLock: 0, regime: 0, minStock: 0, noContracts: 0, noQualifying: 0, imbalance: 0, finalGate: 0 };
 
   for (const symbol of shuffled) {
 
@@ -1258,14 +1260,13 @@ async function generateQualifiedTrade() {
     const orbLow  = lockedOrbLow[symbol]!;
 
     // ── COOLDOWN GATE: same symbol can only fire once per 20 minutes ──
-    if (lastAlertTime[symbol] && now - lastAlertTime[symbol] < ALERT_COOLDOWN_MS) continue;
+    if (lastAlertTime[symbol] && now - lastAlertTime[symbol] < ALERT_COOLDOWN_MS) { blocked.cooldown++; continue; }
 
     // ── PRICE GATE: require a fully CLOSED 5-minute candle outside the ORB ──
-    const S = livePrices[symbol];
-    if (!S) continue;
     const lastClosedBar = await getLastFiveMinuteBar(symbol);
-    if (!lastClosedBar) continue;
+    if (!lastClosedBar) { blocked.noBar++; continue; }
     const close5m = lastClosedBar.close;
+    const S = livePrices[symbol] ?? close5m;
 
     let isCall: boolean;
     let breakPct: number;
@@ -1280,6 +1281,7 @@ async function generateQualifiedTrade() {
       isCall   = false;
       breakPct = (orbLow - close5m) / orbLow;
     } else {
+      blocked.insideOrb++;
       continue; // Last closed 5m candle is inside ORB — no breakout
     }
 
@@ -1288,18 +1290,18 @@ async function generateQualifiedTrade() {
     // one trend window (the DIS CALL→PUT pattern that drove today's losses).
     const lastDir = lastAlertDirection[symbol];
     const thisDir: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
-    if (lastDir && lastDir !== thisDir && lastAlertTime[symbol] && now - lastAlertTime[symbol] < DIRECTION_LOCK_MS) continue;
+    if (lastDir && lastDir !== thisDir && lastAlertTime[symbol] && now - lastAlertTime[symbol] < DIRECTION_LOCK_MS) { blocked.directionLock++; continue; }
 
     // Breakout: fire as soon as price is outside the ORB (no extra % buffer).
     if (breakPct <= 0) continue;
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both
     const regime = getMarketRegime();
-    if (regime === "BULL" && !isCall) continue;
-    if (regime === "BEAR" && isCall) continue;
+    if (regime === "BULL" && !isCall) { blocked.regime++; continue; }
+    if (regime === "BEAR" && isCall) { blocked.regime++; continue; }
 
     const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-    if (close5m < minStock) continue;
+    if (close5m < minStock) { blocked.minStock++; continue; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
 
@@ -1311,6 +1313,7 @@ async function generateQualifiedTrade() {
       contracts = await fetchPolygonOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Polygon fetch failed ${symbol}:`, String(e));
+      blocked.noContracts++;
       continue;
     }
 
@@ -1349,13 +1352,14 @@ async function generateQualifiedTrade() {
     const callNotional = callNotionalBySymbol[symbol] ?? 0;
     const putNotional = putNotionalBySymbol[symbol] ?? 0;
     if (optionType === "CALL" && putNotional > 0) {
-      if (callNotional / putNotional < FLOW_IMBALANCE_MIN) continue;
+      if (callNotional / putNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
     } else if (optionType === "PUT" && callNotional > 0) {
-      if (putNotional / callNotional < FLOW_IMBALANCE_MIN) continue;
+      if (putNotional / callNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
     }
 
     const pool = qualifying;
     if (pool.length === 0) {
+      blocked.noQualifying++;
       if (Date.now() % 90000 < 5000 && contracts.length > 0) {
         // Detailed diagnostics so we can see exactly why symbols like SPY/QQQ
         // are being rejected even when price clearly breaks ORB on the broker.
@@ -1404,7 +1408,7 @@ async function generateQualifiedTrade() {
       bestNotional >= COND_NOTIONAL_MIN,
       best.volume >= COND_BLOCK_MIN,
     ].filter(Boolean).length;
-    if (finalHits < MIN_FILTER_HITS_REQUIRED) continue;
+    if (finalHits < MIN_FILTER_HITS_REQUIRED) { blocked.finalGate++; continue; }
 
     // All gates passed — record cooldown timestamp + direction and emit alert
     lastAlertTime[symbol]      = now;
@@ -1427,6 +1431,10 @@ async function generateQualifiedTrade() {
     };
   }
 
+  if (now - lastScannerDiagLogAt > 60_000) {
+    lastScannerDiagLogAt = now;
+    console.log("ℹ️ Scanner blocked breakdown:", blocked);
+  }
   return null;
 }
 
@@ -2068,6 +2076,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const lastClosedBar = await getLastFiveMinuteBar(symbol);
         const refPrice = lastClosedBar?.close ?? current;
+        const currentDisplay = current ?? lastClosedBar?.close ?? null;
         const status: "ABOVE" | "BELOW" | "INSIDE" =
           refPrice == null      ? "INSIDE"
           : refPrice > orbHigh  ? "ABOVE"
@@ -2080,7 +2089,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           : Math.min(((orbHigh - refPrice) / orbHigh) * 100, ((refPrice - orbLow) / orbLow) * 100);
         
         result.push({
-          symbol, current,
+          symbol, current: currentDisplay,
           orbHigh: parseFloat(orbHigh.toFixed(2)),
           orbLow:  parseFloat(orbLow.toFixed(2)),
           iv: parseFloat((cachedVix).toFixed(1)),
