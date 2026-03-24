@@ -151,7 +151,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   // Live option trades (for Volume Distribution in backtest)
   const { data: trades = [] } = useQuery<any[]>({
     queryKey: ["/api/trades"],
-    refetchInterval: open && tab === "live" ? 10_000 : false,
+    refetchInterval: open && tab === "live" ? 3000 : false,
     enabled: open && tab === "live",
   });
 

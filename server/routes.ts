@@ -661,6 +661,14 @@ function pickLiveOptionPremium(snapshotRow: any): number {
   return 0;
 }
 
+/** Debit / buy side: use **ask** first so alert price matches typical retail fill (pay the offer). */
+function pickDebitPremium(snapshotRow: any): number {
+  const q = snapshotRow?.last_quote ?? {};
+  const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
+  if (Number.isFinite(ask) && ask > 0) return ask;
+  return pickLiveOptionPremium(snapshotRow);
+}
+
 async function fetchPolygonOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -741,7 +749,7 @@ async function fetchPolygonOptionChain(
     const volume = day.volume ?? 0;
     const oi = r.open_interest ?? 0;
     const gamma = typeof greeks.gamma === "number" ? greeks.gamma : 0;
-    const premium = pickLiveOptionPremium(r);
+    const premium = pickDebitPremium(r);
     let iv = r.implied_volatility;
     if (iv == null || typeof iv !== "number") iv = 0.25;
     if (iv > 1) iv = iv / 100; // Polygon may return 25 for 25%
@@ -2283,7 +2291,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const json = await res.json() as any;
       const r = json.results;
       if (!r) return null;
-      const price = pickLiveOptionPremium(r);
+      const price = pickDebitPremium(r);
       return price > 0 ? price : null;
     } catch { /* ignore */ }
     return null;
