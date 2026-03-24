@@ -671,11 +671,55 @@ function pickLiveOptionPremium(snapshotRow: any): number {
   return 0;
 }
 
-/** Debit / buy side: use **ask** first so alert price matches typical retail fill (pay the offer). */
+/**
+ * Debit / buy-side display: anchor to real prints when quotes disagree.
+ * Raw ask alone is often stale or absurd vs last trade on options (wide spreads).
+ */
 function pickDebitPremium(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
+  const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
   const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
-  if (Number.isFinite(ask) && ask > 0) return ask;
+  const lastTrade = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
+  const mid =
+    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+      ? (bid + ask) / 2
+      : NaN;
+
+  const fmv = toQuoteNum(snapshotRow?.fmv);
+  if (Number.isFinite(fmv) && fmv > 0) return fmv;
+
+  // Recent print inside the book — best match to what actually traded
+  if (
+    Number.isFinite(lastTrade) &&
+    lastTrade > 0 &&
+    Number.isFinite(bid) &&
+    Number.isFinite(ask) &&
+    bid > 0 &&
+    ask > 0 &&
+    lastTrade >= bid &&
+    lastTrade <= ask
+  ) {
+    return lastTrade;
+  }
+
+  if (Number.isFinite(ask) && ask > 0) {
+    if (Number.isFinite(mid) && mid > 0 && Number.isFinite(bid) && bid > 0) {
+      const spreadWide = (ask - bid) / mid;
+      if (spreadWide > 0.45) {
+        if (Number.isFinite(lastTrade) && lastTrade > 0) {
+          return Math.min(ask, Math.max(lastTrade, mid));
+        }
+        return mid;
+      }
+    }
+    if (Number.isFinite(lastTrade) && lastTrade > 0) {
+      const hi = Math.max(ask, lastTrade);
+      const lo = Math.min(ask, lastTrade);
+      if (lo > 0 && hi / lo > 2.2) return lastTrade;
+    }
+    return ask;
+  }
+
   return pickLiveOptionPremium(snapshotRow);
 }
 
@@ -2281,7 +2325,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
       if (!res.ok) return null;
       const json = await res.json() as any;
-      const r = json.results;
+      const raw = json.results;
+      if (raw == null) return null;
+      const r = Array.isArray(raw) ? raw[0] : raw;
       if (!r) return null;
       const price = pickDebitPremium(r);
       return price > 0 ? price : null;
@@ -2297,7 +2343,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
       if (!res.ok) return null;
       const json = await res.json() as any;
-      const r = json.results;
+      const raw = json.results;
+      if (raw == null) return null;
+      const r = Array.isArray(raw) ? raw[0] : raw;
       if (!r) return null;
       const bidN = toQuoteNum(r.last_quote?.bid);
       const askN = toQuoteNum(r.last_quote?.ask);
