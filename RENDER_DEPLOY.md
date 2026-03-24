@@ -1,5 +1,18 @@
 # Deploy Profit Snipe to Render — Step by Step
 
+## Auto-deploy (push → live site)
+
+For every `git push` to `main` to **start a deploy on its own** (no manual “Deploy” in the dashboard each time):
+
+1. Open [Render Dashboard](https://dashboard.render.com) → your **Web Service** (not the database).
+2. **Settings** → **Build & Deploy**.
+3. **Branch:** `main` (or whichever branch you use).
+4. **Auto-Deploy:** **Yes** (On commit).
+
+After that, pushing to that branch is enough; Render clones the repo, runs `npm install && npm run build`, and runs `npm start`. If Auto-Deploy is Off, new commits stay on GitHub until you click **Manual Deploy**.
+
+---
+
 ## 1. Push your code to GitHub
 
 ```bash
