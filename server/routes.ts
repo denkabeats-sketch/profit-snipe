@@ -1865,14 +1865,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Preserve all prior trades/positions across restarts.
   // Manual cleanup remains available via /api/trades/clear.
 
-  // Hard guarantee: at most one OPEN backtest position per symbol.
-  // This prevents duplicate open rows even if overlapping scanner ticks or retries occur.
+  // Allow multiple OPEN positions per symbol over time. Alert frequency is controlled
+  // by in-memory cooldown + exact-alert dedupe window, not by a global DB symbol lock.
   void db.execute(
-    sql`CREATE UNIQUE INDEX IF NOT EXISTS uniq_backtest_open_symbol
+    sql`DROP INDEX IF EXISTS uniq_backtest_open_symbol`
+  ).catch((e) => {
+    console.warn("Could not drop legacy unique OPEN symbol index:", String(e));
+  });
+
+  // Keep a non-unique helper index for faster status/symbol scans.
+  void db.execute(
+    sql`CREATE INDEX IF NOT EXISTS idx_backtest_open_symbol
         ON backtest_positions (symbol)
         WHERE status = 'OPEN'`
   ).catch((e) => {
-    console.warn("Could not ensure unique OPEN backtest index:", String(e));
+    console.warn("Could not ensure OPEN backtest helper index:", String(e));
   });
 
   // Kick off price + contract initialization in background so the HTTP port
@@ -2145,12 +2152,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       const trade = await generateQualifiedTrade();
       if (trade) {
-        // Hard guard: only one open backtest position per symbol at a time.
-        const openPositions = await storage.getOpenBacktestPositions();
-        if (openPositions.some(p => p.symbol === trade.symbol)) {
-          return;
-        }
-
         // Hard de-duplication window: if we've already fired this exact
         // symbol/expiry/strike alert in the past ALERT_COOLDOWN_MS, skip it.
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
