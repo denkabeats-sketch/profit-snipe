@@ -234,6 +234,19 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     },
   });
 
+  const clearAlertsOnlyMutation = useMutation({
+    mutationFn: async () => {
+      await apiRequest("POST", "/api/trades/clear");
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["/api/trades"] });
+      toast({ title: "Alerts cleared", description: "Live alerts were cleared. Backtest stats/history were kept." });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Failed to clear alerts", description: err.message, variant: "destructive" });
+    },
+  });
+
   // ── Live stats ────────────────────────────────────────────────────────────
   const openPos   = positions.filter(p => p.status === "OPEN");
   const closed    = positions.filter(p => p.status === "CLOSED");
@@ -421,17 +434,30 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             )}
           </div>
           {isAdmin && tab === "live" && (
-            <button
-              onClick={() => {
-                if (!window.confirm(`Clear all backtest positions for ${selectedDate}? This cannot be undone.`)) return;
-                clearLiveMutation.mutate();
-              }}
-              disabled={clearLiveMutation.isPending}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50 w-fit"
-            >
-              <Trash2 className="w-3 h-3" />
-              Clear Date
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => {
+                  if (!window.confirm("Clear alerts feed only? This keeps backtest stats/history intact.")) return;
+                  clearAlertsOnlyMutation.mutate();
+                }}
+                disabled={clearAlertsOnlyMutation.isPending}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-primary/40 text-[11px] text-primary hover:bg-primary/10 disabled:opacity-50 w-fit"
+              >
+                <Trash2 className="w-3 h-3" />
+                Clear Alerts Only
+              </button>
+              <button
+                onClick={() => {
+                  if (!window.confirm(`Clear all backtest positions for ${selectedDate}? This cannot be undone.`)) return;
+                  clearLiveMutation.mutate();
+                }}
+                disabled={clearLiveMutation.isPending}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50 w-fit"
+              >
+                <Trash2 className="w-3 h-3" />
+                Clear Date
+              </button>
+            </div>
           )}
         </div>
 
