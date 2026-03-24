@@ -35,14 +35,15 @@ export function Dashboard() {
 
   const { data: marketStatus } = useQuery<{ open: boolean; currentTimeET: string; secondsUntilOpen: number; regime: "BULL" | "BEAR" | "NEUTRAL" }>({
     queryKey: ["/api/market-status"],
-    refetchInterval: 15_000,
+    refetchInterval: 10_000,
     staleTime: 0,
   });
 
+  const isOpen = marketStatus?.open ?? false;
   const { data: livePrices } = useQuery<Record<string, number>>({
     queryKey: ["/api/prices"],
-    refetchInterval: 30_000,
-    staleTime: 15_000,
+    refetchInterval: marketStatus?.open === true ? 5_000 : marketStatus?.open === false ? 120_000 : 10_000,
+    staleTime: marketStatus?.open === true ? 0 : 120_000,
   });
 
   const { data: trades = [], isLoading, isError, error } = useTrades(isPaused);
@@ -82,7 +83,6 @@ export function Dashboard() {
     return () => clearInterval(id);
   }, []);
 
-  const isOpen = marketStatus?.open ?? false;
   const timeET = marketStatus?.currentTimeET ?? "";
   const regime = marketStatus?.regime ?? "NEUTRAL";
 

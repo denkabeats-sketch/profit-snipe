@@ -479,7 +479,8 @@ let livePrices: Record<string, number> = (() => {
 })();
 
 let lastPriceFetch = 0;
-const PRICE_TTL = 60_000; // 1 minute — near-real-time updates
+// ~15s so scanner + dashboard see fresh spots without hammering Polygon (full refresh ~5s).
+const PRICE_TTL = 15_000;
 let isFetchingPrices = false;
 
 // Polygon snapshot — strict live-only stock price (quote midpoint or last trade).
