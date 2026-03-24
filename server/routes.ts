@@ -1143,10 +1143,29 @@ async function updateRealPriceState(): Promise<void> {
   }
 
   // Lock ORB from real Polygon bars (9:30–9:45 ET). Keep retrying for symbols
-  // that are not locked yet instead of falling back to synthetic/session ranges.
+  // that are not locked yet.
   if (minutesSinceOpen >= 15) {
     await fetchAndLockRealOrb();
     realOrbFetched = Object.keys(lockedOrbHigh).length >= SYMBOLS.length;
+  }
+
+  // Safety fallback: if Polygon ORB is still unavailable for a symbol, use
+  // session range from live prices for that symbol only so scanning does not stall.
+  // This never overrides already-locked Polygon ORB values.
+  if (minutesSinceOpen >= 15) {
+    for (const symbol of SYMBOLS) {
+      if (lockedOrbHigh[symbol] && lockedOrbLow[symbol]) continue;
+      const h = realSessHigh[symbol];
+      const l = realSessLow[symbol];
+      const open = sessionOpenPrices[symbol];
+      if (!h || !l || !open) continue;
+      const orbH = Math.max(h, open * 1.001);
+      const orbL = Math.min(l, open * 0.999);
+      if (orbH > orbL) {
+        lockedOrbHigh[symbol] = orbH;
+        lockedOrbLow[symbol] = orbL;
+      }
+    }
   }
 
   // Update consecutive-tick breakout counters from real prices
@@ -2033,27 +2052,32 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               orbLow  = Math.min(...orbBars.map((b: any) => b.l));
             }
           }
-        } catch (e) {
-          // Fallback if bars fail
-          orbHigh = (current ?? 0) * 1.01;
-          orbLow  = (current ?? 0) * 0.99;
+        } catch (_e) {
+          // Keep ORB unresolved here; only real ORB values are accepted.
         }
-        
-        if (orbLow === 999999 || orbHigh === 0) {
-          orbHigh = (current ?? 0) * 1.01;
-          orbLow  = (current ?? 0) * 0.99;
+
+        // Fallback to server-locked ORB if available (still real source),
+        // but never synthesize fake ±1% ranges.
+        if ((orbLow === 999999 || orbHigh === 0) && lockedOrbHigh[symbol] && lockedOrbLow[symbol]) {
+          orbHigh = lockedOrbHigh[symbol];
+          orbLow = lockedOrbLow[symbol];
         }
-        
+        if (orbLow === 999999 || orbHigh === 0 || orbHigh <= orbLow) {
+          continue;
+        }
+
+        const lastClosedBar = await getLastFiveMinuteBar(symbol);
+        const refPrice = lastClosedBar?.close ?? current;
         const status: "ABOVE" | "BELOW" | "INSIDE" =
-          current == null      ? "INSIDE"
-          : current > orbHigh  ? "ABOVE"
-          : current < orbLow   ? "BELOW"
+          refPrice == null      ? "INSIDE"
+          : refPrice > orbHigh  ? "ABOVE"
+          : refPrice < orbLow   ? "BELOW"
           : "INSIDE";
-        
-        const distPct = current == null ? 0
-          : current > orbHigh ? ((current - orbHigh) / orbHigh) * 100
-          : current < orbLow  ? ((orbLow - current) / orbLow) * 100
-          : Math.min(((orbHigh - current) / orbHigh) * 100, ((current - orbLow) / orbLow) * 100);
+
+        const distPct = refPrice == null ? 0
+          : refPrice > orbHigh ? ((refPrice - orbHigh) / orbHigh) * 100
+          : refPrice < orbLow  ? ((orbLow - refPrice) / orbLow) * 100
+          : Math.min(((orbHigh - refPrice) / orbHigh) * 100, ((refPrice - orbLow) / orbLow) * 100);
         
         result.push({
           symbol, current,
