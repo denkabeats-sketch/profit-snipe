@@ -437,9 +437,10 @@ let realOrbFetched = false; // only fetch ORB once per session
 const ticksAboveOrb: Record<string, number> = {};
 const ticksBelowOrb: Record<string, number> = {};
 
-// Per-symbol cooldown: don't re-alert the same symbol within 30 minutes (any direction).
+// Process memory mirror of last live insert (direction lock). Symbol cooldown is enforced in DB too
+// so multiple Render instances cannot bypass the 1-hour-per-ticker rule.
 const lastAlertTime: Record<string, number> = {};
-const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
+const ALERT_COOLDOWN_MS = 60 * 60 * 1000;
 
 // Directional lock: once a symbol fires CALL, block PUT on that symbol for 15 min and vice versa.
 // Prevents the same stock from firing opposing directions within the same trend window
@@ -1304,6 +1305,20 @@ function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
 
 async function generateQualifiedTrade() {
   const now = Date.now();
+  const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
+  let symbolsInCooldown = new Set<string>();
+  try {
+    const recentRows = await db
+      .select({ symbol: optionTrades.symbol })
+      .from(optionTrades)
+      .where(gt(optionTrades.timestamp, cooldownCutoff));
+    symbolsInCooldown = new Set(recentRows.map((r) => r.symbol));
+  } catch (e) {
+    console.error("Alert cooldown DB query failed:", e);
+    for (const s of SYMBOLS) {
+      if (lastAlertTime[s] && now - lastAlertTime[s] < ALERT_COOLDOWN_MS) symbolsInCooldown.add(s);
+    }
+  }
 
   const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
   if (activeSymbols.length === 0) {
@@ -1321,8 +1336,8 @@ async function generateQualifiedTrade() {
     const orbHigh = lockedOrbHigh[symbol]!;
     const orbLow  = lockedOrbLow[symbol]!;
 
-    // ── COOLDOWN GATE: same symbol can only fire once per 20 minutes ──
-    if (lastAlertTime[symbol] && now - lastAlertTime[symbol] < ALERT_COOLDOWN_MS) { blocked.cooldown++; continue; }
+    // Per-symbol cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
+    if (symbolsInCooldown.has(symbol)) { blocked.cooldown++; continue; }
 
     // ── PRICE GATE: require a fully CLOSED 5-minute candle outside the ORB ──
     const lastClosedBar = await getLastFiveMinuteBar(symbol);
@@ -1471,9 +1486,7 @@ async function generateQualifiedTrade() {
     ].filter(Boolean).length;
     if (finalHits < MIN_FILTER_HITS_REQUIRED) { blocked.finalGate++; continue; }
 
-    // All gates passed — record cooldown timestamp + direction and emit alert
-    lastAlertTime[symbol]      = now;
-    lastAlertDirection[symbol] = thisDir;
+    // Cooldown + direction are applied after a successful DB insert (live scanner).
 
     return {
       symbol,
@@ -1925,8 +1938,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Preserve all prior trades/positions across restarts.
   // Manual cleanup remains available via /api/trades/clear.
 
-  // Allow multiple OPEN positions per symbol over time. Alert frequency is controlled
-  // by in-memory cooldown + exact-alert dedupe window, not by a global DB symbol lock.
+  // Allow multiple OPEN positions per symbol over time. New alerts for the same ticker
+  // are limited to once per ALERT_COOLDOWN_MS using the option_trades table (symbol-wide).
   void db.execute(
     sql`DROP INDEX IF EXISTS uniq_backtest_open_symbol`
   ).catch((e) => {
@@ -2212,22 +2225,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       const trade = await generateQualifiedTrade();
       if (trade) {
-        // Hard de-duplication window: if we've already fired this exact
-        // symbol/expiry/strike alert in the past ALERT_COOLDOWN_MS, skip it.
+        // Race-safe: any alert for this symbol in the cooldown window blocks (any strike).
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
-        const existing = await db.select({ id: optionTrades.id }).from(optionTrades).where(
-          and(
-            eq(optionTrades.symbol, trade.symbol),
-            eq(optionTrades.expirationDate, trade.expirationDate),
-            eq(optionTrades.strikePrice, trade.strikePrice),
-            gt(optionTrades.timestamp, cutoff),
-          )
+        const recentSameSymbol = await db.select({ id: optionTrades.id }).from(optionTrades).where(
+          and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff)),
         ).limit(1);
-        if (existing.length > 0) {
+        if (recentSameSymbol.length > 0) {
           return;
         }
 
         const inserted = await storage.insertTrade(trade as any);
+        lastAlertTime[trade.symbol] = Date.now();
+        lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
         console.log(`🎯 Alert: ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters confirmed`);
 
         // Auto-create backtest position — track OPTION PREMIUM P&L using live option quotes only.
