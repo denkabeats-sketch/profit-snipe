@@ -6,7 +6,6 @@ import {
   COND_GAMMA_MIN,
   COND_NOTIONAL_MIN,
   COND_BLOCK_MIN,
-  COND_VOL_OI_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
   contractPassesVolOiFilter,
@@ -606,14 +605,14 @@ export function VolumeChart({ trades }: VolumeChartProps) {
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 py-2">
             <div className="space-y-1">
-              <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Rel. Volume</p>
+              <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Volume</p>
               <p className="text-lg font-mono font-bold leading-none">
                 {Number(highlightedTrade?.volume).toLocaleString()}
                 <span className="text-[10px] text-muted-foreground ml-1">Contracts</span>
               </p>
               <p className="text-xs font-bold flex items-center gap-1 text-[hsl(var(--warning))]">
                 <TrendingUp className="w-3 h-3" />
-                {((Number(highlightedTrade?.volume) / Number(highlightedTrade?.openInterest)) * 100).toFixed(1)}% vs OI
+                vs OI {Number(highlightedTrade?.openInterest).toLocaleString()}
               </p>
             </div>
             <div className="space-y-1">
@@ -670,8 +669,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 label: "Volume / Open Interest",
                 pass: volOIPass,
                 detail: volOIPass
-                  ? `${volOI.toFixed(2)}× ratio (vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI})`
-                  : `${volume} vol / ${oi} OI · need ≥${COND_VOL_OI_MIN_ABS_VOL} vol, ≥${COND_VOL_OI_MIN_ABS_OI} OI, ≥${COND_VOL_OI_MIN}×`,
+                  ? `Vol ${volume.toLocaleString()} > OI ${oi.toLocaleString()} (min vol ${COND_VOL_OI_MIN_ABS_VOL}, min OI ${COND_VOL_OI_MIN_ABS_OI})`
+                  : `${volume} vol vs ${oi} OI — need vol > OI, vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI}`,
                 color: "blue",
               },
               {

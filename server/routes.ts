@@ -10,7 +10,6 @@ import { storage } from "./storage";
 import { api } from "@shared/routes";
 import {
   COND_GAMMA_MIN,
-  COND_VOL_OI_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
   COND_NOTIONAL_MIN,
@@ -1397,7 +1396,7 @@ async function generateQualifiedTrade() {
           `⚠️ FLOW REJECT ${symbol} ${optionType} — ${contracts.length} contracts, 0 passed filters`,
           {
             gammaMin: COND_GAMMA_MIN,
-            volOIMinRatio: COND_VOL_OI_MIN,
+            volOIMustExceedOI: true,
             volOIMinAbsVol: COND_VOL_OI_MIN_ABS_VOL,
             volOIMinAbsOI: COND_VOL_OI_MIN_ABS_OI,
             notionalMin: COND_NOTIONAL_MIN,
