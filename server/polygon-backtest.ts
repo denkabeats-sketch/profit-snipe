@@ -1,4 +1,12 @@
 import dotenv from "dotenv";
+import {
+  COND_GAMMA_MIN,
+  COND_NOTIONAL_MIN,
+  COND_BLOCK_MIN,
+  contractPassesVolOiFilter,
+  conditionsMet,
+} from "@shared/scanner-filters";
+
 dotenv.config();
 
 const POLYGON_KEY = process.env.POLYGON_API_KEY ?? "";
@@ -111,6 +119,105 @@ async function fetchOptionHistory(ticker: string, from: string, to: string): Pro
   }));
 }
 
+function toQuoteNum(v: unknown): number {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+
+function pickDebitPremium(snapshotRow: any): number {
+  const q = snapshotRow?.last_quote ?? {};
+  const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
+  const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
+  const lastTrade = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
+  const mid =
+    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+      ? (bid + ask) / 2
+      : NaN;
+
+  const fmv = toQuoteNum(snapshotRow?.fmv);
+  if (Number.isFinite(fmv) && fmv > 0) return fmv;
+
+  // Use last trade if it sits inside bid/ask.
+  if (
+    Number.isFinite(lastTrade) &&
+    lastTrade > 0 &&
+    Number.isFinite(bid) &&
+    Number.isFinite(ask) &&
+    bid > 0 &&
+    ask > 0 &&
+    lastTrade >= bid &&
+    lastTrade <= ask
+  ) {
+    return lastTrade;
+  }
+
+  // Wide-spread quotes: don't trust raw ask alone.
+  if (Number.isFinite(ask) && ask > 0) {
+    if (Number.isFinite(mid) && mid > 0 && Number.isFinite(bid) && bid > 0) {
+      const spreadWide = (ask - bid) / mid;
+      if (spreadWide > 0.45) {
+        if (Number.isFinite(lastTrade) && lastTrade > 0) {
+          return Math.min(ask, Math.max(lastTrade, mid));
+        }
+        return mid;
+      }
+    }
+    if (Number.isFinite(lastTrade) && lastTrade > 0) {
+      const hi = Math.max(ask, lastTrade);
+      const lo = Math.min(ask, lastTrade);
+      if (lo > 0 && hi / lo > 2.2) return lastTrade;
+    }
+    return ask;
+  }
+
+  return 0;
+}
+
+/**
+ * Snapshot for a single OCC contract so we can apply the same
+ * entry-quality filters (gamma/volume/OI/notional) used by live alerts.
+ */
+async function fetchOptionSnapshot(underlying: string, optionContract: string): Promise<{
+  volume: number;
+  openInterest: number;
+  gamma: number;
+  premium: number;
+  impliedVolatility: number;
+} | null> {
+  if (!POLYGON_KEY) return null;
+  const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
+  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+  if (!res.ok) return null;
+  const json = await res.json() as any;
+  const raw = json?.results;
+  if (!raw) return null;
+  const r = Array.isArray(raw) ? raw[0] : raw;
+  if (!r) return null;
+
+  const day = r?.day ?? {};
+  const volume = day.volume ?? 0;
+  const openInterest = r.open_interest ?? 0;
+  const gamma = typeof r?.greeks?.gamma === "number" ? r.greeks.gamma : 0;
+
+  let iv = r.implied_volatility;
+  if (iv == null || typeof iv !== "number") iv = 0.25;
+  if (iv > 1) iv = iv / 100;
+
+  const premium = pickDebitPremium(r);
+
+  return {
+    volume: typeof volume === "number" ? volume : Number(volume ?? 0),
+    openInterest: typeof openInterest === "number" ? openInterest : Number(openInterest ?? 0),
+    gamma,
+    premium,
+    impliedVolatility: iv,
+  };
+}
+
 /**
  * Very simple strike rounding helper – same idea as live.
  */
@@ -147,6 +254,13 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
   const HIGH_TRIGGER = 0.25;
   const TRAIL_PCT = 0.05;
 
+  // Entry-quality thresholds (match the live scanner style gating).
+  const MIN_PREMIUM = 1.65;
+  const MAX_PREMIUM = 6.00;
+  const MIN_IV = 0.05;
+  const MAX_IV = 0.60;
+  const MAX_STRIKE_DIST = 0.15; // ATM-ish
+
   for (let i = 0; i < stockBars.length; i++) {
     const bar = stockBars[i];
     const date = ymd(bar.t);
@@ -172,12 +286,37 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     const expiryStr = expiry.toISOString().slice(0, 10);
 
     const occ = buildOccTicker(symbol, K, expiryStr, optionType);
+
+    // Apply the same entry flow filters to the chosen contract.
+    const snap = await fetchOptionSnapshot(symbol, occ);
+    if (!snap) continue;
+
+    const { volume, openInterest, gamma, premium, impliedVolatility } = snap;
+
+    const basicOk =
+      premium >= MIN_PREMIUM &&
+      premium <= MAX_PREMIUM &&
+      Math.abs(K - c) / c <= MAX_STRIKE_DIST &&
+      impliedVolatility >= MIN_IV &&
+      impliedVolatility <= MAX_IV;
+    if (!basicOk) continue;
+
+    const score = {
+      orb: true,
+      highGamma: gamma >= COND_GAMMA_MIN,
+      highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
+      highNotional: volume * premium * 100 >= COND_NOTIONAL_MIN,
+      blockTrade: volume >= COND_BLOCK_MIN,
+    };
+
+    if (!conditionsMet(score)) continue;
+
     const optBars = await fetchOptionHistory(occ, date, expiryStr);
     if (optBars.length === 0) continue;
 
     const entryIdx = optBars.findIndex(b => ymd(b.t) === date);
     if (entryIdx === -1) continue;
-    const entryPremium = optBars[entryIdx].c;
+    const entryPremium = premium;
     if (entryPremium <= 0) continue;
 
     let exitPremium = entryPremium;
