@@ -34,7 +34,7 @@ const SYMBOLS = [
   // Semiconductors
   "MU", "QCOM", "TXN", "AMD", "AVGO",
   // Consumer / retail
-  "COST", "TGT", "NKE", "SBUX",
+  "COST", "TGT", "NKE",
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
   // ETFs
@@ -314,7 +314,7 @@ const CALL_ONLY_SYMBOLS = new Set<string>([]);
 const LIVE_DEFAULT_THRESH = 0.004;
 const LIVE_CALL_THRESH: Record<string, number> = {
   AVGO: 0.0025, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
-  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, SBUX: 0.0020, MSFT: 0.0025,
+  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, MSFT: 0.0025,
   COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
   META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
   MU: 0.0035, UBER: 0.0030, AMAT: 0.0035, ADBE: 0.0035, V: 0.0035,
@@ -326,7 +326,7 @@ const LIVE_CALL_THRESH: Record<string, number> = {
 };
 const LIVE_PUT_THRESH: Record<string, number> = {
   AVGO: 0.0020, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
-  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, SBUX: 0.0020, MSFT: 0.0025,
+  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, MSFT: 0.0025,
   COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
   META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
   MU: 0.0035, UBER: 0.0030, AMAT: 0.0035, ADBE: 0.0035, V: 0.0035,
@@ -356,7 +356,7 @@ const IV_MULTIPLIER: Record<string, number> = {
   // Energy
   XOM: 1.30, CVX: 1.30, OXY: 1.80,
   // Consumer / retail
-  WMT: 1.20, HD: 1.40, TGT: 1.60, SBUX: 1.60, NKE: 1.50, MCD: 1.20, COST: 1.20,
+  WMT: 1.20, HD: 1.40, TGT: 1.60, NKE: 1.50, MCD: 1.20, COST: 1.20,
   // Pharma / biotech
   LLY: 1.60, ABBV: 1.30, AMGN: 1.30, MRK: 1.30, JNJ: 1.20, PFE: 1.40,
   // Industrials / defense
@@ -392,7 +392,7 @@ const STRIKE_INCREMENT: Record<string, number> = {
   // Energy
   XOM: 2.5, CVX: 2.5, OXY: 2.5,
   // Consumer / retail
-  WMT: 2.5, HD: 5, TGT: 2.5, SBUX: 2.5, NKE: 2.5, MCD: 5, COST: 10,
+  WMT: 2.5, HD: 5, TGT: 2.5, NKE: 2.5, MCD: 5, COST: 10,
   // Pharma / biotech
   LLY: 10, ABBV: 5, AMGN: 5, MRK: 2.5, JNJ: 5, PFE: 1,
   // Industrials / defense

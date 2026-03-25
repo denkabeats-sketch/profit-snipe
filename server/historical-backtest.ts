@@ -67,7 +67,7 @@ const SYMBOLS = [
   // Semiconductors
   "MU", "QCOM", "TXN", "AMD", "AVGO",
   // Consumer / retail
-  "COST", "TGT", "NKE", "SBUX",
+  "COST", "TGT", "NKE",
   // Industrials / healthcare
   "HON", "JNJ", "UNH",
   // ETFs
@@ -117,7 +117,7 @@ const MIN_TRADES_TARGET = 20;      // aim for at least 20 trades per symbol over
 const SAFETY_NET_SYMBOLS = new Set<string>([
   "APP",  // full safety net (wins + flats)
   "AMD", "SPY", "QCOM", "META", "MU", "MCD", "TSLA", "ARM",
-  "SBUX", "GE", "NFLX", "DIS", "AMAT", "PLTR", "ABNB",
+  "GE", "NFLX", "DIS", "AMAT", "PLTR", "ABNB",
   "CRWD", "SHOP", "HD", "NET", "AVGO",
 ]);
 
@@ -126,7 +126,7 @@ const SAFETY_NET_SYMBOLS = new Set<string>([
 // to convert more moves into realised winners and boost their win rate.
 const QUICK_TAKE_SYMBOLS = new Set<string>([
   "SPY", "QQQ", "HD", "SHOP", "MCD", "NET",
-  "GE", "NFLX", "DIS", "CRWD", "PLTR", "ABNB", "SBUX", "AMAT",
+  "GE", "NFLX", "DIS", "CRWD", "PLTR", "ABNB", "AMAT",
   "META", "TSLA", "AVGO",
 ]);
 const ENTRY_DTE         = 30;      // 30-day options — more time value, far less theta decay per day
@@ -141,7 +141,7 @@ const SYM_MIN_ORB: Record<string, number> = {
   // Stable mega-caps: override to very low to unlock more trade days
   JNJ:  0.0008, MCD:  0.0008, V:    0.0008, COST: 0.0008, MA:    0.0008,
   MSFT: 0.0008, AAPL: 0.0008, AMZN: 0.0008, GOOGL:0.0008, TXN:   0.0008,
-  SBUX: 0.0008, HON:  0.0008, LMT:  0.0008, UNH:  0.0008, NKE:   0.0008,
+  HON:  0.0008, LMT:  0.0008, UNH:  0.0008, NKE:   0.0008,
   HD:   0.0010, CAT:  0.0010, BA:   0.0010, BKNG: 0.0010, GE:    0.0010,
   // Mid-volatility
   META: 0.0010, NVDA: 0.0015,
@@ -171,7 +171,7 @@ const SYM_MAX_ORB: Record<string, number> = {
 const SYM_CALL_THRESH: Record<string, number> = {
   // ✅ strong (60%+): keep tight at 0.002
   AVGO: 0.0025, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020, 
-  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, SBUX: 0.0020, MSFT: 0.0025, 
+  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, MSFT: 0.0025, 
   COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
   // 🟠 moderate: 0.003
   META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
@@ -189,7 +189,7 @@ const SYM_CALL_THRESH: Record<string, number> = {
 const SYM_PUT_THRESH: Record<string, number> = {
   // ✅ strong (60%+): keep tight at 0.002
   AVGO: 0.0020, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
-  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, SBUX: 0.0020, MSFT: 0.0025,
+  AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, MSFT: 0.0025,
   COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
   // 🟠 moderate: 0.003
   META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
@@ -216,7 +216,7 @@ const SYM_MIN_HV: Record<string, number> = {
   // Very stable large-caps — low HV floor to unlock more trade days
   JNJ:  0.06, MCD:  0.06, V:    0.07, COST: 0.07, MA:   0.07,
   MSFT: 0.08, AAPL: 0.08, AMZN: 0.08, TXN:  0.07, GE:   0.08,
-  UNH:  0.07, SBUX: 0.07, NKE:  0.07, HON:  0.07, LMT:  0.07,
+  UNH:  0.07, NKE:  0.07, HON:  0.07, LMT:  0.07,
   CAT:  0.09, BA:   0.08, HD:   0.08, GOOGL:0.09, BKNG: 0.09,
   // Mid-vol — keep some floor but much lower than before
   CRM:  0.10, ORCL: 0.10, ADBE: 0.10, NOW:  0.10, NET:  0.10,
@@ -234,7 +234,7 @@ const SYM_MIN_VOL_MULT: Record<string, number> = {
   CRWD: 1.40, ABNB: 1.40, META: 1.30, PANW: 1.20,
   SPY: 1.40, QQQ: 1.20,
   HD: 1.30, UBER: 1.50, SHOP: 1.50, AMD: 1.20, MCD: 1.50, TXN: 1.50,
-  SBUX: 1.30, AMAT: 1.30, AVGO: 1.30, TSLA: 1.40,
+  AMAT: 1.30, AVGO: 1.30, TSLA: 1.40,
 };
 
 // Stop loss % — standard -25% unless overridden
