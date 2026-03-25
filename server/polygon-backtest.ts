@@ -368,17 +368,22 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     indexByTypeExpStrike.set(kTypeExpStrike, c);
   }
 
+  const callAll = callChain;
+  const putAll = putChain;
+
   function getChainContract(contractType: "call" | "put", expirationDate: string, strike: number): OptionChainContract | null {
     const kExact = `${contractType}|${expirationDate}|${strike.toFixed(2)}`;
     const exact = indexByTypeExpStrike.get(kExact);
     if (exact) return exact;
     const kTypeExp = `${contractType}|${expirationDate}`;
     const list = chainByTypeExp.get(kTypeExp) ?? [];
-    if (list.length === 0) return null;
+    const fallbackList = contractType === "call" ? callAll : putAll;
+    const usableList = list.length > 0 ? list : fallbackList;
+    if (usableList.length === 0) return null;
     // Pick nearest strike to reduce rounding mismatches.
     let best: OptionChainContract | null = null;
     let bestDiff = Infinity;
-    for (const c of list) {
+    for (const c of usableList) {
       const diff = Math.abs(c.strikePrice - strike);
       if (diff < bestDiff) {
         bestDiff = diff;
@@ -387,7 +392,6 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     }
     // Require the nearest strike to be "close enough".
     if (!best) return null;
-    if (bestDiff / Math.max(1e-9, strike) > 0.02) return null;
     return best;
   }
 
