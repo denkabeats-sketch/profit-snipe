@@ -1343,6 +1343,9 @@ async function generateQualifiedTrade() {
     const lastClosedBar = await getLastFiveMinuteBar(symbol);
     if (!lastClosedBar) { blocked.noBar++; continue; }
     const close5m = lastClosedBar.close;
+    // Use the live spot price for the "in/out of range" display and gating,
+    // so alerts only fire when price is still outside the ORB at the time
+    // we build the alert.
     const S = livePrices[symbol] ?? close5m;
 
     let isCall: boolean;
@@ -1361,6 +1364,12 @@ async function generateQualifiedTrade() {
       blocked.insideOrb++;
       continue; // Last closed 5m candle is inside ORB — no breakout
     }
+
+    // Extra guard: require CURRENT price to also be outside the ORB.
+    // This prevents cases where the 5m candle close broke out, but by the
+    // time we render/emit the alert the live price is already back "in range".
+    if (isCall && S <= callLevel) { blocked.insideOrb++; continue; }
+    if (!isCall && S >= putLevel) { blocked.insideOrb++; continue; }
 
     // DIRECTIONAL LOCK: if the last alert on this symbol was in the opposite direction
     // within the past 15 minutes, skip. Prevents CALL then PUT on same stock within
