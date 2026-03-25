@@ -2251,7 +2251,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         // Auto-create backtest position — track OPTION PREMIUM P&L using live option quotes only.
         // Entry premium is taken from the live Polygon option price when available, otherwise we
         // fall back to the premium on the alert itself. No Black-Scholes modelling is used here.
-        const direction = trade.optionType.toUpperCase() === "CALL" ? "LONG" : "SHORT";
+        // We open a long options position (debit premium) for both CALL and PUT signals.
+        // P&L should therefore be direction-agnostic: profit when premium increases.
+        const direction = "LONG";
         const livePrices = await fetchLivePrices();
         const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
 
