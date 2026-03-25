@@ -2386,6 +2386,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     expirationDate?: string | null;
     optionType?: string | null;
     symbol?: string | null;
+    direction?: string | null;
   }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean }> {
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
@@ -2399,7 +2400,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
     const livePrice = await fetchLiveOptionPrice(symbol, ticker);
     if (livePrice != null) {
-      const pnlPct = ((livePrice - entryPremium) / entryPremium) * 100;
+      // Direction-aware P&L:
+      // - LONG: profit when option premium increases
+      // - SHORT: profit when option premium decreases
+      const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
+      const pnlPct = pos.direction === "SHORT" ? -pnlLongPct : pnlLongPct;
       return { currentPremium: livePrice, pnlPct, fromLive: true };
     }
 
