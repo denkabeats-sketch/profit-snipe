@@ -2,9 +2,9 @@ import { db } from "./db";
 import { optionTrades, watchlist, tradeLogs, backtestPositions, type Watchlist, type InsertWatchlist, type TradeLog, type InsertTradeLog, type BacktestPosition, type InsertBacktestPosition } from "@shared/schema";
 import type { OptionTradeResponse } from "@shared/routes";
 import { desc, eq, and } from "drizzle-orm";
+import { contractPassesVolOiFilter } from "@shared/scanner-filters";
 
 const ALERT_GAMMA_MIN = 0.005;
-const ALERT_VOL_OI_MIN = 0.8;
 const ALERT_NOTIONAL_MIN = 75_000;
 const ALERT_BLOCK_MIN = 150;
 const ALERT_MIN_FILTER_HITS = 3;
@@ -23,7 +23,6 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
   const volume = toNum(trade.volume);
   const openInterest = toNum(trade.openInterest);
   const premium = toNum(trade.premium);
-  const volOi = openInterest > 0 ? volume / openInterest : 0;
   const notional = volume * premium * 100;
   const hasOrbBounds = stockPrice > 0 && openingHigh > 0 && openingLow > 0;
   const orbBreakout =
@@ -37,7 +36,7 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
   return {
     orbBreakout,
     highGamma: gamma >= ALERT_GAMMA_MIN,
-    highVolOI: volOi >= ALERT_VOL_OI_MIN,
+    highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
     highNotional: notional >= ALERT_NOTIONAL_MIN,
     blockTrade: volume >= ALERT_BLOCK_MIN,
   };
@@ -67,6 +66,19 @@ export class DatabaseStorage implements IStorage {
   }
 
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
+    const volume = toNum(trade.volume);
+    const openInterest = toNum(trade.openInterest);
+    // Hard gate: never allow alerts where open interest exceeds volume.
+    // (The rest of the filters are flow quality; this one is safety/flow integrity.)
+    if (openInterest > volume) {
+      const symbol = String(trade.symbol ?? "UNKNOWN");
+      const optionType = String(trade.optionType ?? "UNKNOWN");
+      console.warn(
+        `🚫 BLOCKED ALERT ${symbol} ${optionType} — OI(${openInterest}) > Volume(${volume})`,
+      );
+      throw new Error(`Alert rejected: openInterest must be <= volume`);
+    }
+
     const flags = getFilterFlags(trade);
     const hits = Object.values(flags).filter(Boolean).length;
     if (hits < ALERT_MIN_FILTER_HITS) {
