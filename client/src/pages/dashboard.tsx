@@ -342,7 +342,7 @@ export function Dashboard() {
                   </li>
                   )}
                   <li className="flex items-start gap-1.5"><span className="text-yellow-400 font-bold mt-0.5">γ</span> Gamma ≥ 0.006</li>
-                  <li className="flex items-start gap-1.5"><span className="text-blue-400 font-bold mt-0.5">V/OI</span> Vol ≥ 200, OI ≥ 125, and volume ≥ 1.05× open interest</li>
+                  <li className="flex items-start gap-1.5"><span className="text-blue-400 font-bold mt-0.5">V/OI</span> Vol ≥ 1000 and volume strictly greater than open interest</li>
                   <li className="flex items-start gap-1.5"><span className="text-green-400 font-bold mt-0.5">$$$</span> Notional ≥ $90k</li>
                   <li className="flex items-start gap-1.5"><span className="text-purple-400 font-bold mt-0.5">BLK</span> Block ≥ 175 contracts</li>
                 </ul>
