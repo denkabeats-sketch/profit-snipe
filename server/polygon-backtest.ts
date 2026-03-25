@@ -30,6 +30,7 @@ interface DailyOptionBar {
   h: number;
   l: number;
   c: number;
+  v: number;
 }
 
 export interface PolygonBacktestTrade {
@@ -116,6 +117,7 @@ async function fetchOptionHistory(ticker: string, from: string, to: string): Pro
     h: r.h,
     l: r.l,
     c: r.c,
+    v: r.v ?? 0,
   }));
 }
 
@@ -287,15 +289,25 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
 
     const occ = buildOccTicker(symbol, K, expiryStr, optionType);
 
-    // Apply the same entry flow filters to the chosen contract.
+    const optBars = await fetchOptionHistory(occ, date, expiryStr);
+    if (optBars.length === 0) continue;
+
+    const entryIdx = optBars.findIndex(b => ymd(b.t) === date);
+    if (entryIdx === -1) continue;
+
+    const entryPremium = optBars[entryIdx].c;
+    const entryVolume = optBars[entryIdx].v ?? 0;
+    if (entryPremium <= 0) continue;
+
+    // Snapshot for quality gates that are not in the daily OHLC bars.
     const snap = await fetchOptionSnapshot(symbol, occ);
     if (!snap) continue;
 
-    const { volume, openInterest, gamma, premium, impliedVolatility } = snap;
+    const { openInterest, gamma, impliedVolatility } = snap;
 
     const basicOk =
-      premium >= MIN_PREMIUM &&
-      premium <= MAX_PREMIUM &&
+      entryPremium >= MIN_PREMIUM &&
+      entryPremium <= MAX_PREMIUM &&
       Math.abs(K - c) / c <= MAX_STRIKE_DIST &&
       impliedVolatility >= MIN_IV &&
       impliedVolatility <= MAX_IV;
@@ -304,20 +316,12 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     const score = {
       orb: true,
       highGamma: gamma >= COND_GAMMA_MIN,
-      highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
-      highNotional: volume * premium * 100 >= COND_NOTIONAL_MIN,
-      blockTrade: volume >= COND_BLOCK_MIN,
+      highVolOI: contractPassesVolOiFilter({ volume: entryVolume, openInterest }),
+      highNotional: entryVolume * entryPremium * 100 >= COND_NOTIONAL_MIN,
+      blockTrade: entryVolume >= COND_BLOCK_MIN,
     };
 
     if (!conditionsMet(score)) continue;
-
-    const optBars = await fetchOptionHistory(occ, date, expiryStr);
-    if (optBars.length === 0) continue;
-
-    const entryIdx = optBars.findIndex(b => ymd(b.t) === date);
-    if (entryIdx === -1) continue;
-    const entryPremium = premium;
-    if (entryPremium <= 0) continue;
 
     let exitPremium = entryPremium;
     let exitReason: "PROFIT_TARGET" | "MAX_HOLD" = "MAX_HOLD";
