@@ -2456,7 +2456,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         console.warn(`⚠️ Duplicate OPEN positions detected for ${symbol}: ${positions.length}. Existing rows left unchanged.`);
       }
 
-      const prices = await fetchLivePrices();
       const now = new Date();
       const BASE_TARGET = 20;
       const HIGH_TRIGGER = 25;
@@ -2464,8 +2463,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const STOP_LOSS_PCT = -50; // hard stop at -50% option premium (restored)
 
       for (const pos of open) {
-        const currentStock = prices[pos.symbol];
-        if (currentStock == null) continue;
         const { currentPremium, pnlPct } = await repriceOptionPositionAsync(pos);
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
