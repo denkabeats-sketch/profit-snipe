@@ -250,6 +250,13 @@ function pickDebitPremium(snapshotRow: any): number {
     return ask;
   }
 
+  // Final fallback: use daily close/open from the snapshot when quotes are unavailable.
+  const day = snapshotRow?.day ?? {};
+  const dayClose = toQuoteNum(day.close ?? day.c);
+  if (Number.isFinite(dayClose) && dayClose > 0) return dayClose;
+  const dayOpen = toQuoteNum(day.open ?? day.o);
+  if (Number.isFinite(dayOpen) && dayOpen > 0) return dayOpen;
+
   return 0;
 }
 
