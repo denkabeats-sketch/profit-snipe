@@ -1,4 +1,8 @@
 import dotenv from "dotenv";
+import {
+  COND_NOTIONAL_MIN,
+  COND_BLOCK_MIN,
+} from "@shared/scanner-filters";
 
 dotenv.config();
 
@@ -479,9 +483,12 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
       entryVolume = 1;
     }
 
+    const notional = entryVolume * entryPremium * 100;
     const basicOk =
       entryPremium > 0 &&
-      Math.abs(K - c) / c <= 0.35;
+      Math.abs(K - c) / c <= 0.35 &&
+      entryVolume >= COND_BLOCK_MIN &&
+      notional >= COND_NOTIONAL_MIN;
     if (!basicOk) { blocked.badBasic++; continue; }
 
     let exitPremium = entryPremium;

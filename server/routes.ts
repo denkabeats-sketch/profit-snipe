@@ -34,7 +34,7 @@ const SYMBOLS = [
   // Semiconductors
   "MU", "QCOM", "TXN", "AMD", "AVGO",
   // Consumer / retail
-  "COST", "TGT", "NKE",
+  "COST", "NKE",
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
   // ETFs
@@ -45,8 +45,6 @@ const SYMBOLS = [
   "NFLX",
   // Cybersecurity
   "CRWD",
-  // Travel
-  "BKNG",
   // Other
   "ARM", "PYPL",
 ];
@@ -315,8 +313,8 @@ const LIVE_DEFAULT_THRESH = 0.004;
 const LIVE_CALL_THRESH: Record<string, number> = {
   AVGO: 0.0025, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
   AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, MSFT: 0.0025,
-  COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
-  META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
+  COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, SPY: 0.0030,
+  META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, CRM: 0.0035,
   MU: 0.0035, UBER: 0.0030, AMAT: 0.0035, ADBE: 0.0035, V: 0.0035,
   AMD: 0.0040, HD: 0.0030, NKE: 0.0030, MCD: 0.0035,
   GOOGL: 0.0030, QCOM: 0.0030, TXN: 0.0030, MA: 0.0035, LMT: 0.0035,
@@ -327,8 +325,8 @@ const LIVE_CALL_THRESH: Record<string, number> = {
 const LIVE_PUT_THRESH: Record<string, number> = {
   AVGO: 0.0020, RCL: 0.0020, NVDA: 0.0020, APP: 0.0010, COIN: 0.0020,
   AAPL: 0.0020, AMZN: 0.0020, QQQ: 0.0025, MSFT: 0.0025,
-  COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, TGT: 0.0020, SPY: 0.0030,
-  META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, BKNG: 0.0030, CRM: 0.0035,
+  COST: 0.0020, CAT: 0.0025, SHOP: 0.0020, NET: 0.0020, BA: 0.0025, SPY: 0.0030,
+  META: 0.0030, UNH: 0.0030, PYPL: 0.0030, JNJ: 0.0025, CRM: 0.0035,
   MU: 0.0035, UBER: 0.0030, AMAT: 0.0035, ADBE: 0.0035, V: 0.0035,
   AMD: 0.0040, HD: 0.0030, NKE: 0.0030, MCD: 0.0035,
   GOOGL: 0.0030, QCOM: 0.0030, TXN: 0.0030, MA: 0.0035, LMT: 0.0035,
@@ -356,7 +354,7 @@ const IV_MULTIPLIER: Record<string, number> = {
   // Energy
   XOM: 1.30, CVX: 1.30, OXY: 1.80,
   // Consumer / retail
-  WMT: 1.20, HD: 1.40, TGT: 1.60, NKE: 1.50, MCD: 1.20, COST: 1.20,
+  WMT: 1.20, HD: 1.40, NKE: 1.50, MCD: 1.20, COST: 1.20,
   // Pharma / biotech
   LLY: 1.60, ABBV: 1.30, AMGN: 1.30, MRK: 1.30, JNJ: 1.20, PFE: 1.40,
   // Industrials / defense
@@ -370,7 +368,7 @@ const IV_MULTIPLIER: Record<string, number> = {
   // Other high-volume
   BABA: 2.20, NFLX: 1.60, SHOP: 2.00, PANW: 1.60, UBER: 1.80, UNH: 1.30, DIS: 1.50, F: 2.00,
   // Travel
-  ABNB: 1.80, BKNG: 1.50, RCL: 1.80, CCL: 2.00,
+  ABNB: 1.80, RCL: 1.80, CCL: 2.00,
   // Quantum / emerging tech
   IONQ: 2.00,
 };
@@ -392,7 +390,7 @@ const STRIKE_INCREMENT: Record<string, number> = {
   // Energy
   XOM: 2.5, CVX: 2.5, OXY: 2.5,
   // Consumer / retail
-  WMT: 2.5, HD: 5, TGT: 2.5, NKE: 2.5, MCD: 5, COST: 10,
+  WMT: 2.5, HD: 5, NKE: 2.5, MCD: 5, COST: 10,
   // Pharma / biotech
   LLY: 10, ABBV: 5, AMGN: 5, MRK: 2.5, JNJ: 5, PFE: 1,
   // Industrials / defense
@@ -406,7 +404,7 @@ const STRIKE_INCREMENT: Record<string, number> = {
   // Other high-volume
   BABA: 5, NFLX: 10, SHOP: 5, PANW: 5, UBER: 2.5, UNH: 5, DIS: 2.5, F: 0.5,
   // Travel
-  ABNB: 5, BKNG: 20, RCL: 2.5, CCL: 1,
+  ABNB: 5, RCL: 2.5, CCL: 1,
   // Quantum / emerging tech
   IONQ: 1,
 };

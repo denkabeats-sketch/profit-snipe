@@ -88,13 +88,12 @@ const POLYGON_SYMBOLS = [
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
   "MU", "QCOM", "TXN", "AMD", "AVGO",
-  "COST", "TGT", "NKE",
+  "COST", "NKE",
   "HON", "JNJ", "UNH",
   "SPY", "QQQ",
   "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB",
   "NFLX",
   "CRWD",
-  "BKNG",
   "ARM", "PYPL",
 ];
 
