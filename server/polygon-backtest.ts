@@ -33,6 +33,17 @@ interface DailyOptionBar {
   v: number;
 }
 
+interface OptionChainContract {
+  strikePrice: number;
+  expirationDate: string;
+  contractType: "call" | "put";
+  volume: number;
+  openInterest: number;
+  gamma: number;
+  premium: number;
+  impliedVolatility: number;
+}
+
 export interface PolygonBacktestTrade {
   symbol: string;
   date: string;
@@ -119,6 +130,69 @@ async function fetchOptionHistory(ticker: string, from: string, to: string): Pro
     c: r.c,
     v: r.v ?? 0,
   }));
+}
+
+/**
+ * Polygon option chain snapshot (same style as live scanner).
+ * Returns contracts with real day.volume + open_interest + greeks.gamma.
+ */
+async function fetchPolygonOptionChainSnapshot(
+  symbol: string,
+  contractType: "call" | "put",
+  expirationDateGte: string,
+  expirationDateLte: string,
+  strikePriceGte?: number,
+  strikePriceLte?: number,
+): Promise<OptionChainContract[]> {
+  if (!POLYGON_KEY) return [];
+
+  const params: Record<string, string> = {
+    contract_type: contractType,
+    "expiration_date.gte": expirationDateGte,
+    "expiration_date.lte": expirationDateLte,
+    limit: "1000",
+    apiKey: POLYGON_KEY,
+  };
+  if (strikePriceGte != null) params["strike_price.gte"] = String(strikePriceGte);
+  if (strikePriceLte != null) params["strike_price.lte"] = String(strikePriceLte);
+
+  const qs = new URLSearchParams(params).toString();
+  const url = `https://api.polygon.io/v3/snapshot/options/${symbol}?${qs}`;
+  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+  if (!res.ok) return [];
+
+  const rawBody = await res.text();
+  let json: any;
+  try { json = JSON.parse(rawBody); } catch { return []; }
+
+  const results = json.results ?? [];
+  const out: OptionChainContract[] = [];
+  for (const r of results) {
+    const details = r.details ?? {};
+    const day = r.day ?? {};
+    const greeks = r.greeks ?? {};
+    const volume = day.volume ?? 0;
+    const oi = r.open_interest ?? 0;
+    const gamma = typeof greeks.gamma === "number" ? greeks.gamma : 0;
+
+    let iv = r.implied_volatility;
+    if (iv == null || typeof iv !== "number") iv = 0.25;
+    if (iv > 1) iv = iv / 100; // 25 -> 0.25
+
+    const premium = pickDebitPremium(r);
+
+    out.push({
+      strikePrice: details.strike_price ?? 0,
+      expirationDate: details.expiration_date ?? "",
+      contractType: (details.contract_type ?? contractType) as "call" | "put",
+      volume,
+      openInterest: oi,
+      gamma,
+      premium,
+      impliedVolatility: iv,
+    });
+  }
+  return out;
 }
 
 function toQuoteNum(v: unknown): number {
@@ -263,6 +337,60 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
   const MAX_IV = 0.60;
   const MAX_STRIKE_DIST = 0.15; // ATM-ish
 
+  // Build a snapshot "universe" once for the whole backtest run so we can
+  // apply the same V/OI, gamma, notional, and premium gates to the chosen
+  // strike/expiry without relying on missing single-contract snapshot fields.
+  const minStock = Math.min(...stockBars.map(b => b.c));
+  const maxStock = Math.max(...stockBars.map(b => b.c));
+  const strikeGte = Math.max(0.01, minStock * (1 - MAX_STRIKE_DIST));
+  const strikeLte = Math.max(0.01, maxStock * (1 + MAX_STRIKE_DIST));
+
+  const expGteDate = new Date(fromStr + "T12:00:00");
+  expGteDate.setDate(expGteDate.getDate() + ENTRY_DTE);
+  const expGte = expGteDate.toISOString().slice(0, 10);
+
+  const expLteDate = new Date(toStr + "T12:00:00");
+  expLteDate.setDate(expLteDate.getDate() + ENTRY_DTE);
+  const expLte = expLteDate.toISOString().slice(0, 10);
+
+  const [callChain, putChain] = await Promise.all([
+    fetchPolygonOptionChainSnapshot(symbol, "call", expGte, expLte, strikeGte, strikeLte),
+    fetchPolygonOptionChainSnapshot(symbol, "put", expGte, expLte, strikeGte, strikeLte),
+  ]);
+
+  const chainByTypeExp: Map<string, OptionChainContract[]> = new Map();
+  const indexByTypeExpStrike: Map<string, OptionChainContract> = new Map();
+  for (const c of [...callChain, ...putChain]) {
+    const kTypeExp = `${c.contractType}|${c.expirationDate}`;
+    const kTypeExpStrike = `${c.contractType}|${c.expirationDate}|${c.strikePrice.toFixed(2)}`;
+    if (!chainByTypeExp.has(kTypeExp)) chainByTypeExp.set(kTypeExp, []);
+    chainByTypeExp.get(kTypeExp)!.push(c);
+    indexByTypeExpStrike.set(kTypeExpStrike, c);
+  }
+
+  function getChainContract(contractType: "call" | "put", expirationDate: string, strike: number): OptionChainContract | null {
+    const kExact = `${contractType}|${expirationDate}|${strike.toFixed(2)}`;
+    const exact = indexByTypeExpStrike.get(kExact);
+    if (exact) return exact;
+    const kTypeExp = `${contractType}|${expirationDate}`;
+    const list = chainByTypeExp.get(kTypeExp) ?? [];
+    if (list.length === 0) return null;
+    // Pick nearest strike to reduce rounding mismatches.
+    let best: OptionChainContract | null = null;
+    let bestDiff = Infinity;
+    for (const c of list) {
+      const diff = Math.abs(c.strikePrice - strike);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = c;
+      }
+    }
+    // Require the nearest strike to be "close enough".
+    if (!best) return null;
+    if (bestDiff / Math.max(1e-9, strike) > 0.02) return null;
+    return best;
+  }
+
   for (let i = 0; i < stockBars.length; i++) {
     const bar = stockBars[i];
     const date = ymd(bar.t);
@@ -298,11 +426,12 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     const entryPremium = optBars[entryIdx].c;
     if (entryPremium <= 0) continue;
 
-    // Snapshot for quality gates that are not in the daily OHLC bars.
-    const snap = await fetchOptionSnapshot(symbol, occ);
-    if (!snap) continue;
+    // Apply quality gates using the cached option-chain snapshot contract.
+    const chainContractType: "call" | "put" = isCall ? "call" : "put";
+    const chainContract = getChainContract(chainContractType, expiryStr, K);
+    if (!chainContract) continue;
 
-    const { volume, openInterest, gamma, premium, impliedVolatility } = snap;
+    const { volume, openInterest, gamma, premium, impliedVolatility } = chainContract;
 
     const basicOk =
       premium >= MIN_PREMIUM &&
