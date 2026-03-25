@@ -414,7 +414,7 @@ const STRIKE_INCREMENT: Record<string, number> = {
 // Running intraday call/put notional by symbol for flow imbalance filter
 const callNotionalBySymbol: Record<string, number> = {};
 const putNotionalBySymbol: Record<string, number> = {};
-const FLOW_IMBALANCE_MIN = 1.2; // require side notional ≥ 1.2× opposite side
+const FLOW_IMBALANCE_MIN = 1.1; // require side notional ≥ 1.1× opposite side
 
 // ---------------------------------------------------------------------------
 // VIX
@@ -440,7 +440,7 @@ const ticksBelowOrb: Record<string, number> = {};
 // Process memory mirror of last live insert (direction lock). Symbol cooldown is enforced in DB too
 // so multiple Render instances cannot bypass the 1-hour-per-ticker rule.
 const lastAlertTime: Record<string, number> = {};
-const ALERT_COOLDOWN_MS = 60 * 60 * 1000;
+const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 
 // Directional lock: once a symbol fires CALL, block PUT on that symbol for 15 min and vice versa.
 // Prevents the same stock from firing opposing directions within the same trend window
@@ -716,7 +716,7 @@ function pickDebitPremium(snapshotRow: any): number {
     if (Number.isFinite(lastTrade) && lastTrade > 0) {
       const hi = Math.max(ask, lastTrade);
       const lo = Math.min(ask, lastTrade);
-      if (lo > 0 && hi / lo > 2.2) return lastTrade;
+      if (lo > 0 && hi / lo > 1.6) return lastTrade;
     }
     return ask;
   }
@@ -2330,7 +2330,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } finally {
       scannerTickRunning = false;
     }
-  }, 15_000);
+  }, 10_000);
 
   // Build OCC option ticker: O:AAPL250418C00150000
   function buildOccTicker(symbol: string, strike: number, expiry: string, optionType: string): string {

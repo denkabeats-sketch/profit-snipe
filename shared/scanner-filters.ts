@@ -3,7 +3,7 @@
 export const COND_GAMMA_MIN = 0.006;
 /** V/OI: volume must exceed OI (not just a ratio), with minimum liquidity. */
 export const COND_VOL_OI_MIN_MULTIPLE = 1.0;
-export const COND_VOL_OI_MIN_ABS_VOL = 1000;
+export const COND_VOL_OI_MIN_ABS_VOL = 500;
 export const COND_VOL_OI_MIN_ABS_OI = 1;
 export const COND_NOTIONAL_MIN = 90_000;
 export const COND_BLOCK_MIN = 175;

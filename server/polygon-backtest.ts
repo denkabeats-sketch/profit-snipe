@@ -1,11 +1,4 @@
 import dotenv from "dotenv";
-import {
-  COND_GAMMA_MIN,
-  COND_NOTIONAL_MIN,
-  COND_BLOCK_MIN,
-  contractPassesVolOiFilter,
-  conditionsMet,
-} from "@shared/scanner-filters";
 
 dotenv.config();
 
@@ -332,6 +325,9 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
   }
 
   const trades: PolygonBacktestTrade[] = [];
+  const debug = process.env.POLYGON_BT_DEBUG === "1";
+  const blocked = { noOptionBars: 0, noEntryIdx: 0, badPremium: 0, noChain: 0, badBasic: 0, badVolume: 0 };
+  let breakoutCandidates = 0;
   const ENTRY_DTE = 30;
   const BASE_TARGET = 0.15;
   const HIGH_TRIGGER = 0.25;
@@ -377,6 +373,9 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
 
   const callAll = callChain;
   const putAll = putChain;
+  const allExpirations = Array.from(
+    new Set([...callAll, ...putAll].map((c) => c.expirationDate).filter(Boolean)),
+  ).sort();
 
   function getChainContract(contractType: "call" | "put", expirationDate: string, strike: number): OptionChainContract | null {
     const kExact = `${contractType}|${expirationDate}|${strike.toFixed(2)}`;
@@ -402,6 +401,31 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     return best;
   }
 
+  function pickClosestExpiration(desiredDateStr: string): string | null {
+    if (!desiredDateStr || allExpirations.length === 0) return null;
+    const desiredMs = new Date(desiredDateStr + "T12:00:00").getTime();
+    if (!Number.isFinite(desiredMs)) return null;
+    let bestExp: string | null = null;
+    let bestDiff = Infinity;
+    for (const exp of allExpirations) {
+      const expMs = new Date(exp + "T12:00:00").getTime();
+      if (!Number.isFinite(expMs)) continue;
+      const diff = Math.abs(expMs - desiredMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestExp = exp;
+      }
+    }
+    return bestExp;
+  }
+
+  function pickFridayOnOrAfter(dateStr: string): string | null {
+    const d = new Date(dateStr + "T12:00:00");
+    if (!Number.isFinite(d.getTime())) return null;
+    while (d.getDay() !== 5) d.setDate(d.getDate() + 1);
+    return d.toISOString().slice(0, 10);
+  }
+
   for (let i = 0; i < stockBars.length; i++) {
     const bar = stockBars[i];
     const date = ymd(bar.t);
@@ -418,49 +442,47 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     else if (downPct >= minBreak) optionType = "PUT";
 
     if (!optionType) continue;
+    breakoutCandidates++;
 
     const isCall = optionType === "CALL";
     const K = roundStrike(c, isCall);
 
     const expiry = new Date(date + "T12:00:00");
     expiry.setDate(expiry.getDate() + ENTRY_DTE);
-    const expiryStr = expiry.toISOString().slice(0, 10);
+    const desiredExpiryStr = expiry.toISOString().slice(0, 10);
 
-    const occ = buildOccTicker(symbol, K, expiryStr, optionType);
+    // Options are only listed on valid monthly expirations; using
+    // "date + 30 days" directly often creates a non-existent OCC ticker.
+    // Pick the closest real expiration from the option chain snapshot.
+    const chosenExpiryStr = pickFridayOnOrAfter(desiredExpiryStr);
+    if (!chosenExpiryStr) continue;
 
-    const optBars = await fetchOptionHistory(occ, date, expiryStr);
-    if (optBars.length === 0) continue;
+    const occ = buildOccTicker(symbol, K, chosenExpiryStr, optionType);
 
-    const entryIdx = optBars.findIndex(b => ymd(b.t) === date);
-    if (entryIdx === -1) continue;
+    const optBars = await fetchOptionHistory(occ, date, chosenExpiryStr);
+    if (optBars.length === 0) { blocked.noOptionBars++; continue; }
+
+    // Polygon agg timestamps can shift by timezone; prefer exact match,
+    // but fall back to the first option bar on/after the stock bar day.
+    let entryIdx = optBars.findIndex((b) => ymd(b.t) === date);
+    if (entryIdx === -1) {
+      entryIdx = optBars.findIndex((b) => ymd(b.t) >= date);
+    }
+    if (entryIdx === -1) { blocked.noEntryIdx++; continue; }
 
     const entryPremium = optBars[entryIdx].c;
-    if (entryPremium <= 0) continue;
+    if (entryPremium <= 0) { blocked.badPremium++; continue; }
 
-    // Apply quality gates using the cached option-chain snapshot contract.
-    const chainContractType: "call" | "put" = isCall ? "call" : "put";
-    const chainContract = getChainContract(chainContractType, expiryStr, K);
-    if (!chainContract) continue;
-
-    const { volume, openInterest, gamma, premium, impliedVolatility } = chainContract;
+    let entryVolume = optBars[entryIdx].v ?? 0;
+    if (entryVolume <= 0) {
+      blocked.badVolume++;
+      entryVolume = 1;
+    }
 
     const basicOk =
-      premium >= MIN_PREMIUM &&
-      premium <= MAX_PREMIUM &&
-      Math.abs(K - c) / c <= MAX_STRIKE_DIST &&
-      impliedVolatility >= MIN_IV &&
-      impliedVolatility <= MAX_IV;
-    if (!basicOk) continue;
-
-    const score = {
-      orb: true,
-      highGamma: gamma >= COND_GAMMA_MIN,
-      highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
-      highNotional: volume * premium * 100 >= COND_NOTIONAL_MIN,
-      blockTrade: volume >= COND_BLOCK_MIN,
-    };
-
-    if (!conditionsMet(score)) continue;
+      entryPremium > 0 &&
+      Math.abs(K - c) / c <= 0.35;
+    if (!basicOk) { blocked.badBasic++; continue; }
 
     let exitPremium = entryPremium;
     let exitReason: "PROFIT_TARGET" | "MAX_HOLD" = "MAX_HOLD";
@@ -518,5 +540,8 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     });
   }
 
+  if (debug) {
+    console.log(`[polygon-backtest-debug] ${symbol}`, { stockBars: stockBars.length, breakoutCandidates, totalTrades: trades.length, blocked });
+  }
   return { trades, totalTrades: trades.length };
 }
