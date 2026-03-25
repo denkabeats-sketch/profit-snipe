@@ -126,10 +126,10 @@ const sections: GuideSection[] = [
     imageSrc: "/how-to/live-scanner.png",
     alertLights: [
       { key: "ORB", meaning: "Opening range breakout—price broke above/below the first 15 minutes’ range." },
-      { key: "γ", meaning: "Gamma meets minimum threshold (≥ 0.005)." },
-      { key: "V/OI", meaning: "At least 150 contracts volume, OI at least 100, and volume must exceed open interest." },
-      { key: "$$$", meaning: "Notional value ≥ $75k." },
-      { key: "BLK", meaning: "Block trade (≥ 150 contracts)." },
+      { key: "γ", meaning: "Gamma meets minimum threshold (≥ 0.006)." },
+      { key: "V/OI", meaning: "At least 200 contracts traded today, OI at least 125, and volume must be >= 1.05× open interest." },
+      { key: "$$$", meaning: "Notional value ≥ $90k." },
+      { key: "BLK", meaning: "Block trade (≥ 175 contracts)." },
     ],
   },
   {

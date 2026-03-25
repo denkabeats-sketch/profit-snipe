@@ -1,11 +1,12 @@
 /** Single source for live scanner filter thresholds (server + client badges). */
 
-export const COND_GAMMA_MIN = 0.005;
+export const COND_GAMMA_MIN = 0.006;
 /** V/OI: volume must exceed OI (not just a ratio), with minimum liquidity. */
-export const COND_VOL_OI_MIN_ABS_VOL = 150;
-export const COND_VOL_OI_MIN_ABS_OI = 100;
-export const COND_NOTIONAL_MIN = 75_000;
-export const COND_BLOCK_MIN = 150;
+export const COND_VOL_OI_MIN_MULTIPLE = 1.05;
+export const COND_VOL_OI_MIN_ABS_VOL = 200;
+export const COND_VOL_OI_MIN_ABS_OI = 125;
+export const COND_NOTIONAL_MIN = 90_000;
+export const COND_BLOCK_MIN = 175;
 
 export function conditionsMet(score: {
   orb: boolean;
@@ -28,5 +29,5 @@ export function contractPassesVolOiFilter(c: { volume: number; openInterest: num
   const v = c.volume ?? 0;
   const oi = c.openInterest ?? 0;
   if (oi < COND_VOL_OI_MIN_ABS_OI || v < COND_VOL_OI_MIN_ABS_VOL) return false;
-  return v > oi;
+  return v >= oi * COND_VOL_OI_MIN_MULTIPLE;
 }

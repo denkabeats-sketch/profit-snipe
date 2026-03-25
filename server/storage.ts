@@ -4,9 +4,9 @@ import type { OptionTradeResponse } from "@shared/routes";
 import { desc, eq, and } from "drizzle-orm";
 import { contractPassesVolOiFilter } from "@shared/scanner-filters";
 
-const ALERT_GAMMA_MIN = 0.005;
-const ALERT_NOTIONAL_MIN = 75_000;
-const ALERT_BLOCK_MIN = 150;
+const ALERT_GAMMA_MIN = 0.006;
+const ALERT_NOTIONAL_MIN = 90_000;
+const ALERT_BLOCK_MIN = 175;
 const ALERT_MIN_FILTER_HITS = 3;
 
 function toNum(value: unknown): number {
@@ -68,15 +68,16 @@ export class DatabaseStorage implements IStorage {
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
     const volume = toNum(trade.volume);
     const openInterest = toNum(trade.openInterest);
-    // Hard gate: never allow alerts where open interest exceeds volume.
-    // (The rest of the filters are flow quality; this one is safety/flow integrity.)
-    if (openInterest > volume) {
+    // Hard gate: reject any alert that fails the tightened V/OI flow integrity rules.
+    // This prevents "OI > Volume" (and low-liquidity) signals from slipping through
+    // via other 3-of-5 filters.
+    if (!contractPassesVolOiFilter({ volume, openInterest })) {
       const symbol = String(trade.symbol ?? "UNKNOWN");
       const optionType = String(trade.optionType ?? "UNKNOWN");
       console.warn(
-        `🚫 BLOCKED ALERT ${symbol} ${optionType} — OI(${openInterest}) > Volume(${volume})`,
+        `🚫 BLOCKED ALERT ${symbol} ${optionType} — V/OI flow gate failed (vol=${volume}, oi=${openInterest})`,
       );
-      throw new Error(`Alert rejected: openInterest must be <= volume`);
+      throw new Error(`Alert rejected: V/OI requirements not met`);
     }
 
     const flags = getFilterFlags(trade);

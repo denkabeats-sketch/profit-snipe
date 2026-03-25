@@ -8,6 +8,7 @@ import {
   COND_BLOCK_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
+  COND_VOL_OI_MIN_MULTIPLE,
   contractPassesVolOiFilter,
 } from "@shared/scanner-filters";
 import { 
@@ -669,8 +670,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 label: "Volume / Open Interest",
                 pass: volOIPass,
                 detail: volOIPass
-                  ? `Vol ${volume.toLocaleString()} > OI ${oi.toLocaleString()} (min vol ${COND_VOL_OI_MIN_ABS_VOL}, min OI ${COND_VOL_OI_MIN_ABS_OI})`
-                  : `${volume} vol vs ${oi} OI — need vol > OI, vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI}`,
+                  ? `Vol ${volume.toLocaleString()} ≥ ${COND_VOL_OI_MIN_MULTIPLE}× OI ${oi.toLocaleString()} (min vol ${COND_VOL_OI_MIN_ABS_VOL}, min OI ${COND_VOL_OI_MIN_ABS_OI})`
+                  : `${volume} vol vs ${oi} OI — need vol ≥ ${COND_VOL_OI_MIN_MULTIPLE}× OI, vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI}`,
                 color: "blue",
               },
               {
