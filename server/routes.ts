@@ -2402,11 +2402,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
     const livePrice = await fetchLiveOptionPrice(symbol, ticker);
     if (livePrice != null) {
-      // Direction-aware P&L:
-      // - LONG: profit when option premium increases
-      // - SHORT: profit when option premium decreases
+      // P&L for this strategy is always based on a long option premium:
+      // profit when premium increases, loss when premium decreases.
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
-      const pnlPct = pos.direction === "SHORT" ? -pnlLongPct : pnlLongPct;
+      const pnlPct = pnlLongPct;
       return { currentPremium: livePrice, pnlPct, fromLive: true };
     }
 
