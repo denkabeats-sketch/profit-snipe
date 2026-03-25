@@ -491,7 +491,7 @@ let lastPriceFetch = 0;
 const PRICE_TTL = 15_000;
 let isFetchingPrices = false;
 
-// Polygon snapshot — strict live-only stock price (quote midpoint or last trade).
+// Polygon snapshot only — every value comes from this response (no 5m/DB/synthetic spot).
 async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
   try {
     const res = await fetch(
@@ -508,7 +508,13 @@ async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
         ? (bid + ask) / 2
         : null;
     const lastTrade = t?.lastTrade?.p;
-    const price = quoteMid ?? (typeof lastTrade === "number" && lastTrade > 0 ? lastTrade : null);
+    const dayC = t?.day?.c;
+    const minC = t?.min?.c;
+    const price =
+      quoteMid ??
+      (typeof lastTrade === "number" && lastTrade > 0 ? lastTrade : null) ??
+      (typeof dayC === "number" && dayC > 0 ? dayC : null) ??
+      (typeof minC === "number" && minC > 0 ? minC : null);
     return typeof price === "number" && price > 0 ? price : null;
   } catch { return null; }
 }
@@ -1324,6 +1330,9 @@ async function generateQualifiedTrade() {
     return null;
   }
 
+  for (const k of Object.keys(callNotionalBySymbol)) delete callNotionalBySymbol[k];
+  for (const k of Object.keys(putNotionalBySymbol)) delete putNotionalBySymbol[k];
+
   // Shuffle and check all symbols — don't rely on random sampling to find breakouts
   const shuffled = [...activeSymbols].sort(() => Math.random() - 0.5);
   const blocked = { noBar: 0, insideOrb: 0, cooldown: 0, directionLock: 0, regime: 0, minStock: 0, noContracts: 0, noQualifying: 0, imbalance: 0, finalGate: 0 };
@@ -1341,13 +1350,15 @@ async function generateQualifiedTrade() {
     const lastClosedBar = await getLastFiveMinuteBar(symbol);
     if (!lastClosedBar) { blocked.noBar++; continue; }
     const close5m = lastClosedBar.close;
-    // Use the live spot price for the "in/out of range" display and gating,
-    // so alerts only fire when price is still outside the ORB at the time
-    // we build the alert.
-    // IMPORTANT: don't fall back to close5m for the "current outside ORB" guard.
-    // If live spot is missing, we can't reliably know whether the chart is
-    // actually still outside the ORB right now.
-    const S = livePrices[symbol];
+    // Spot from batch cache or a fresh Polygon snapshot only (no candle/DB stand-ins).
+    let S: number | undefined = livePrices[symbol];
+    if (!Number.isFinite(S) || S == null || S <= 0) {
+      const fetched = await fetchPriceForSymbol(symbol);
+      if (fetched != null && fetched > 0) {
+        livePrices[symbol] = fetched;
+        S = fetched;
+      }
+    }
     if (!Number.isFinite(S) || S == null || S <= 0) {
       blocked.noBar++;
       continue;
@@ -1431,29 +1442,9 @@ async function generateQualifiedTrade() {
       return conditionsMet(score);
     });
 
-    // Update side-notional tracker for call/put imbalance filter
-    const sideNotional = qualifying.reduce((sum, c) => sum + (c.volume * c.premium * 100), 0);
-    if (optionType === "CALL") {
-      callNotionalBySymbol[symbol] = (callNotionalBySymbol[symbol] ?? 0) + sideNotional;
-    } else {
-      putNotionalBySymbol[symbol] = (putNotionalBySymbol[symbol] ?? 0) + sideNotional;
-    }
-
-    // Enforce call/put notional imbalance: only trade with the dominant side of options flow
-    const callNotional = callNotionalBySymbol[symbol] ?? 0;
-    const putNotional = putNotionalBySymbol[symbol] ?? 0;
-    if (optionType === "CALL" && putNotional > 0) {
-      if (callNotional / putNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
-    } else if (optionType === "PUT" && callNotional > 0) {
-      if (putNotional / callNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
-    }
-
-    const pool = qualifying;
-    if (pool.length === 0) {
+    if (qualifying.length === 0) {
       blocked.noQualifying++;
       if (Date.now() % 90000 < 5000 && contracts.length > 0) {
-        // Detailed diagnostics so we can see exactly why symbols like SPY/QQQ
-        // are being rejected even when price clearly breaks ORB on the broker.
         let failGamma = 0, failVolOI = 0, failNotional = 0, failBlock = 0;
         for (const c of contracts) {
           const g  = c.gamma ?? 0;
@@ -1484,10 +1475,25 @@ async function generateQualifiedTrade() {
       continue;
     }
 
-    const best = pool.sort((a, b) => {
+    const best = [...qualifying].sort((a, b) => {
       if (Math.abs(a.gamma - b.gamma) > 0.001) return b.gamma - a.gamma;
       return (b.volume * b.premium * 100) - (a.volume * a.premium * 100);
     })[0];
+
+    const sideNotional = best.volume * best.premium * 100;
+    if (optionType === "CALL") {
+      callNotionalBySymbol[symbol] = (callNotionalBySymbol[symbol] ?? 0) + sideNotional;
+    } else {
+      putNotionalBySymbol[symbol] = (putNotionalBySymbol[symbol] ?? 0) + sideNotional;
+    }
+
+    const callNotional = callNotionalBySymbol[symbol] ?? 0;
+    const putNotional = putNotionalBySymbol[symbol] ?? 0;
+    if (optionType === "CALL" && putNotional > 0) {
+      if (callNotional / putNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
+    } else if (optionType === "PUT" && callNotional > 0) {
+      if (putNotional / callNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
+    }
 
     // Final safety gate: require at least 3/5 total filters
     const bestNotional = best.volume * best.premium * 100;
