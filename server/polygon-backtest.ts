@@ -296,18 +296,17 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     if (entryIdx === -1) continue;
 
     const entryPremium = optBars[entryIdx].c;
-    const entryVolume = optBars[entryIdx].v ?? 0;
     if (entryPremium <= 0) continue;
 
     // Snapshot for quality gates that are not in the daily OHLC bars.
     const snap = await fetchOptionSnapshot(symbol, occ);
     if (!snap) continue;
 
-    const { openInterest, gamma, impliedVolatility } = snap;
+    const { volume, openInterest, gamma, premium, impliedVolatility } = snap;
 
     const basicOk =
-      entryPremium >= MIN_PREMIUM &&
-      entryPremium <= MAX_PREMIUM &&
+      premium >= MIN_PREMIUM &&
+      premium <= MAX_PREMIUM &&
       Math.abs(K - c) / c <= MAX_STRIKE_DIST &&
       impliedVolatility >= MIN_IV &&
       impliedVolatility <= MAX_IV;
@@ -316,9 +315,9 @@ export async function runPolygonBacktest(symbol: string, monthsBack = 3): Promis
     const score = {
       orb: true,
       highGamma: gamma >= COND_GAMMA_MIN,
-      highVolOI: contractPassesVolOiFilter({ volume: entryVolume, openInterest }),
-      highNotional: entryVolume * entryPremium * 100 >= COND_NOTIONAL_MIN,
-      blockTrade: entryVolume >= COND_BLOCK_MIN,
+      highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
+      highNotional: volume * premium * 100 >= COND_NOTIONAL_MIN,
+      blockTrade: volume >= COND_BLOCK_MIN,
     };
 
     if (!conditionsMet(score)) continue;
