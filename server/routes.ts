@@ -1346,7 +1346,14 @@ async function generateQualifiedTrade() {
     // Use the live spot price for the "in/out of range" display and gating,
     // so alerts only fire when price is still outside the ORB at the time
     // we build the alert.
-    const S = livePrices[symbol] ?? close5m;
+    // IMPORTANT: don't fall back to close5m for the "current outside ORB" guard.
+    // If live spot is missing, we can't reliably know whether the chart is
+    // actually still outside the ORB right now.
+    const S = livePrices[symbol];
+    if (!Number.isFinite(S) || S == null || S <= 0) {
+      blocked.noBar++;
+      continue;
+    }
 
     let isCall: boolean;
     let breakPct: number;
