@@ -2127,6 +2127,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(403).json({ message: "ORB panel requires Pro or Premium plan" });
     }
     try {
+      await updateRealPriceState();
       // Force a fresh price fetch for every ORB status request so the UI
       // cards always reflect current prices, even if the cached prices
       // are still within PRICE_TTL from other server activity.
@@ -2174,9 +2175,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           continue;
         }
 
-        const lastClosedBar = await getLastFiveMinuteBar(symbol);
-        const refPrice = lastClosedBar?.close ?? current;
-        const currentDisplay = current ?? lastClosedBar?.close ?? null;
+        const refPrice = current;
+        const currentDisplay = current ?? null;
         const status: "ABOVE" | "BELOW" | "INSIDE" =
           refPrice == null      ? "INSIDE"
           : refPrice > orbHigh  ? "ABOVE"
