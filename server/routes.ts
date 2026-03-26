@@ -690,9 +690,6 @@ function pickDebitPremium(snapshotRow: any): number {
       ? (bid + ask) / 2
       : NaN;
 
-  const fmv = toQuoteNum(snapshotRow?.fmv);
-  if (Number.isFinite(fmv) && fmv > 0) return fmv;
-
   // Recent print inside the book — best match to what actually traded
   if (
     Number.isFinite(lastTrade) &&
@@ -724,7 +721,11 @@ function pickDebitPremium(snapshotRow: any): number {
     }
     return ask;
   }
-
+  if (Number.isFinite(lastTrade) && lastTrade > 0) return lastTrade;
+  if (Number.isFinite(mid) && mid > 0) return mid;
+  if (Number.isFinite(bid) && bid > 0) return bid;
+  const fmv = toQuoteNum(snapshotRow?.fmv);
+  if (Number.isFinite(fmv) && fmv > 0) return fmv;
   return pickLiveOptionPremium(snapshotRow);
 }
 
