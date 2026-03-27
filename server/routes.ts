@@ -1958,7 +1958,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return refreshed;
   }
 
-  app.get("/auth/schwab/login", (req, res) => {
+  app.get("/api/auth/schwab/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
     const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
@@ -1976,7 +1976,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.redirect(url.toString());
   });
 
-  app.get("/auth/schwab/callback", async (req, res) => {
+  app.get("/api/auth/schwab/callback", async (req, res) => {
     const code = String(req.query.code ?? "").trim();
     const state = String(req.query.state ?? "").trim();
     if (!code || !state) return res.status(400).json({ message: "Missing Schwab code/state" });
@@ -2022,6 +2022,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } catch (e) {
       res.status(400).json({ connected: false, message: String((e as Error)?.message ?? e) });
     }
+  });
+
+  // Backward-compatible aliases (older docs/links)
+  app.get("/auth/schwab/login", (_req, res) => {
+    res.redirect("/api/auth/schwab/login");
+  });
+  app.get("/auth/schwab/callback", (req, res) => {
+    const qs = new URLSearchParams(req.query as Record<string, string>).toString();
+    res.redirect(`/api/auth/schwab/callback${qs ? `?${qs}` : ""}`);
   });
 
   const PLAN_RANK = { starter: 1, pro: 2, premium: 3 } as const;
