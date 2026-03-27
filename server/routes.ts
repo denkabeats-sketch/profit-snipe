@@ -425,6 +425,24 @@ type SchwabTokenSet = {
 };
 const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
 const pendingSchwabStates = new Map<string, { userId: number; createdAt: number }>();
+type BrokerMode = "paper" | "live";
+const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live" ? "live" : "paper";
+const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
+
+type PaperOrder = {
+  id: string;
+  userId: number;
+  symbol: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  orderType: "MARKET" | "LIMIT";
+  limitPrice: number | null;
+  status: "FILLED";
+  fillPrice: number;
+  createdAt: string;
+  sourceAlertId?: number | null;
+};
+const paperOrdersByUser = new Map<number, PaperOrder[]>();
 
 // ---------------------------------------------------------------------------
 // VIX
@@ -2072,6 +2090,72 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } catch (e) {
       res.status(400).json({ connected: false, message: String((e as Error)?.message ?? e) });
     }
+  });
+
+  // Broker execution mode/status (paper is default and safest mode).
+  app.get("/api/broker/mode", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    res.json({ mode: BROKER_MODE, allowLiveOrders: ALLOW_LIVE_ORDERS });
+  });
+
+  // Paper order simulation endpoint: records simulated fills only.
+  app.post("/api/broker/orders", async (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) {
+      return res.status(403).json({
+        message: "Live order placement is disabled in this build. Set BROKER_MODE=paper and ALLOW_LIVE_ORDERS=false.",
+      });
+    }
+
+    const userId = (req.user as { id: number }).id;
+    const symbol = sanitizeSymbol(req.body?.symbol);
+    const sideRaw = String(req.body?.side ?? "").toUpperCase();
+    const typeRaw = String(req.body?.orderType ?? "MARKET").toUpperCase();
+    const qty = Number(req.body?.quantity);
+    const limit = req.body?.limitPrice == null ? null : Number(req.body?.limitPrice);
+    const mark = Number(req.body?.markPrice);
+    const sourceAlertId = req.body?.sourceAlertId == null ? null : Number(req.body?.sourceAlertId);
+
+    if (!symbol) return res.status(400).json({ message: "symbol is required" });
+    if (sideRaw !== "BUY" && sideRaw !== "SELL") return res.status(400).json({ message: "side must be BUY or SELL" });
+    if (typeRaw !== "MARKET" && typeRaw !== "LIMIT") return res.status(400).json({ message: "orderType must be MARKET or LIMIT" });
+    if (!Number.isFinite(qty) || qty <= 0) return res.status(400).json({ message: "quantity must be > 0" });
+    if (typeRaw === "LIMIT" && (!Number.isFinite(limit) || (limit as number) <= 0)) {
+      return res.status(400).json({ message: "limitPrice must be > 0 for LIMIT orders" });
+    }
+
+    const fillPrice = typeRaw === "LIMIT"
+      ? (limit as number)
+      : (Number.isFinite(mark) && mark > 0 ? mark : 0);
+    if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
+      return res.status(400).json({ message: "markPrice is required for MARKET paper fills" });
+    }
+
+    const paperOrder: PaperOrder = {
+      id: crypto.randomBytes(12).toString("hex"),
+      userId,
+      symbol,
+      side: sideRaw as "BUY" | "SELL",
+      quantity: Math.round(qty),
+      orderType: typeRaw as "MARKET" | "LIMIT",
+      limitPrice: typeRaw === "LIMIT" ? Number((limit as number).toFixed(4)) : null,
+      status: "FILLED",
+      fillPrice: Number(fillPrice.toFixed(4)),
+      createdAt: new Date().toISOString(),
+      sourceAlertId: Number.isFinite(sourceAlertId) ? sourceAlertId : null,
+    };
+
+    const arr = paperOrdersByUser.get(userId) ?? [];
+    arr.unshift(paperOrder);
+    paperOrdersByUser.set(userId, arr.slice(0, 500));
+    res.status(201).json({ mode: "paper", order: paperOrder });
+  });
+
+  app.get("/api/broker/orders", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const userId = (req.user as { id: number }).id;
+    const orders = paperOrdersByUser.get(userId) ?? [];
+    res.json({ mode: "paper", total: orders.length, orders });
   });
 
   // Backward-compatible aliases (older docs/links)
