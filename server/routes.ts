@@ -3015,8 +3015,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const BASE_TARGET = 20;
       const HIGH_TRIGGER = 25;
       const TRAIL_PCT = 5;
-      // Per request: do not auto-close losers; keep non-winning trades open.
-      // We therefore disable hard stop-loss exits in paper tracking.
+      // Keep trades open across days; close only on profit exits or hard stop-loss.
+      const STOP_LOSS_PCT = -50; // hard stop at -50% option premium
 
       for (const pos of open) {
         const { currentPremium, pnlPct } = await repriceOptionPositionAsync(pos);
@@ -3024,7 +3024,30 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
         peakPnlByPosId[pos.id] = peak;
 
-        if (peak >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT) {
+        if (pnlPct <= STOP_LOSS_PCT) {
+          delete peakPnlByPosId[pos.id];
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: now,
+            exitReason: "STOP_LOSS",
+            pnlPct: pnlPct.toFixed(2),
+            status: "CLOSED",
+          });
+          void fillExitOnSheet({
+            symbol: pos.symbol,
+            expiration: pos.expirationDate as string,
+            strike: pos.strikePrice as string,
+            entryPrice: pos.entryPrice as string,
+            entryTime: (pos.entryTime as any)?.toString() ?? "",
+            exitPrice: currentPremium.toFixed(2),
+            exitTime: now.toISOString(),
+            pnlPct: pnlPct.toFixed(2),
+            optionType: pos.optionType as string,
+            alertId: pos.alertId ?? null,
+          });
+          console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
+        } else if (peak >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT) {
           delete peakPnlByPosId[pos.id];
           const exitPnl = Math.max(BASE_TARGET, peak - TRAIL_PCT);
           const entryPremium = parseFloat(pos.entryPrice as string);
