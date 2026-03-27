@@ -1882,7 +1882,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const clientSecret = String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim();
     const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
     if (!clientId || !clientSecret || !redirectUri) {
-      throw new Error("Schwab OAuth env vars missing");
+      const missing = [
+        !clientId ? "SCHWAB_CLIENT_ID" : null,
+        !clientSecret ? "SCHWAB_CLIENT_SECRET" : null,
+        !redirectUri ? "SCHWAB_REDIRECT_URI" : null,
+      ].filter(Boolean).join(", ");
+      throw new Error(`Schwab OAuth env vars missing: ${missing}`);
     }
     const body = new URLSearchParams({
       grant_type: "authorization_code",
@@ -1963,7 +1968,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
     const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
     if (!clientId || !redirectUri) {
-      return res.status(500).json({ message: "Schwab OAuth env not configured" });
+      const missing = [
+        !clientId ? "SCHWAB_CLIENT_ID" : null,
+        !redirectUri ? "SCHWAB_REDIRECT_URI" : null,
+      ].filter(Boolean);
+      return res.status(500).json({ message: "Schwab OAuth env not configured", missing });
     }
     const userId = (req.user as { id: number }).id;
     const state = crypto.randomBytes(24).toString("hex");
