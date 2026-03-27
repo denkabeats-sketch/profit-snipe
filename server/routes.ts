@@ -413,6 +413,18 @@ const STRIKE_INCREMENT: Record<string, number> = {
 const callNotionalBySymbol: Record<string, number> = {};
 const putNotionalBySymbol: Record<string, number> = {};
 const FLOW_IMBALANCE_MIN = 1.1; // require side notional ≥ 1.1× opposite side
+const SCHWAB_AUTH_BASE = "https://api.schwabapi.com/v1/oauth/authorize";
+const SCHWAB_TOKEN_URL = "https://api.schwabapi.com/v1/oauth/token";
+const SCHWAB_API_BASE = "https://api.schwabapi.com/trader/v1";
+
+type SchwabTokenSet = {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number; // epoch ms
+  scope?: string;
+};
+const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
+const pendingSchwabStates = new Map<string, { userId: number; createdAt: number }>();
 
 // ---------------------------------------------------------------------------
 // VIX
@@ -1863,6 +1875,153 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const u = req.user as { id: number; email: string; plan?: string | null };
     const plan = sessionPlanFromDb(u.email, u.plan ?? null);
     res.json({ user: { id: u.id, email: u.email, plan, isAdmin: isAdminEmail(u.email) } });
+  });
+
+  async function exchangeSchwabCodeForTokens(code: string): Promise<SchwabTokenSet> {
+    const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
+    const clientSecret = String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim();
+    const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
+    if (!clientId || !clientSecret || !redirectUri) {
+      throw new Error("Schwab OAuth env vars missing");
+    }
+    const body = new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirectUri,
+    });
+    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const resp = await fetch(SCHWAB_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${basic}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: body.toString(),
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Schwab token exchange failed (${resp.status}): ${text.slice(0, 300)}`);
+    }
+    const json = await resp.json() as any;
+    const accessToken = String(json?.access_token ?? "");
+    const refreshToken = String(json?.refresh_token ?? "");
+    const expiresInSec = Number(json?.expires_in ?? 1800);
+    if (!accessToken || !refreshToken) throw new Error("Schwab token payload missing access/refresh token");
+    return {
+      accessToken,
+      refreshToken,
+      expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
+      scope: typeof json?.scope === "string" ? json.scope : undefined,
+    };
+  }
+
+  async function refreshSchwabTokens(old: SchwabTokenSet): Promise<SchwabTokenSet> {
+    const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
+    const clientSecret = String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim();
+    if (!clientId || !clientSecret) throw new Error("Schwab OAuth env vars missing");
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: old.refreshToken,
+    });
+    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const resp = await fetch(SCHWAB_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${basic}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: body.toString(),
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Schwab token refresh failed (${resp.status}): ${text.slice(0, 300)}`);
+    }
+    const json = await resp.json() as any;
+    const accessToken = String(json?.access_token ?? "");
+    const refreshToken = String(json?.refresh_token ?? old.refreshToken);
+    const expiresInSec = Number(json?.expires_in ?? 1800);
+    if (!accessToken) throw new Error("Schwab refresh payload missing access token");
+    return {
+      accessToken,
+      refreshToken,
+      expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
+      scope: typeof json?.scope === "string" ? json.scope : old.scope,
+    };
+  }
+
+  async function getValidSchwabTokensForUser(userId: number): Promise<SchwabTokenSet> {
+    const current = schwabTokensByUserId.get(userId);
+    if (!current) throw new Error("Schwab not connected for this user");
+    if (Date.now() < current.expiresAt - 30_000) return current;
+    const refreshed = await refreshSchwabTokens(current);
+    schwabTokensByUserId.set(userId, refreshed);
+    return refreshed;
+  }
+
+  app.get("/auth/schwab/login", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
+    const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
+    if (!clientId || !redirectUri) {
+      return res.status(500).json({ message: "Schwab OAuth env not configured" });
+    }
+    const userId = (req.user as { id: number }).id;
+    const state = crypto.randomBytes(24).toString("hex");
+    pendingSchwabStates.set(state, { userId, createdAt: Date.now() });
+    const url = new URL(SCHWAB_AUTH_BASE);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("state", state);
+    res.redirect(url.toString());
+  });
+
+  app.get("/auth/schwab/callback", async (req, res) => {
+    const code = String(req.query.code ?? "").trim();
+    const state = String(req.query.state ?? "").trim();
+    if (!code || !state) return res.status(400).json({ message: "Missing Schwab code/state" });
+    const pending = pendingSchwabStates.get(state);
+    pendingSchwabStates.delete(state);
+    if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
+      return res.status(400).json({ message: "Invalid/expired Schwab state" });
+    }
+    try {
+      const tokens = await exchangeSchwabCodeForTokens(code);
+      schwabTokensByUserId.set(pending.userId, tokens);
+      const base = (process.env.APP_URL || "https://profitsnipe.net").replace(/\/$/, "");
+      res.redirect(`${base}/?schwab=connected`);
+    } catch (e) {
+      console.error("Schwab callback error:", e);
+      res.status(500).json({ message: String((e as Error)?.message ?? e) });
+    }
+  });
+
+  app.get("/api/broker/accounts", async (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const userId = (req.user as { id: number }).id;
+    try {
+      const tokens = await getValidSchwabTokensForUser(userId);
+      const call = async (path: string) => fetch(`${SCHWAB_API_BASE}${path}`, {
+        headers: { Authorization: `Bearer ${tokens.accessToken}` },
+      });
+
+      let resp = await call("/accounts/accountNumbers");
+      if (resp.status === 401) {
+        const refreshed = await refreshSchwabTokens(tokens);
+        schwabTokensByUserId.set(userId, refreshed);
+        resp = await fetch(`${SCHWAB_API_BASE}/accounts/accountNumbers`, {
+          headers: { Authorization: `Bearer ${refreshed.accessToken}` },
+        });
+      }
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => "");
+        return res.status(resp.status).json({ message: "Schwab accounts request failed", detail: text.slice(0, 300) });
+      }
+      const accountNumbers = await resp.json();
+      res.json({ connected: true, accountNumbers });
+    } catch (e) {
+      res.status(400).json({ connected: false, message: String((e as Error)?.message ?? e) });
+    }
   });
 
   const PLAN_RANK = { starter: 1, pro: 2, premium: 3 } as const;
