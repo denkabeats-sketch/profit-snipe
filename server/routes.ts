@@ -471,6 +471,13 @@ function savePaperOrdersToDisk() {
 
 loadPaperOrdersFromDisk();
 
+function recordPaperOrder(order: PaperOrder) {
+  const arr = paperOrdersByUser.get(order.userId) ?? [];
+  arr.unshift(order);
+  paperOrdersByUser.set(order.userId, arr.slice(0, 500));
+  savePaperOrdersToDisk();
+}
+
 // ---------------------------------------------------------------------------
 // VIX
 // ---------------------------------------------------------------------------
@@ -2185,17 +2192,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       sourceAlertId,
     };
 
-    const arr = paperOrdersByUser.get(userId) ?? [];
-    arr.unshift(paperOrder);
-    paperOrdersByUser.set(userId, arr.slice(0, 500));
-    savePaperOrdersToDisk();
+    recordPaperOrder(paperOrder);
     res.status(201).json({ mode: "paper", order: paperOrder, alert });
   });
 
   app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
-    const orders = paperOrdersByUser.get(userId) ?? [];
+    const email = (req.user as { email?: string }).email ?? "";
+    const own = paperOrdersByUser.get(userId) ?? [];
+    const system = isAdminEmail(email) ? (paperOrdersByUser.get(0) ?? []) : [];
+    const orders = [...own, ...system].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     const ids = Array.from(new Set(orders.map(o => o.sourceAlertId))).filter((n) => Number.isFinite(n) && n > 0);
     const alerts = ids.length > 0
       ? await db.select({
@@ -2657,6 +2664,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           : 1.0;
 
         const entryPremium = entryPremiumNumber.toFixed(2);
+        // Auto-track simulated broker order for each live alert in paper mode.
+        // Stored under system userId=0 so admins can monitor all auto paper fills.
+        if (BROKER_MODE === "paper" && !ALLOW_LIVE_ORDERS) {
+          const autoPaper: PaperOrder = {
+            id: crypto.randomBytes(12).toString("hex"),
+            userId: 0,
+            symbol: trade.symbol,
+            side: "BUY",
+            quantity: 1,
+            orderType: "MARKET",
+            limitPrice: null,
+            status: "FILLED",
+            fillPrice: Number(entryPremium),
+            createdAt: new Date().toISOString(),
+            sourceAlertId: inserted.id,
+          };
+          recordPaperOrder(autoPaper);
+        }
 
         // Fire-and-forget: log the alert + pricing context to Google Sheets so you
         // have a permanent external record of every live signal.
