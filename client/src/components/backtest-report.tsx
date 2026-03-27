@@ -37,6 +37,29 @@ interface BacktestTodaySummary {
   avgOpenDown: number;
 }
 
+interface BrokerOrderWithAlert {
+  id: string;
+  userId: number;
+  symbol: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  orderType: "MARKET" | "LIMIT";
+  limitPrice: number | null;
+  status: "FILLED";
+  fillPrice: number;
+  createdAt: string;
+  sourceAlertId: number;
+  alert: {
+    id: number;
+    symbol: string;
+    optionType: string;
+    strikePrice: string;
+    expirationDate: string;
+    premium: string;
+    timestamp: string;
+  } | null;
+}
+
 function pnlColor(pnl: number) {
   if (pnl >= 15) return "text-emerald-400";
   if (pnl > 0) return "text-green-400";
@@ -153,6 +176,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     refetchInterval: open && tab === "live" ? 3000 : false,
     enabled: open && tab === "live",
   });
+
+  const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
+    queryKey: ["/api/broker/orders"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/broker/orders");
+      return res.json();
+    },
+    refetchInterval: open && tab === "live" && isAdmin ? 5000 : false,
+    enabled: open && tab === "live" && isAdmin,
+  });
+  const brokerOrders = brokerOrdersResp?.orders ?? [];
 
   // Legacy historical status no longer used (2-year engine disabled)
 
@@ -767,6 +801,63 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               </tr>
                             );
                           })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {isAdmin && (
+                  <div>
+                    <div className="flex items-center justify-between mb-2 mt-4">
+                      <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
+                        <BarChart2 className="w-4 h-4" /> Broker Paper Orders
+                      </h3>
+                      <span className="text-[10px] text-muted-foreground/60">
+                        {brokerOrders.length} linked simulated orders
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
+                      <table className="w-full min-w-[980px] text-xs">
+                        <thead className="bg-card/80 text-muted-foreground">
+                          <tr>
+                            <th className="text-left px-3 py-2">Time (ET)</th>
+                            <th className="text-left px-3 py-2">Symbol</th>
+                            <th className="text-left px-3 py-2">Side</th>
+                            <th className="text-right px-3 py-2">Qty</th>
+                            <th className="text-right px-3 py-2">Fill</th>
+                            <th className="text-right px-3 py-2">Type</th>
+                            <th className="text-right px-3 py-2">Alert ID</th>
+                            <th className="text-right px-3 py-2">Alert Dir</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {brokerOrders.length === 0 ? (
+                            <tr>
+                              <td colSpan={8} className="px-3 py-3 text-center text-muted-foreground">
+                                No simulated broker orders yet.
+                              </td>
+                            </tr>
+                          ) : brokerOrders.map((o) => (
+                            <tr key={o.id} className="border-t border-border/40 hover:bg-card/40">
+                              <td className="px-3 py-2 font-mono text-muted-foreground">{formatTimeET(o.createdAt)}</td>
+                              <td className="px-3 py-2 font-display font-bold text-white">{o.symbol}</td>
+                              <td className="px-3 py-2">
+                                <span className={o.side === "BUY" ? "text-emerald-400 font-bold" : "text-red-400 font-bold"}>
+                                  {o.side}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
+                              <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>
+                              <td className="px-3 py-2 text-right text-muted-foreground">{o.orderType}</td>
+                              <td className="px-3 py-2 text-right font-mono">{o.sourceAlertId}</td>
+                              <td className="px-3 py-2 text-right">
+                                <span className={o.alert?.optionType === "CALL" ? "text-emerald-400 font-bold" : o.alert?.optionType === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>
+                                  {o.alert?.optionType ?? "—"}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
                         </tbody>
                       </table>
                     </div>
