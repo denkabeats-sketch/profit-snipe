@@ -503,6 +503,52 @@ function toPaperOrder(row: any): PaperOrder {
   };
 }
 
+async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: string; alerts: number; existing: number; created: number; missingAfter: number }> {
+  const alerts = await db
+    .select({
+      id: optionTrades.id,
+      symbol: optionTrades.symbol,
+      premium: optionTrades.premium,
+    })
+    .from(optionTrades)
+    .where(sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`);
+
+  if (alerts.length === 0) {
+    return { date: etDate, alerts: 0, existing: 0, created: 0, missingAfter: 0 };
+  }
+
+  const alertIds = alerts.map((a) => Number(a.id)).filter((id) => Number.isFinite(id) && id > 0);
+  const existingRows = await db
+    .select({ sourceAlertId: brokerPaperOrders.sourceAlertId })
+    .from(brokerPaperOrders)
+    .where(inArray(brokerPaperOrders.sourceAlertId, alertIds));
+  const existingSet = new Set(existingRows.map((r) => Number(r.sourceAlertId)));
+
+  let created = 0;
+  for (const a of alerts) {
+    const alertId = Number(a.id);
+    if (!Number.isFinite(alertId) || alertId <= 0) continue;
+    if (existingSet.has(alertId)) continue;
+    await maybeAutoPaperOrderFromAlert({ id: alertId, symbol: String(a.symbol), premium: a.premium });
+    created++;
+  }
+
+  const refreshedRows = await db
+    .select({ sourceAlertId: brokerPaperOrders.sourceAlertId })
+    .from(brokerPaperOrders)
+    .where(inArray(brokerPaperOrders.sourceAlertId, alertIds));
+  const refreshedSet = new Set(refreshedRows.map((r) => Number(r.sourceAlertId)));
+  const missingAfter = alertIds.filter((id) => !refreshedSet.has(id)).length;
+
+  return {
+    date: etDate,
+    alerts: alerts.length,
+    existing: existingSet.size,
+    created,
+    missingAfter,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // VIX
 // ---------------------------------------------------------------------------
@@ -2241,6 +2287,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
+    if (BROKER_MODE === "paper") {
+      try {
+        await syncMissingPaperOrdersForEtDate(todayET());
+      } catch (e) {
+        console.warn("Paper order sync-today failed:", String(e));
+      }
+    }
     const includeAll = String(req.query?.all ?? "").toLowerCase() === "1" || String(req.query?.all ?? "").toLowerCase() === "true";
     const rawLimit = Number(req.query?.limit ?? 2000);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(10000, Math.floor(rawLimit))) : 2000;
@@ -2301,6 +2354,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       };
     });
     res.json({ mode: "paper", total: linked.length, orders: linked });
+  });
+
+  app.post("/api/broker/orders/sync-today", async (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    if (BROKER_MODE !== "paper") {
+      return res.status(400).json({ message: "sync-today is only available in paper mode" });
+    }
+    try {
+      const date = selectedBacktestDate(req.body?.date ?? req.query?.date);
+      const stats = await syncMissingPaperOrdersForEtDate(date);
+      res.json({ ok: true, ...stats });
+    } catch (e) {
+      res.status(500).json({ ok: false, message: "Failed to sync today's paper orders", error: String(e) });
+    }
   });
 
   app.get("/api/broker/orders/by-alert/:alertId", async (req, res) => {
