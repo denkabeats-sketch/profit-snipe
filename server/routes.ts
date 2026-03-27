@@ -478,6 +478,26 @@ function recordPaperOrder(order: PaperOrder) {
   savePaperOrdersToDisk();
 }
 
+function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
+  if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) return;
+  const fill = Number(alert.premium ?? 0);
+  if (!Number.isFinite(fill) || fill <= 0) return;
+  const autoPaper: PaperOrder = {
+    id: crypto.randomBytes(12).toString("hex"),
+    userId: 0,
+    symbol: String(alert.symbol),
+    side: "BUY",
+    quantity: 1,
+    orderType: "MARKET",
+    limitPrice: null,
+    status: "FILLED",
+    fillPrice: Number(fill.toFixed(4)),
+    createdAt: new Date().toISOString(),
+    sourceAlertId: alert.id,
+  };
+  recordPaperOrder(autoPaper);
+}
+
 // ---------------------------------------------------------------------------
 // VIX
 // ---------------------------------------------------------------------------
@@ -1862,6 +1882,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
           timestamp: new Date(barEnd),
         } as any);
         if (row) {
+          maybeAutoPaperOrderFromAlert({ id: row.id, symbol, premium: String(best.premium.toFixed(2)) });
           inserted.push({ symbol, optionType: isCall ? "CALL" : "PUT", barTime: barEnd });
         }
       } catch (e) {
@@ -2663,24 +2684,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           : 1.0;
 
         const entryPremium = entryPremiumNumber.toFixed(2);
-        // Auto-track simulated broker order for each live alert in paper mode.
-        // Stored under system userId=0 so admins can monitor all auto paper fills.
-        if (BROKER_MODE === "paper" && !ALLOW_LIVE_ORDERS) {
-          const autoPaper: PaperOrder = {
-            id: crypto.randomBytes(12).toString("hex"),
-            userId: 0,
-            symbol: trade.symbol,
-            side: "BUY",
-            quantity: 1,
-            orderType: "MARKET",
-            limitPrice: null,
-            status: "FILLED",
-            fillPrice: Number(entryPremium),
-            createdAt: new Date().toISOString(),
-            sourceAlertId: inserted.id,
-          };
-          recordPaperOrder(autoPaper);
-        }
+        maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
 
         // Fire-and-forget: log the alert + pricing context to Google Sheets so you
         // have a permanent external record of every live signal.
@@ -3482,6 +3486,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         openingLow: "100.00",
         timestamp: now,
       } as any);
+      maybeAutoPaperOrderFromAlert({ id: (inserted as any).id, symbol, premium: entryPremium });
 
       // Log to Sheets (if configured)
       await appendTradeToSheet([
