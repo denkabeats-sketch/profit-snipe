@@ -18,7 +18,7 @@ import {
   contractPassesVolOiFilter,
 } from "@shared/scanner-filters";
 import { db } from "./db";
-import { lt, desc, inArray, and, eq, gt, sql } from "drizzle-orm";
+import { lt, desc, asc, inArray, and, eq, gt, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
@@ -455,6 +455,43 @@ async function recordPaperOrder(order: PaperOrder) {
     fillPrice: String(order.fillPrice),
     sourceAlertId: order.sourceAlertId,
   } as any);
+}
+
+async function recordPaperCloseFromPosition(params: {
+  sourceAlertId: number;
+  symbol: string;
+  exitPremium: number;
+}) {
+  if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) return;
+  const alertId = Number(params.sourceAlertId);
+  const fill = Number(params.exitPremium);
+  if (!Number.isFinite(alertId) || alertId <= 0) return;
+  if (!Number.isFinite(fill) || fill <= 0) return;
+
+  const rows = await db
+    .select()
+    .from(brokerPaperOrders)
+    .where(eq(brokerPaperOrders.sourceAlertId, alertId))
+    .orderBy(asc(brokerPaperOrders.createdAt))
+    .limit(5);
+  if (rows.length === 0) return;
+  if (rows.length >= 2) return; // close leg already recorded
+
+  const openLeg = toPaperOrder(rows[0]);
+  const closeSide: "BUY" | "SELL" = openLeg.side === "BUY" ? "SELL" : "BUY";
+  await recordPaperOrder({
+    id: crypto.randomBytes(12).toString("hex"),
+    userId: openLeg.userId,
+    symbol: String(params.symbol || openLeg.symbol),
+    side: closeSide,
+    quantity: Math.max(1, Number(openLeg.quantity) || 1),
+    orderType: "MARKET",
+    limitPrice: null,
+    status: "FILLED",
+    fillPrice: Number(fill.toFixed(4)),
+    createdAt: new Date().toISOString(),
+    sourceAlertId: alertId,
+  });
 }
 
 async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
@@ -3046,6 +3083,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
           });
+          await recordPaperCloseFromPosition({
+            sourceAlertId: Number(pos.alertId ?? 0),
+            symbol: String(pos.symbol),
+            exitPremium: Number(currentPremium),
+          });
           console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
         } else if (peak >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT) {
           delete peakPnlByPosId[pos.id];
@@ -3072,6 +3114,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
           });
+          await recordPaperCloseFromPosition({
+            sourceAlertId: Number(pos.alertId ?? 0),
+            symbol: String(pos.symbol),
+            exitPremium: Number(exitPremium),
+          });
           console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: +${exitPnl.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
         } else if (pnlPct >= BASE_TARGET && peak < HIGH_TRIGGER) {
           delete peakPnlByPosId[pos.id];
@@ -3094,6 +3141,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             pnlPct: pnlPct.toFixed(2),
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
+          });
+          await recordPaperCloseFromPosition({
+            sourceAlertId: Number(pos.alertId ?? 0),
+            symbol: String(pos.symbol),
+            exitPremium: Number(currentPremium),
           });
           console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: +${pnlPct.toFixed(1)}% (target ${BASE_TARGET}%)`);
         } else {
