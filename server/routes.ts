@@ -459,23 +459,36 @@ async function recordPaperOrder(order: PaperOrder) {
 
 async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
   if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) return;
+  const [meta] = await db
+    .select({
+      premium: optionTrades.premium,
+      tradeType: optionTrades.tradeType,
+      optionType: optionTrades.optionType,
+    })
+    .from(optionTrades)
+    .where(eq(optionTrades.id, alert.id))
+    .limit(1);
+
   let fill = Number(alert.premium ?? 0);
   if (!Number.isFinite(fill) || fill <= 0) {
     // Fallback to persisted alert premium so auto-paper doesn't skip fills
     // when an upstream path omits or rounds premium unexpectedly.
-    const [row] = await db
-      .select({ premium: optionTrades.premium })
-      .from(optionTrades)
-      .where(eq(optionTrades.id, alert.id))
-      .limit(1);
-    fill = Number(row?.premium ?? 0);
+    fill = Number(meta?.premium ?? 0);
   }
   if (!Number.isFinite(fill) || fill <= 0) return;
+  const tradeType = String(meta?.tradeType ?? "").toUpperCase();
+  const optionType = String(meta?.optionType ?? "").toUpperCase();
+  const side: "BUY" | "SELL" =
+    tradeType === "SELL" ? "SELL"
+    : tradeType === "BUY" ? "BUY"
+    : optionType === "PUT" ? "SELL"
+    : "BUY";
+
   const autoPaper: PaperOrder = {
     id: crypto.randomBytes(12).toString("hex"),
     userId: 0,
     symbol: String(alert.symbol),
-    side: "BUY",
+    side,
     quantity: 1,
     orderType: "MARKET",
     limitPrice: null,
