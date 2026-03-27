@@ -440,9 +440,36 @@ type PaperOrder = {
   status: "FILLED";
   fillPrice: number;
   createdAt: string;
-  sourceAlertId?: number | null;
+  sourceAlertId: number;
 };
 const paperOrdersByUser = new Map<number, PaperOrder[]>();
+const PAPER_ORDERS_FILE = "/tmp/profit-snipe-paper-orders.json";
+
+function loadPaperOrdersFromDisk() {
+  try {
+    if (!fs.existsSync(PAPER_ORDERS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(PAPER_ORDERS_FILE, "utf8")) as Record<string, PaperOrder[]>;
+    for (const [k, arr] of Object.entries(raw ?? {})) {
+      const uid = Number(k);
+      if (!Number.isFinite(uid) || !Array.isArray(arr)) continue;
+      paperOrdersByUser.set(uid, arr);
+    }
+  } catch (e) {
+    console.warn("Failed loading paper orders cache:", String(e));
+  }
+}
+
+function savePaperOrdersToDisk() {
+  try {
+    const out: Record<string, PaperOrder[]> = {};
+    for (const [uid, arr] of paperOrdersByUser.entries()) out[String(uid)] = arr;
+    fs.writeFileSync(PAPER_ORDERS_FILE, JSON.stringify(out));
+  } catch (e) {
+    console.warn("Failed saving paper orders cache:", String(e));
+  }
+}
+
+loadPaperOrdersFromDisk();
 
 // ---------------------------------------------------------------------------
 // VIX
@@ -2114,7 +2141,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const qty = Number(req.body?.quantity);
     const limit = req.body?.limitPrice == null ? null : Number(req.body?.limitPrice);
     const mark = Number(req.body?.markPrice);
-    const sourceAlertId = req.body?.sourceAlertId == null ? null : Number(req.body?.sourceAlertId);
+    const sourceAlertId = Number(req.body?.sourceAlertId);
 
     if (!symbol) return res.status(400).json({ message: "symbol is required" });
     if (sideRaw !== "BUY" && sideRaw !== "SELL") return res.status(400).json({ message: "side must be BUY or SELL" });
@@ -2123,6 +2150,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (typeRaw === "LIMIT" && (!Number.isFinite(limit) || (limit as number) <= 0)) {
       return res.status(400).json({ message: "limitPrice must be > 0 for LIMIT orders" });
     }
+    if (!Number.isFinite(sourceAlertId) || sourceAlertId <= 0) {
+      return res.status(400).json({ message: "sourceAlertId is required to track alert-to-order mapping" });
+    }
+    const [alert] = await db.select({
+      id: optionTrades.id,
+      symbol: optionTrades.symbol,
+      optionType: optionTrades.optionType,
+      strikePrice: optionTrades.strikePrice,
+      expirationDate: optionTrades.expirationDate,
+      premium: optionTrades.premium,
+      timestamp: optionTrades.timestamp,
+    }).from(optionTrades).where(eq(optionTrades.id, sourceAlertId)).limit(1);
+    if (!alert) return res.status(404).json({ message: `Alert ${sourceAlertId} not found` });
 
     const fillPrice = typeRaw === "LIMIT"
       ? (limit as number)
@@ -2142,20 +2182,44 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       status: "FILLED",
       fillPrice: Number(fillPrice.toFixed(4)),
       createdAt: new Date().toISOString(),
-      sourceAlertId: Number.isFinite(sourceAlertId) ? sourceAlertId : null,
+      sourceAlertId,
     };
 
     const arr = paperOrdersByUser.get(userId) ?? [];
     arr.unshift(paperOrder);
     paperOrdersByUser.set(userId, arr.slice(0, 500));
-    res.status(201).json({ mode: "paper", order: paperOrder });
+    savePaperOrdersToDisk();
+    res.status(201).json({ mode: "paper", order: paperOrder, alert });
   });
 
-  app.get("/api/broker/orders", (req, res) => {
+  app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
     const orders = paperOrdersByUser.get(userId) ?? [];
-    res.json({ mode: "paper", total: orders.length, orders });
+    const ids = Array.from(new Set(orders.map(o => o.sourceAlertId))).filter((n) => Number.isFinite(n) && n > 0);
+    const alerts = ids.length > 0
+      ? await db.select({
+          id: optionTrades.id,
+          symbol: optionTrades.symbol,
+          optionType: optionTrades.optionType,
+          strikePrice: optionTrades.strikePrice,
+          expirationDate: optionTrades.expirationDate,
+          premium: optionTrades.premium,
+          timestamp: optionTrades.timestamp,
+        }).from(optionTrades).where(inArray(optionTrades.id, ids))
+      : [];
+    const alertById = new Map(alerts.map((a) => [a.id, a]));
+    const linked = orders.map((o) => ({ ...o, alert: alertById.get(o.sourceAlertId) ?? null }));
+    res.json({ mode: "paper", total: linked.length, orders: linked });
+  });
+
+  app.get("/api/broker/orders/by-alert/:alertId", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const userId = (req.user as { id: number }).id;
+    const alertId = Number(req.params.alertId);
+    if (!Number.isFinite(alertId) || alertId <= 0) return res.status(400).json({ message: "Invalid alertId" });
+    const orders = (paperOrdersByUser.get(userId) ?? []).filter((o) => o.sourceAlertId === alertId);
+    res.json({ mode: "paper", alertId, total: orders.length, orders });
   });
 
   // Backward-compatible aliases (older docs/links)
