@@ -58,6 +58,14 @@ interface BrokerOrderWithAlert {
     premium: string;
     timestamp: string;
   } | null;
+  position: {
+    status: string;
+    pnlPct: number | null;
+    exitReason: string | null;
+    exitPrice: number | null;
+    currentPrice: number | null;
+    outcome: "OPEN" | "WIN" | "LOSS" | "FLAT" | "UNTRACKED";
+  } | null;
 }
 
 function pnlColor(pnl: number) {
@@ -183,7 +191,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", "/api/broker/orders");
       return res.json();
     },
-    refetchInterval: open && tab === "live" ? 5000 : false,
+    refetchInterval: open && tab === "live" ? 3000 : false,
     enabled: open && tab === "live",
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
@@ -818,23 +826,28 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       </span>
                     </div>
                     <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[980px] text-xs">
+                      <table className="w-full min-w-[1380px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
                             <th className="text-left px-3 py-2">Time (ET)</th>
                             <th className="text-left px-3 py-2">Symbol</th>
                             <th className="text-left px-3 py-2">Side</th>
                             <th className="text-right px-3 py-2">Qty</th>
-                            <th className="text-right px-3 py-2">Fill</th>
+                            <th className="text-right px-3 py-2">Entry</th>
+                            <th className="text-right px-3 py-2">Current</th>
+                            <th className="text-right px-3 py-2">Exit</th>
                             <th className="text-right px-3 py-2">Type</th>
                             <th className="text-right px-3 py-2">Alert ID</th>
                             <th className="text-right px-3 py-2">Alert Dir</th>
+                            <th className="text-right px-3 py-2">P&L%</th>
+                            <th className="text-right px-3 py-2">Status</th>
+                            <th className="text-right px-3 py-2">Outcome</th>
                           </tr>
                         </thead>
                         <tbody>
                           {brokerOrders.length === 0 ? (
                             <tr>
-                              <td colSpan={8} className="px-3 py-3 text-center text-muted-foreground">
+                              <td colSpan={13} className="px-3 py-3 text-center text-muted-foreground">
                                 No simulated broker orders yet.
                               </td>
                             </tr>
@@ -849,12 +862,37 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               </td>
                               <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
                               <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>
+                              <td className="px-3 py-2 text-right font-mono">
+                                {o.position?.status !== "CLOSED"
+                                  ? (o.position?.currentPrice != null ? `$${Number(o.position.currentPrice).toFixed(2)}` : "—")
+                                  : "—"}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono">
+                                {o.position?.status === "CLOSED"
+                                  ? (o.position?.exitPrice != null ? `$${Number(o.position.exitPrice).toFixed(2)}` : "—")
+                                  : "—"}
+                              </td>
                               <td className="px-3 py-2 text-right text-muted-foreground">{o.orderType}</td>
                               <td className="px-3 py-2 text-right font-mono">{o.sourceAlertId}</td>
                               <td className="px-3 py-2 text-right">
                                 <span className={o.alert?.optionType === "CALL" ? "text-emerald-400 font-bold" : o.alert?.optionType === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>
                                   {o.alert?.optionType ?? "—"}
                                 </span>
+                              </td>
+                              <td className={`px-3 py-2 text-right font-mono font-bold ${o.position?.pnlPct != null ? pnlColor(Number(o.position.pnlPct)) : "text-muted-foreground"}`}>
+                                {o.position?.pnlPct != null ? pnlDisplay(Number(o.position.pnlPct)) : "—"}
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <span className={o.position?.status === "CLOSED" ? "text-primary font-bold" : o.position?.status === "OPEN" ? "text-yellow-400 font-bold" : "text-muted-foreground"}>
+                                  {o.position?.status ?? "—"}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                {o.position?.outcome === "WIN" && <span className="text-emerald-400 font-bold">WIN</span>}
+                                {o.position?.outcome === "LOSS" && <span className="text-red-400 font-bold">LOSS</span>}
+                                {o.position?.outcome === "OPEN" && <span className="text-yellow-400 font-bold">OPEN</span>}
+                                {o.position?.outcome === "FLAT" && <span className="text-muted-foreground font-bold">FLAT</span>}
+                                {(!o.position || o.position?.outcome === "UNTRACKED") && <span className="text-muted-foreground">—</span>}
                               </td>
                             </tr>
                           ))}

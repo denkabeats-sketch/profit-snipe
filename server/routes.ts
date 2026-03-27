@@ -19,7 +19,7 @@ import {
 } from "@shared/scanner-filters";
 import { db } from "./db";
 import { lt, desc, inArray, and, eq, gt, sql } from "drizzle-orm";
-import { optionTrades, backtestPositions, users, type InsertTradeLog } from "@shared/schema";
+import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
@@ -442,45 +442,34 @@ type PaperOrder = {
   createdAt: string;
   sourceAlertId: number;
 };
-const paperOrdersByUser = new Map<number, PaperOrder[]>();
-const PAPER_ORDERS_FILE = "/tmp/profit-snipe-paper-orders.json";
-
-function loadPaperOrdersFromDisk() {
-  try {
-    if (!fs.existsSync(PAPER_ORDERS_FILE)) return;
-    const raw = JSON.parse(fs.readFileSync(PAPER_ORDERS_FILE, "utf8")) as Record<string, PaperOrder[]>;
-    for (const [k, arr] of Object.entries(raw ?? {})) {
-      const uid = Number(k);
-      if (!Number.isFinite(uid) || !Array.isArray(arr)) continue;
-      paperOrdersByUser.set(uid, arr);
-    }
-  } catch (e) {
-    console.warn("Failed loading paper orders cache:", String(e));
-  }
+async function recordPaperOrder(order: PaperOrder) {
+  await db.insert(brokerPaperOrders).values({
+    id: order.id,
+    userId: order.userId,
+    symbol: order.symbol,
+    side: order.side,
+    quantity: order.quantity,
+    orderType: order.orderType,
+    limitPrice: order.limitPrice != null ? String(order.limitPrice) : null,
+    status: order.status,
+    fillPrice: String(order.fillPrice),
+    sourceAlertId: order.sourceAlertId,
+  } as any);
 }
 
-function savePaperOrdersToDisk() {
-  try {
-    const out: Record<string, PaperOrder[]> = {};
-    for (const [uid, arr] of paperOrdersByUser.entries()) out[String(uid)] = arr;
-    fs.writeFileSync(PAPER_ORDERS_FILE, JSON.stringify(out));
-  } catch (e) {
-    console.warn("Failed saving paper orders cache:", String(e));
-  }
-}
-
-loadPaperOrdersFromDisk();
-
-function recordPaperOrder(order: PaperOrder) {
-  const arr = paperOrdersByUser.get(order.userId) ?? [];
-  arr.unshift(order);
-  paperOrdersByUser.set(order.userId, arr.slice(0, 500));
-  savePaperOrdersToDisk();
-}
-
-function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
+async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
   if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) return;
-  const fill = Number(alert.premium ?? 0);
+  let fill = Number(alert.premium ?? 0);
+  if (!Number.isFinite(fill) || fill <= 0) {
+    // Fallback to persisted alert premium so auto-paper doesn't skip fills
+    // when an upstream path omits or rounds premium unexpectedly.
+    const [row] = await db
+      .select({ premium: optionTrades.premium })
+      .from(optionTrades)
+      .where(eq(optionTrades.id, alert.id))
+      .limit(1);
+    fill = Number(row?.premium ?? 0);
+  }
   if (!Number.isFinite(fill) || fill <= 0) return;
   const autoPaper: PaperOrder = {
     id: crypto.randomBytes(12).toString("hex"),
@@ -495,7 +484,23 @@ function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premi
     createdAt: new Date().toISOString(),
     sourceAlertId: alert.id,
   };
-  recordPaperOrder(autoPaper);
+  await recordPaperOrder(autoPaper);
+}
+
+function toPaperOrder(row: any): PaperOrder {
+  return {
+    id: String(row.id),
+    userId: Number(row.userId),
+    symbol: String(row.symbol),
+    side: String(row.side) as "BUY" | "SELL",
+    quantity: Number(row.quantity),
+    orderType: String(row.orderType) as "MARKET" | "LIMIT",
+    limitPrice: row.limitPrice == null ? null : Number(row.limitPrice),
+    status: String(row.status) as "FILLED",
+    fillPrice: Number(row.fillPrice),
+    sourceAlertId: Number(row.sourceAlertId),
+    createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : new Date(0).toISOString(),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1882,7 +1887,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
           timestamp: new Date(barEnd),
         } as any);
         if (row) {
-          maybeAutoPaperOrderFromAlert({ id: row.id, symbol, premium: String(best.premium.toFixed(2)) });
+          await maybeAutoPaperOrderFromAlert({ id: row.id, symbol, premium: String(best.premium.toFixed(2)) });
           inserted.push({ symbol, optionType: isCall ? "CALL" : "PUT", barTime: barEnd });
         }
       } catch (e) {
@@ -1898,6 +1903,22 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
 // Route registration
 // ---------------------------------------------------------------------------
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS broker_paper_orders (
+      id text PRIMARY KEY,
+      user_id integer NOT NULL,
+      symbol text NOT NULL,
+      side text NOT NULL,
+      quantity integer NOT NULL,
+      order_type text NOT NULL,
+      limit_price numeric,
+      status text NOT NULL DEFAULT 'FILLED',
+      fill_price numeric NOT NULL,
+      source_alert_id integer NOT NULL,
+      created_at timestamp NOT NULL DEFAULT now()
+    )
+  `);
+
   app.use((req, res, next) => {
     if (!req.path.startsWith("/api")) return next();
     if (req.path.startsWith("/api/auth")) return next();
@@ -2213,16 +2234,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       sourceAlertId,
     };
 
-    recordPaperOrder(paperOrder);
+    await recordPaperOrder(paperOrder);
     res.status(201).json({ mode: "paper", order: paperOrder, alert });
   });
 
   app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
-    const own = paperOrdersByUser.get(userId) ?? [];
-    const system = paperOrdersByUser.get(0) ?? [];
-    const orders = [...own, ...system].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const rows = await db
+      .select()
+      .from(brokerPaperOrders)
+      .where(inArray(brokerPaperOrders.userId, [userId, 0]))
+      .orderBy(desc(brokerPaperOrders.createdAt))
+      .limit(500);
+    const orders: PaperOrder[] = rows.map(toPaperOrder);
     const ids = Array.from(new Set(orders.map(o => o.sourceAlertId))).filter((n) => Number.isFinite(n) && n > 0);
     const alerts = ids.length > 0
       ? await db.select({
@@ -2235,17 +2260,55 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           timestamp: optionTrades.timestamp,
         }).from(optionTrades).where(inArray(optionTrades.id, ids))
       : [];
+    const linkedPositions = ids.length > 0
+      ? await db.select({
+          alertId: backtestPositions.alertId,
+          status: backtestPositions.status,
+          pnlPct: backtestPositions.pnlPct,
+          exitReason: backtestPositions.exitReason,
+          exitPrice: backtestPositions.exitPrice,
+          currentPrice: backtestPositions.currentPrice,
+        }).from(backtestPositions).where(inArray(backtestPositions.alertId, ids))
+      : [];
     const alertById = new Map(alerts.map((a) => [a.id, a]));
-    const linked = orders.map((o) => ({ ...o, alert: alertById.get(o.sourceAlertId) ?? null }));
+    const posByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
+    const linked = orders.map((o) => {
+      const pos = posByAlertId.get(o.sourceAlertId) ?? null;
+      const pnlPct = pos?.pnlPct != null ? Number(pos.pnlPct) : null;
+      const outcome =
+        !pos ? "UNTRACKED"
+        : String(pos.status) === "OPEN" ? "OPEN"
+        : (pnlPct ?? 0) > 0 ? "WIN"
+        : (pnlPct ?? 0) < 0 ? "LOSS"
+        : "FLAT";
+      return {
+        ...o,
+        alert: alertById.get(o.sourceAlertId) ?? null,
+        position: pos ? {
+          status: String(pos.status),
+          pnlPct,
+          exitReason: pos.exitReason ? String(pos.exitReason) : null,
+          exitPrice: pos.exitPrice != null ? Number(pos.exitPrice) : null,
+          currentPrice: pos.currentPrice != null ? Number(pos.currentPrice) : null,
+          outcome,
+        } : null,
+      };
+    });
     res.json({ mode: "paper", total: linked.length, orders: linked });
   });
 
-  app.get("/api/broker/orders/by-alert/:alertId", (req, res) => {
+  app.get("/api/broker/orders/by-alert/:alertId", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
     const alertId = Number(req.params.alertId);
     if (!Number.isFinite(alertId) || alertId <= 0) return res.status(400).json({ message: "Invalid alertId" });
-    const orders = (paperOrdersByUser.get(userId) ?? []).filter((o) => o.sourceAlertId === alertId);
+    const rows = await db
+      .select()
+      .from(brokerPaperOrders)
+      .where(and(inArray(brokerPaperOrders.userId, [userId, 0]), eq(brokerPaperOrders.sourceAlertId, alertId)))
+      .orderBy(desc(brokerPaperOrders.createdAt))
+      .limit(500);
+    const orders: PaperOrder[] = rows.map(toPaperOrder);
     res.json({ mode: "paper", alertId, total: orders.length, orders });
   });
 
@@ -2684,7 +2747,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           : 1.0;
 
         const entryPremium = entryPremiumNumber.toFixed(2);
-        maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
+        await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
 
         // Fire-and-forget: log the alert + pricing context to Google Sheets so you
         // have a permanent external record of every live signal.
@@ -3486,7 +3549,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         openingLow: "100.00",
         timestamp: now,
       } as any);
-      maybeAutoPaperOrderFromAlert({ id: (inserted as any).id, symbol, premium: entryPremium });
+      await maybeAutoPaperOrderFromAlert({ id: (inserted as any).id, symbol, premium: entryPremium });
 
       // Log to Sheets (if configured)
       await appendTradeToSheet([

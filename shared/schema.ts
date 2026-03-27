@@ -99,3 +99,18 @@ export const backtestPositions = pgTable("backtest_positions", {
 export const insertBacktestPositionSchema = createInsertSchema(backtestPositions).omit({ id: true, entryTime: true });
 export type BacktestPosition = typeof backtestPositions.$inferSelect;
 export type InsertBacktestPosition = z.infer<typeof insertBacktestPositionSchema>;
+
+// Broker paper-order ledger (persistent simulated fills linked to alert rows)
+export const brokerPaperOrders = pgTable("broker_paper_orders", {
+  id: text("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  symbol: text("symbol").notNull(),
+  side: text("side").notNull(),                 // BUY | SELL
+  quantity: integer("quantity").notNull(),
+  orderType: text("order_type").notNull(),      // MARKET | LIMIT
+  limitPrice: numeric("limit_price"),
+  status: text("status").notNull().default("FILLED"),
+  fillPrice: numeric("fill_price").notNull(),
+  sourceAlertId: integer("source_alert_id").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
