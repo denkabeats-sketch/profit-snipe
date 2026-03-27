@@ -1894,20 +1894,43 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       code,
       redirect_uri: redirectUri,
     });
-    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-    const resp = await fetch(SCHWAB_TOKEN_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${basic}`,
-        "Content-Type": "application/x-www-form-urlencoded",
+    const enc = (v: string) => encodeURIComponent(v);
+    const basicRaw = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const basicEncoded = Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString("base64");
+    const attempts: Array<{ name: string; headers: Record<string, string>; body: string }> = [
+      {
+        name: "basic-raw",
+        headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
       },
-      body: body.toString(),
-    });
-    if (!resp.ok) {
+      {
+        name: "basic-urlencoded-creds",
+        headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      },
+      {
+        name: "client-creds-in-body",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}`,
+      },
+    ];
+
+    let json: any = null;
+    let lastErr = "";
+    for (const a of attempts) {
+      const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+      if (resp.ok) {
+        json = await resp.json() as any;
+        break;
+      }
       const text = await resp.text().catch(() => "");
-      throw new Error(`Schwab token exchange failed (${resp.status}): ${text.slice(0, 300)}`);
+      lastErr = `${a.name}:${resp.status}:${text.slice(0, 220)}`;
     }
-    const json = await resp.json() as any;
+    if (!json) {
+      throw new Error(
+        `Schwab token exchange failed (${lastErr}) | redirect_uri=${redirectUri} | client_id_len=${clientId.length}`,
+      );
+    }
     const accessToken = String(json?.access_token ?? "");
     const refreshToken = String(json?.refresh_token ?? "");
     const expiresInSec = Number(json?.expires_in ?? 1800);
@@ -1928,20 +1951,38 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       grant_type: "refresh_token",
       refresh_token: old.refreshToken,
     });
-    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-    const resp = await fetch(SCHWAB_TOKEN_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${basic}`,
-        "Content-Type": "application/x-www-form-urlencoded",
+    const enc = (v: string) => encodeURIComponent(v);
+    const basicRaw = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const basicEncoded = Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString("base64");
+    const attempts: Array<{ name: string; headers: Record<string, string>; body: string }> = [
+      {
+        name: "basic-raw",
+        headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
       },
-      body: body.toString(),
-    });
-    if (!resp.ok) {
+      {
+        name: "basic-urlencoded-creds",
+        headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      },
+      {
+        name: "client-creds-in-body",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}`,
+      },
+    ];
+    let json: any = null;
+    let lastErr = "";
+    for (const a of attempts) {
+      const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+      if (resp.ok) {
+        json = await resp.json() as any;
+        break;
+      }
       const text = await resp.text().catch(() => "");
-      throw new Error(`Schwab token refresh failed (${resp.status}): ${text.slice(0, 300)}`);
+      lastErr = `${a.name}:${resp.status}:${text.slice(0, 220)}`;
     }
-    const json = await resp.json() as any;
+    if (!json) throw new Error(`Schwab token refresh failed (${lastErr})`);
     const accessToken = String(json?.access_token ?? "");
     const refreshToken = String(json?.refresh_token ?? old.refreshToken);
     const expiresInSec = Number(json?.expires_in ?? 1800);
