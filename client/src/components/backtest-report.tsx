@@ -183,8 +183,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", "/api/broker/orders");
       return res.json();
     },
-    refetchInterval: open && tab === "live" && isAdmin ? 5000 : false,
-    enabled: open && tab === "live" && isAdmin,
+    refetchInterval: open && tab === "live" ? 5000 : false,
+    enabled: open && tab === "live",
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
 
@@ -807,7 +807,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   </div>
                 )}
 
-                {isAdmin && (
+                {
                   <div>
                     <div className="flex items-center justify-between mb-2 mt-4">
                       <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
@@ -862,7 +862,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       </table>
                     </div>
                   </div>
-                )}
+                }
                 <p className="text-[10px] text-muted-foreground/50 text-center">
                   Win = genuine positive P&L exit (target hit within 5 days). Max-Hold = position closed after 5 trading days without hitting target or stop. Loss = stop-out. Rates exclude max-hold closes.
                 </p>
