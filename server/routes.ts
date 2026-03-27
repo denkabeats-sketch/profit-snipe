@@ -2199,9 +2199,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
-    const email = (req.user as { email?: string }).email ?? "";
     const own = paperOrdersByUser.get(userId) ?? [];
-    const system = isAdminEmail(email) ? (paperOrdersByUser.get(0) ?? []) : [];
+    const system = paperOrdersByUser.get(0) ?? [];
     const orders = [...own, ...system].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     const ids = Array.from(new Set(orders.map(o => o.sourceAlertId))).filter((n) => Number.isFinite(n) && n > 0);
     const alerts = ids.length > 0
