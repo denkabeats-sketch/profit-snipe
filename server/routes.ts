@@ -2241,12 +2241,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
+    const includeAll = String(req.query?.all ?? "").toLowerCase() === "1" || String(req.query?.all ?? "").toLowerCase() === "true";
+    const rawLimit = Number(req.query?.limit ?? 2000);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(10000, Math.floor(rawLimit))) : 2000;
+    const whereClause = includeAll || BROKER_MODE === "paper"
+      ? undefined
+      : inArray(brokerPaperOrders.userId, [userId, 0]);
     const rows = await db
       .select()
       .from(brokerPaperOrders)
-      .where(inArray(brokerPaperOrders.userId, [userId, 0]))
+      .where(whereClause as any)
       .orderBy(desc(brokerPaperOrders.createdAt))
-      .limit(500);
+      .limit(limit);
     const orders: PaperOrder[] = rows.map(toPaperOrder);
     const ids = Array.from(new Set(orders.map(o => o.sourceAlertId))).filter((n) => Number.isFinite(n) && n > 0);
     const alerts = ids.length > 0

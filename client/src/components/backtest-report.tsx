@@ -188,7 +188,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
     queryKey: ["/api/broker/orders"],
     queryFn: async () => {
-      const res = await apiRequest("GET", "/api/broker/orders");
+      const res = await apiRequest("GET", "/api/broker/orders?all=1&limit=5000");
       return res.json();
     },
     refetchInterval: open && tab === "live" ? 3000 : false,
