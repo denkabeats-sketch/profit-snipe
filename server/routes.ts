@@ -3167,7 +3167,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/backtest/today", async (req, res) => {
     try {
       const date = selectedBacktestDate(req.query.date);
-      let positions = await storage.getBacktestPositionsByDate(date);
+      const dated = await storage.getBacktestPositionsByDate(date);
+      const openAllDates = await storage.getOpenBacktestPositions();
+      // Always include currently open positions even if they were opened on a prior date.
+      const byId = new Map<number, any>();
+      for (const p of dated) byId.set(Number(p.id), p);
+      for (const p of openAllDates) byId.set(Number(p.id), p);
+      let positions = Array.from(byId.values());
 
       // Defensive duplicate detection (non-destructive): report only.
       const openBySymbol = new Map<string, typeof positions>();
@@ -3207,7 +3213,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/backtest/today-summary", async (req, res) => {
     try {
       const date = selectedBacktestDate(req.query.date);
-      let positions = await storage.getBacktestPositionsByDate(date);
+      const dated = await storage.getBacktestPositionsByDate(date);
+      const openAllDates = await storage.getOpenBacktestPositions();
+      // Summary must include open positions globally so the UI mirrors "Open Positions".
+      const byId = new Map<number, any>();
+      for (const p of dated) byId.set(Number(p.id), p);
+      for (const p of openAllDates) byId.set(Number(p.id), p);
+      let positions = Array.from(byId.values());
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
