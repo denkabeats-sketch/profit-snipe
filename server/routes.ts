@@ -2945,28 +2945,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }, 10_000);
 
-  // Build OCC option ticker: O:AAPL250418C00150000 (date from expiry YYYY-MM-DD — no timezone shift)
+  // Build OCC option ticker: O:AAPL250418C00150000
   function buildOccTicker(symbol: string, strike: number, expiry: string, optionType: string): string {
-    const ym = String(expiry ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    let y: string;
-    let mo: string;
-    let day: string;
-    if (ym) {
-      y = ym[1].slice(-2);
-      mo = ym[2];
-      day = ym[3];
-    } else {
-      const d = new Date(`${expiry}T12:00:00Z`);
-      y = String(d.getUTCFullYear()).slice(-2);
-      mo = String(d.getUTCMonth() + 1).padStart(2, "0");
-      day = String(d.getUTCDate()).padStart(2, "0");
-    }
+    const d = new Date(expiry + "T12:00:00");
+    const y = String(d.getFullYear()).slice(-2);
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
     const cp = (optionType ?? "CALL").toUpperCase().startsWith("C") ? "C" : "P";
     const strStrike = String(Math.round(strike * 1000)).padStart(8, "0");
-    return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
+    return `O:${symbol}${y}${m}${day}${cp}${strStrike}`;
   }
 
-  // Polygon option snapshot: intraday quote when entitled; else day VWAP/close (common on delayed/starter plans).
+  // Fetch live option price from Polygon snapshot; returns null if unavailable.
+  // Uses quote/print first, then FMV. Explicitly avoids day-close fallback.
   async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
     if (!POLYGON_KEY) return null;
     const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
@@ -2992,14 +2983,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (Number.isFinite(ask) && ask > 0) return ask;
       if (Number.isFinite(bid) && bid > 0) return bid;
 
+      // FMV is still real-time Polygon output and better than stale day-close.
       const fmv = toQuoteNum(r.fmv);
       if (Number.isFinite(fmv) && fmv > 0) return fmv;
-
-      const day = r.day ?? {};
-      const dayVwap = toQuoteNum(day.vwap ?? day.vw);
-      if (Number.isFinite(dayVwap) && dayVwap > 0) return dayVwap;
-      const dayClose = toQuoteNum(day.close ?? day.c);
-      if (Number.isFinite(dayClose) && dayClose > 0) return dayClose;
     } catch {
       return null;
     }
