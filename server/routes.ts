@@ -2928,39 +2928,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return `O:${symbol}${y}${m}${day}${cp}${strStrike}`;
   }
 
-  // Fetch live option price from Polygon snapshot; returns null if unavailable.
-  // Uses quote/print first, then FMV. Explicitly avoids day-close fallback.
+  // Fetch strict live option price from Polygon; returns null if unavailable.
+  // Uses live quote/print only (mid -> last -> ask -> bid). No day-close fallback.
   async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
-    if (!POLYGON_KEY) return null;
-    const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
-    try {
-      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-      if (!res.ok) return null;
-      const json = await res.json() as any;
-      const raw = json.results;
-      if (raw == null) return null;
-      const r = Array.isArray(raw) ? raw[0] : raw;
-      if (!r) return null;
-
-      const bid = toQuoteNum(r.last_quote?.bid ?? r.last_quote?.bid_price ?? r.last_quote?.bp);
-      const ask = toQuoteNum(r.last_quote?.ask ?? r.last_quote?.ask_price ?? r.last_quote?.ap);
-      const last = toQuoteNum(r.last_trade?.price ?? r.last_trade?.p);
-      const mid =
-        Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0
-          ? (bid + ask) / 2
-          : NaN;
-
-      if (Number.isFinite(mid) && mid > 0) return mid;
-      if (Number.isFinite(last) && last > 0) return last;
-      if (Number.isFinite(ask) && ask > 0) return ask;
-      if (Number.isFinite(bid) && bid > 0) return bid;
-
-      // FMV is still real-time Polygon output and better than stale day-close.
-      const fmv = toQuoteNum(r.fmv);
-      if (Number.isFinite(fmv) && fmv > 0) return fmv;
-    } catch {
-      return null;
-    }
+    const q = await fetchLiveOptionQuote(underlying, optionContract);
+    if (!q) return null;
+    const bid = Number(q.bid ?? NaN);
+    const ask = Number(q.ask ?? NaN);
+    const last = Number(q.last ?? NaN);
+    const mid =
+      Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0
+        ? (bid + ask) / 2
+        : NaN;
+    if (Number.isFinite(mid) && mid > 0) return mid;
+    if (Number.isFinite(last) && last > 0) return last;
+    if (Number.isFinite(ask) && ask > 0) return ask;
+    if (Number.isFinite(bid) && bid > 0) return bid;
     return null;
   }
 
