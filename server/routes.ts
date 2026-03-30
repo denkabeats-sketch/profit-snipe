@@ -2929,21 +2929,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }
 
   // Fetch strict live option price from Polygon; returns null if unavailable.
-  // Uses quote midpoint first, then last trade. No daily-close fallback.
+  // Uses live quote/print only (mid -> last -> ask -> bid). No day-close fallback.
   async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
-    if (!POLYGON_KEY) return null;
-    const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
-    try {
-      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-      if (!res.ok) return null;
-      const json = await res.json() as any;
-      const raw = json.results;
-      if (raw == null) return null;
-      const r = Array.isArray(raw) ? raw[0] : raw;
-      if (!r) return null;
-      const price = pickDebitPremium(r);
-      return price > 0 ? price : null;
-    } catch { /* ignore */ }
+    const q = await fetchLiveOptionQuote(underlying, optionContract);
+    if (!q) return null;
+    const bid = Number(q.bid ?? NaN);
+    const ask = Number(q.ask ?? NaN);
+    const last = Number(q.last ?? NaN);
+    const mid =
+      Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0
+        ? (bid + ask) / 2
+        : NaN;
+    if (Number.isFinite(mid) && mid > 0) return mid;
+    if (Number.isFinite(last) && last > 0) return last;
+    if (Number.isFinite(ask) && ask > 0) return ask;
+    if (Number.isFinite(bid) && bid > 0) return bid;
     return null;
   }
 
