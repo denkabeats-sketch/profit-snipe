@@ -914,6 +914,31 @@ function pickDebitPremium(snapshotRow: any): number {
   return pickLiveOptionPremium(snapshotRow);
 }
 
+/**
+ * Mark for repricing one contract from Polygon snapshot.
+ * When NBBO/last exist, keep full pickDebitPremium behavior. When they do not (common on
+ * delayed tiers), prefer day VWAP/close before FMV so marks match what the API actually returns.
+ * Scanner chain still uses pickDebitPremium only — this is repricing-only.
+ */
+function pickOptionSnapshotMark(snapshotRow: any): number {
+  const q = snapshotRow?.last_quote ?? {};
+  const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
+  const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
+  const last = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
+  const hasNbbo = (Number.isFinite(bid) && bid > 0) || (Number.isFinite(ask) && ask > 0);
+  const hasLast = Number.isFinite(last) && last > 0;
+  if (hasNbbo || hasLast) return pickDebitPremium(snapshotRow);
+
+  const day = snapshotRow?.day ?? {};
+  const dayVwap = toQuoteNum(day.vwap ?? day.vw);
+  if (Number.isFinite(dayVwap) && dayVwap > 0) return dayVwap;
+  const fromDay = pickLiveOptionPremium(snapshotRow);
+  if (fromDay > 0) return fromDay;
+  const fmv = toQuoteNum(snapshotRow?.fmv);
+  if (Number.isFinite(fmv) && fmv > 0) return fmv;
+  return 0;
+}
+
 async function fetchPolygonOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -2917,19 +2942,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }, 10_000);
 
-  // Build OCC option ticker: O:AAPL250418C00150000
+  // Build OCC ticker from expiry YYYY-MM-DD (literal date — avoids TZ shifting the contract code).
   function buildOccTicker(symbol: string, strike: number, expiry: string, optionType: string): string {
-    const d = new Date(expiry + "T12:00:00");
-    const y = String(d.getFullYear()).slice(-2);
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
+    const ym = String(expiry ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    let y: string;
+    let mo: string;
+    let day: string;
+    if (ym) {
+      y = ym[1].slice(-2);
+      mo = ym[2];
+      day = ym[3];
+    } else {
+      const d = new Date(`${expiry}T12:00:00Z`);
+      y = String(d.getUTCFullYear()).slice(-2);
+      mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+      day = String(d.getUTCDate()).padStart(2, "0");
+    }
     const cp = (optionType ?? "CALL").toUpperCase().startsWith("C") ? "C" : "P";
     const strStrike = String(Math.round(strike * 1000)).padStart(8, "0");
-    return `O:${symbol}${y}${m}${day}${cp}${strStrike}`;
+    return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
   }
 
-  // Fetch strict live option price from Polygon; returns null if unavailable.
-  // Uses quote midpoint first, then last trade. No daily-close fallback.
+  // Single-contract snapshot mark for repricing / live option fetch (does not change chain scan).
   async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
     if (!POLYGON_KEY) return null;
     const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
@@ -2941,7 +2975,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (raw == null) return null;
       const r = Array.isArray(raw) ? raw[0] : raw;
       if (!r) return null;
-      const price = pickDebitPremium(r);
+      const price = pickOptionSnapshotMark(r);
       return price > 0 ? price : null;
     } catch { /* ignore */ }
     return null;
