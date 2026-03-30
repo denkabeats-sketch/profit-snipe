@@ -2371,13 +2371,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       : [];
     const linkedPositions = ids.length > 0
       ? await db.select({
-          id: backtestPositions.id,
           alertId: backtestPositions.alertId,
-          symbol: backtestPositions.symbol,
-          strikePrice: backtestPositions.strikePrice,
-          expirationDate: backtestPositions.expirationDate,
-          optionType: backtestPositions.optionType,
-          entryPrice: backtestPositions.entryPrice,
           status: backtestPositions.status,
           pnlPct: backtestPositions.pnlPct,
           exitReason: backtestPositions.exitReason,
@@ -2386,29 +2380,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }).from(backtestPositions).where(inArray(backtestPositions.alertId, ids))
       : [];
     const alertById = new Map(alerts.map((a) => [a.id, a]));
-    const repricedPositions = await Promise.all(
-      linkedPositions.map(async (p: any) => {
-        if (String(p.status) !== "OPEN") return p;
-        if (!p?.strikePrice || !p?.expirationDate || !p?.entryPrice || !p?.symbol) return p;
-        try {
-          const rp = await repriceOptionPositionAsync({
-            entryPrice: String(p.entryPrice),
-            strikePrice: String(p.strikePrice),
-            expirationDate: String(p.expirationDate),
-            optionType: String(p.optionType ?? ""),
-            symbol: String(p.symbol ?? ""),
-          });
-          return {
-            ...p,
-            currentPrice: Number(rp.currentPremium.toFixed(2)),
-            pnlPct: Number(rp.pnlPct.toFixed(2)),
-          };
-        } catch {
-          return p;
-        }
-      }),
-    );
-    const posByAlertId = new Map(repricedPositions.map((p) => [Number(p.alertId), p]));
+    const posByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
     const linked = orders.map((o) => {
       const pos = posByAlertId.get(o.sourceAlertId) ?? null;
       const pnlPct = pos?.pnlPct != null ? Number(pos.pnlPct) : null;
