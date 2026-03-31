@@ -4,7 +4,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { TrendingUp, TrendingDown, Clock, CheckCircle, BarChart2, Play, Loader2, History, Trash2 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
 import type { BacktestPosition } from "@shared/schema";
-import { VolumeChart } from "@/components/volume-chart";
 import { useToast } from "@/hooks/use-toast";
 
 interface Props {
@@ -147,7 +146,7 @@ function etDateOffset(daysOffset: number): string {
 }
 
 export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = false }: Props) {
-  const [tab, setTab] = useState<"live" | "polygon">("live");
+  const [tab, setTab] = useState<"live" | "schwab" | "polygon">("live");
   const [selectedDate, setSelectedDate] = useState<string>(etDateOffset(0));
   const { toast } = useToast();
   const [pollingHistorical, setPollingHistorical] = useState(false);
@@ -178,21 +177,14 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     enabled: open && tab === "live",
   });
 
-  // Live option trades (for Volume Distribution in backtest)
-  const { data: trades = [] } = useQuery<any[]>({
-    queryKey: ["/api/trades"],
-    refetchInterval: open && tab === "live" ? 3000 : false,
-    enabled: open && tab === "live",
-  });
-
   const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
     queryKey: ["/api/broker/orders"],
     queryFn: async () => {
       const res = await apiRequest("GET", "/api/broker/orders?all=1&limit=5000");
       return res.json();
     },
-    refetchInterval: open && tab === "live" ? 3000 : false,
-    enabled: open && tab === "live",
+    refetchInterval: open && (tab === "live" || tab === "schwab") ? 3000 : false,
+    enabled: open && (tab === "live" || tab === "schwab"),
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
 
@@ -503,6 +495,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               >
                 3-Month Polygon (All)
               </button>
+              <button
+                data-testid="tab-schwab-trades"
+                onClick={() => setTab("schwab")}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "schwab" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              >
+                Schwab Trades
+              </button>
             </div>
             {tab === "live" && (
               <div className="flex items-center gap-2 p-1 bg-card rounded-lg border border-border">
@@ -569,9 +568,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     {backfillMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
                     Backfill
                   </button>
-                </div>
-                <div className="border-t border-border/50 pt-6">
-                  <VolumeChart trades={trades} />
                 </div>
               </div>
             ) : (
@@ -752,10 +748,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   );
                 })}
 
-                <div className="mt-6 pt-6 border-t border-border/50">
-                  <VolumeChart trades={trades} />
-                </div>
-
                 {allToday.length > 0 && (
                   <div>
                     <div className="flex items-center justify-between mb-2 mt-4">
@@ -828,98 +820,100 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   </div>
                 )}
 
-                {
-                  <div>
-                    <div className="flex items-center justify-between mb-2 mt-4">
-                      <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
-                        <BarChart2 className="w-4 h-4" /> Broker Paper Orders
-                      </h3>
-                      <span className="text-[10px] text-muted-foreground/60">
-                        {brokerOrders.length} linked simulated orders
-                      </span>
-                    </div>
-                    <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[1380px] text-xs">
-                        <thead className="bg-card/80 text-muted-foreground">
-                          <tr>
-                            <th className="text-left px-3 py-2">Time (ET)</th>
-                            <th className="text-left px-3 py-2">Symbol</th>
-                            <th className="text-left px-3 py-2">Side</th>
-                            <th className="text-right px-3 py-2">Qty</th>
-                            <th className="text-right px-3 py-2">Entry</th>
-                            <th className="text-right px-3 py-2">Current</th>
-                            <th className="text-right px-3 py-2">Exit</th>
-                            <th className="text-right px-3 py-2">Type</th>
-                            <th className="text-right px-3 py-2">Alert ID</th>
-                            <th className="text-right px-3 py-2">Alert Dir</th>
-                            <th className="text-right px-3 py-2">P&L%</th>
-                            <th className="text-right px-3 py-2">Status</th>
-                            <th className="text-right px-3 py-2">Outcome</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {brokerOrders.length === 0 ? (
-                            <tr>
-                              <td colSpan={13} className="px-3 py-3 text-center text-muted-foreground">
-                                No simulated broker orders yet.
-                              </td>
-                            </tr>
-                          ) : brokerOrders.map((o) => (
-                            <tr key={o.id} className="border-t border-border/40 hover:bg-card/40">
-                              <td className="px-3 py-2 font-mono text-muted-foreground">{formatTimeET(o.createdAt)}</td>
-                              <td className="px-3 py-2 font-display font-bold text-white">{o.symbol}</td>
-                              <td className="px-3 py-2">
-                                <span className={o.side === "BUY" ? "text-emerald-400 font-bold" : "text-red-400 font-bold"}>
-                                  {o.side}
-                                </span>
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
-                              <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>
-                              <td className="px-3 py-2 text-right font-mono">
-                                {o.position?.status !== "CLOSED"
-                                  ? (o.position?.currentPrice != null ? `$${Number(o.position.currentPrice).toFixed(2)}` : "—")
-                                  : "—"}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono">
-                                {o.position?.status === "CLOSED"
-                                  ? (o.position?.exitPrice != null ? `$${Number(o.position.exitPrice).toFixed(2)}` : "—")
-                                  : "—"}
-                              </td>
-                              <td className="px-3 py-2 text-right text-muted-foreground">{o.orderType}</td>
-                              <td className="px-3 py-2 text-right font-mono">{o.sourceAlertId}</td>
-                              <td className="px-3 py-2 text-right">
-                                <span className={o.alert?.optionType === "CALL" ? "text-emerald-400 font-bold" : o.alert?.optionType === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>
-                                  {o.alert?.optionType ?? "—"}
-                                </span>
-                              </td>
-                              <td className={`px-3 py-2 text-right font-mono font-bold ${o.position?.pnlPct != null ? pnlColor(Number(o.position.pnlPct)) : "text-muted-foreground"}`}>
-                                {o.position?.pnlPct != null ? pnlDisplay(Number(o.position.pnlPct)) : "—"}
-                              </td>
-                              <td className="px-3 py-2 text-right">
-                                <span className={o.position?.status === "CLOSED" ? "text-primary font-bold" : o.position?.status === "OPEN" ? "text-yellow-400 font-bold" : "text-muted-foreground"}>
-                                  {o.position?.status ?? "—"}
-                                </span>
-                              </td>
-                              <td className="px-3 py-2 text-right">
-                                {o.position?.outcome === "WIN" && <span className="text-emerald-400 font-bold">WIN</span>}
-                                {o.position?.outcome === "LOSS" && <span className="text-red-400 font-bold">LOSS</span>}
-                                {o.position?.outcome === "OPEN" && <span className="text-yellow-400 font-bold">OPEN</span>}
-                                {o.position?.outcome === "FLAT" && <span className="text-muted-foreground font-bold">FLAT</span>}
-                                {(!o.position || o.position?.outcome === "UNTRACKED") && <span className="text-muted-foreground">—</span>}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                }
                 <p className="text-[10px] text-muted-foreground/50 text-center">
                   Unified run tracking: positions remain open until profit target, stop-loss, or manual reset. No fixed 5-day auto-close window.
                 </p>
               </div>
             )}
           </>
+        )}
+
+        {/* ── SCHWAB TRADES TAB ───────────────────────────────────────────── */}
+        {tab === "schwab" && (
+          <div className="mt-6 flex flex-col gap-4">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
+                <BarChart2 className="w-4 h-4" /> Schwab Paper Trades
+              </h3>
+              <span className="text-[10px] text-muted-foreground/60">
+                {brokerOrders.length} linked simulated orders
+              </span>
+            </div>
+            <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
+              <table className="w-full min-w-[1380px] text-xs">
+                <thead className="bg-card/80 text-muted-foreground">
+                  <tr>
+                    <th className="text-left px-3 py-2">Time (ET)</th>
+                    <th className="text-left px-3 py-2">Symbol</th>
+                    <th className="text-left px-3 py-2">Side</th>
+                    <th className="text-right px-3 py-2">Qty</th>
+                    <th className="text-right px-3 py-2">Entry</th>
+                    <th className="text-right px-3 py-2">Current</th>
+                    <th className="text-right px-3 py-2">Exit</th>
+                    <th className="text-right px-3 py-2">Type</th>
+                    <th className="text-right px-3 py-2">Alert ID</th>
+                    <th className="text-right px-3 py-2">Alert Dir</th>
+                    <th className="text-right px-3 py-2">P&L%</th>
+                    <th className="text-right px-3 py-2">Status</th>
+                    <th className="text-right px-3 py-2">Outcome</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {brokerOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={13} className="px-3 py-3 text-center text-muted-foreground">
+                        No simulated broker orders yet.
+                      </td>
+                    </tr>
+                  ) : brokerOrders.map((o) => (
+                    <tr key={o.id} className="border-t border-border/40 hover:bg-card/40">
+                      <td className="px-3 py-2 font-mono text-muted-foreground">{formatTimeET(o.createdAt)}</td>
+                      <td className="px-3 py-2 font-display font-bold text-white">{o.symbol}</td>
+                      <td className="px-3 py-2">
+                        <span className={o.side === "BUY" ? "text-emerald-400 font-bold" : "text-red-400 font-bold"}>
+                          {o.side}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
+                      <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-mono">
+                        {o.position?.status !== "CLOSED"
+                          ? (o.position?.currentPrice != null ? `$${Number(o.position.currentPrice).toFixed(2)}` : "—")
+                          : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono">
+                        {o.position?.status === "CLOSED"
+                          ? (o.position?.exitPrice != null ? `$${Number(o.position.exitPrice).toFixed(2)}` : "—")
+                          : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">{o.orderType}</td>
+                      <td className="px-3 py-2 text-right font-mono">{o.sourceAlertId}</td>
+                      <td className="px-3 py-2 text-right">
+                        <span className={o.alert?.optionType === "CALL" ? "text-emerald-400 font-bold" : o.alert?.optionType === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>
+                          {o.alert?.optionType ?? "—"}
+                        </span>
+                      </td>
+                      <td className={`px-3 py-2 text-right font-mono font-bold ${o.position?.pnlPct != null ? pnlColor(Number(o.position.pnlPct)) : "text-muted-foreground"}`}>
+                        {o.position?.pnlPct != null ? pnlDisplay(Number(o.position.pnlPct)) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <span className={o.position?.status === "CLOSED" ? "text-primary font-bold" : o.position?.status === "OPEN" ? "text-yellow-400 font-bold" : "text-muted-foreground"}>
+                          {o.position?.status ?? "—"}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        {o.position?.outcome === "WIN" && <span className="text-emerald-400 font-bold">WIN</span>}
+                        {o.position?.outcome === "LOSS" && <span className="text-red-400 font-bold">LOSS</span>}
+                        {o.position?.outcome === "OPEN" && <span className="text-yellow-400 font-bold">OPEN</span>}
+                        {o.position?.outcome === "FLAT" && <span className="text-muted-foreground font-bold">FLAT</span>}
+                        {(!o.position || o.position?.outcome === "UNTRACKED") && <span className="text-muted-foreground">—</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         )}
 
         {/* ── POLYGON TAB (ALL SYMBOLS) ─────────────────────────────────────── */}
