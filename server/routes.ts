@@ -553,6 +553,20 @@ function toPaperOrder(row: any): PaperOrder {
   };
 }
 
+function openPositionKey(p: {
+  symbol?: string | null;
+  optionType?: string | null;
+  strikePrice?: string | null;
+  expirationDate?: string | null;
+}): string {
+  return [
+    String(p.symbol ?? "").toUpperCase().trim(),
+    String(p.optionType ?? "").toUpperCase().trim(),
+    String(p.strikePrice ?? "").trim(),
+    String(p.expirationDate ?? "").trim(),
+  ].join("|");
+}
+
 async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: string; alerts: number; existing: number; created: number; missingAfter: number }> {
   const alerts = await db
     .select({
@@ -2912,28 +2926,42 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           inserted.id,                  // J: alertId (backtestPositions.alertId)
         ]);
 
-        await storage.insertBacktestPosition({
-          alertId: inserted.id,
-          symbol: trade.symbol,
-          direction,
-          strategy: "SINGLE",
-          strikePrice: trade.strikePrice,
-          optionIV: trade.impliedVolatility,
-          expirationDate: trade.expirationDate,
-          optionType: trade.optionType,
-          stockEntryPrice: String(realStockNow),  // real stock price at alert time
-          entryPrice: entryPremium,               // option premium from live quote / alert
-          currentPrice: entryPremium,
-          exitPrice: null,
-          exitTime: null,
-          exitReason: null,
-          pnlPct: "0",
-          status: "OPEN",
-          tradeDate: todayET(),
-        });
-        console.log(
-          `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
-        );
+        const existingOpenSameContract = await db.select({ id: backtestPositions.id })
+          .from(backtestPositions)
+          .where(and(
+            eq(backtestPositions.status, "OPEN"),
+            eq(backtestPositions.symbol, trade.symbol),
+            eq(backtestPositions.optionType, trade.optionType),
+            eq(backtestPositions.strikePrice, trade.strikePrice),
+            eq(backtestPositions.expirationDate, trade.expirationDate),
+          ))
+          .limit(1);
+        if (existingOpenSameContract.length > 0) {
+          console.warn(`↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice} ${trade.expirationDate}`);
+        } else {
+          await storage.insertBacktestPosition({
+            alertId: inserted.id,
+            symbol: trade.symbol,
+            direction,
+            strategy: "SINGLE",
+            strikePrice: trade.strikePrice,
+            optionIV: trade.impliedVolatility,
+            expirationDate: trade.expirationDate,
+            optionType: trade.optionType,
+            stockEntryPrice: String(realStockNow),  // real stock price at alert time
+            entryPrice: entryPremium,               // option premium from live quote / alert
+            currentPrice: entryPremium,
+            exitPrice: null,
+            exitTime: null,
+            exitReason: null,
+            pnlPct: "0",
+            status: "OPEN",
+            tradeDate: todayET(),
+          });
+          console.log(
+            `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
+          );
+        }
       }
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
@@ -3070,17 +3098,38 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) return;
 
-      // Detect legacy duplicate opens (non-destructive): keep data intact.
-      // We only prevent future duplicates via lock + unique index.
-      const bySymbol = new Map<string, typeof open>();
+      // Active dedupe for OPEN rows: keep newest row per exact contract key.
+      const byContract = new Map<string, typeof open>();
       for (const p of open) {
-        if (!bySymbol.has(p.symbol)) bySymbol.set(p.symbol, []);
-        bySymbol.get(p.symbol)!.push(p);
+        const k = openPositionKey(p as any);
+        if (!byContract.has(k)) byContract.set(k, []);
+        byContract.get(k)!.push(p);
       }
-      for (const [symbol, positions] of bySymbol.entries()) {
+      const nowForDedupe = new Date();
+      for (const [k, positions] of byContract.entries()) {
         if (positions.length <= 1) continue;
-        console.warn(`⚠️ Duplicate OPEN positions detected for ${symbol}: ${positions.length}. Existing rows left unchanged.`);
+        const sorted = [...positions].sort((a, b) => {
+          const ta = new Date((a.entryTime as any) ?? 0).getTime();
+          const tb = new Date((b.entryTime as any) ?? 0).getTime();
+          return tb - ta;
+        });
+        const keep = sorted[0];
+        const closeDupes = sorted.slice(1);
+        console.warn(`⚠️ Duplicate OPEN contract ${k}: ${positions.length}. Keeping id=${keep.id}, closing ${closeDupes.length} duplicates.`);
+        for (const dup of closeDupes) {
+          delete peakPnlByPosId[dup.id];
+          await storage.updateBacktestPosition(dup.id, {
+            currentPrice: String(dup.entryPrice ?? "0.00"),
+            exitPrice: String(dup.entryPrice ?? "0.00"),
+            exitTime: nowForDedupe,
+            exitReason: "VOID",
+            pnlPct: "0.00",
+            status: "CLOSED",
+          });
+        }
       }
+      open = await storage.getOpenBacktestPositions();
+      if (open.length === 0) return;
 
       const now = new Date();
       const etToday = todayET();
@@ -3808,25 +3857,37 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       ]);
 
       // Insert simple backtest position so Backtest → Today's Live sees it
-      await storage.insertBacktestPosition({
-        alertId: (inserted as any).id,
-        symbol,
-        direction: "LONG",
-        strategy: "SINGLE",
-        strikePrice: strike,
-        optionIV: "0.30",
-        expirationDate: expiration,
-        optionType,
-        stockEntryPrice: "100.00",
-        entryPrice: entryPremium,
-        currentPrice: entryPremium,
-        exitPrice: null,
-        exitTime: null,
-        exitReason: null,
-        pnlPct: "0",
-        status: "OPEN",
-        tradeDate: todayET(),
-      } as any);
+      const existsOpen = await db.select({ id: backtestPositions.id })
+        .from(backtestPositions)
+        .where(and(
+          eq(backtestPositions.status, "OPEN"),
+          eq(backtestPositions.symbol, symbol),
+          eq(backtestPositions.optionType, optionType),
+          eq(backtestPositions.strikePrice, strike),
+          eq(backtestPositions.expirationDate, expiration),
+        ))
+        .limit(1);
+      if (existsOpen.length === 0) {
+        await storage.insertBacktestPosition({
+          alertId: (inserted as any).id,
+          symbol,
+          direction: "LONG",
+          strategy: "SINGLE",
+          strikePrice: strike,
+          optionIV: "0.30",
+          expirationDate: expiration,
+          optionType,
+          stockEntryPrice: "100.00",
+          entryPrice: entryPremium,
+          currentPrice: entryPremium,
+          exitPrice: null,
+          exitTime: null,
+          exitReason: null,
+          pnlPct: "0",
+          status: "OPEN",
+          tradeDate: todayET(),
+        } as any);
+      }
 
       res.json({ ok: true });
     } catch (err) {
