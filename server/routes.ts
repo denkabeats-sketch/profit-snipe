@@ -3204,8 +3204,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             currentPrice: "0.00",
             exitPrice: "0.00",
             exitTime: now,
-            exitReason: "STOP_LOSS",
-            pnlPct: "-100.00",
+            exitReason: "EXPIRED",
+            pnlPct: "0.00",
             status: "CLOSED",
           });
           await recordPaperCloseFromPosition({
