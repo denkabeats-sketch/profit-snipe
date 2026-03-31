@@ -954,21 +954,12 @@ function pickOptionSnapshotMark(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
   const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
   const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
-  const last = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
   const hasNbbo = (Number.isFinite(bid) && bid > 0) || (Number.isFinite(ask) && ask > 0);
-  const hasLast = Number.isFinite(last) && last > 0;
-  if (hasNbbo || hasLast) {
+  if (hasNbbo) {
     const px = pickExitPremium(snapshotRow);
     if (px > 0) return px;
   }
-
-  const day = snapshotRow?.day ?? {};
-  const dayVwap = toQuoteNum(day.vwap ?? day.vw);
-  if (Number.isFinite(dayVwap) && dayVwap > 0) return dayVwap;
-  const fromDay = pickLiveOptionPremium(snapshotRow);
-  if (fromDay > 0) return fromDay;
-  const fmv = toQuoteNum(snapshotRow?.fmv);
-  if (Number.isFinite(fmv) && fmv > 0) return fmv;
+  // No live quote => no mark. Prevents non-tradable day/fmv fallback from faking tracker moves.
   return 0;
 }
 
