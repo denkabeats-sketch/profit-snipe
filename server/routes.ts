@@ -416,6 +416,8 @@ const FLOW_IMBALANCE_MIN = 1.1; // require side notional ≥ 1.1× opposite side
 const SCHWAB_AUTH_BASE = "https://api.schwabapi.com/v1/oauth/authorize";
 const SCHWAB_TOKEN_URL = "https://api.schwabapi.com/v1/oauth/token";
 const SCHWAB_API_BASE = "https://api.schwabapi.com/trader/v1";
+/** Market Data is a separate path on api.schwabapi.com (not under /trader/v1). */
+const SCHWAB_MARKETDATA_BASE = "https://api.schwabapi.com";
 
 type SchwabTokenSet = {
   accessToken: string;
@@ -1016,8 +1018,7 @@ function pickExitPremium(snapshotRow: any): number {
 
 /**
  * Mark for repricing one contract from Polygon snapshot.
- * For exits, use mid/bid only (never ask). When NBBO is unavailable (common on
- * delayed tiers), prefer day VWAP/close before FMV so marks still move with real snapshots.
+ * For exits: mid/bid from NBBO, else last trade if present (real print — not day close).
  */
 function pickOptionSnapshotMark(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
@@ -1028,7 +1029,8 @@ function pickOptionSnapshotMark(snapshotRow: any): number {
     const px = pickExitPremium(snapshotRow);
     if (px > 0) return px;
   }
-  // No live quote => no mark. Prevents non-tradable day/fmv fallback from faking tracker moves.
+  const last = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
+  if (Number.isFinite(last) && last > 0) return last;
   return 0;
 }
 
@@ -2372,6 +2374,38 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return `${root}${m[2]}`;
   }
 
+  function normalizeSchwabSymbolKey(s: string): string {
+    return String(s ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+  }
+
+  function findSchwabQuotesPayloadEntry(json: any, schwabSymbol: string): any {
+    if (!json || typeof json !== "object") return null;
+    const want = normalizeSchwabSymbolKey(schwabSymbol);
+    for (const [k, v] of Object.entries(json)) {
+      if (k === "errors" || k === "error" || k === "message") continue;
+      if (normalizeSchwabSymbolKey(k) === want) return v;
+    }
+    for (const [k, v] of Object.entries(json)) {
+      if (k === "errors" || k === "error") continue;
+      return v;
+    }
+    return null;
+  }
+
+  function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask: number | null } {
+    if (!node || typeof node !== "object") return { bid: null, ask: null };
+    const q = node.quote ?? node.regular ?? node.extended ?? node;
+    const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bid_price ?? q.bestBidPrice);
+    const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.ask_price ?? q.bestAskPrice);
+    const last = toQuoteNum(q.lastPrice ?? q.last ?? q.mark ?? q.markPrice);
+    let outBid = Number.isFinite(bid) && bid > 0 ? bid : null;
+    let outAsk = Number.isFinite(ask) && ask > 0 ? ask : null;
+    if (outBid == null && outAsk == null && Number.isFinite(last) && last > 0) {
+      return { bid: last, ask: last };
+    }
+    return { bid: outBid, ask: outAsk };
+  }
+
   async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null } | null> {
     if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState();
     if (schwabTokensByUserId.size === 0) return null;
@@ -2386,7 +2420,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           schwabTokensByUserId.set(userId, tokens);
           await saveSchwabTokensForUser(userId, tokens);
         }
-        const qUrl = `${SCHWAB_API_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}&fields=quote`;
+        const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`;
         let resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
         if (resp.status === 401) {
           const refreshed = await refreshSchwabTokens(tokens);
@@ -2397,12 +2431,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (!resp.ok) continue;
 
         const json = await resp.json() as any;
-        const first = json?.[schwabSymbol] ?? json?.[Object.keys(json ?? {})[0]];
-        const quote = first?.quote ?? first ?? {};
-        const bid = toQuoteNum(quote.bidPrice ?? quote.bid ?? quote.bid_price);
-        const ask = toQuoteNum(quote.askPrice ?? quote.ask ?? quote.ask_price);
-        const outBid = Number.isFinite(bid) && bid > 0 ? bid : null;
-        const outAsk = Number.isFinite(ask) && ask > 0 ? ask : null;
+        const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
+        const { bid: outBid, ask: outAsk } = extractBidAskFromSchwabQuoteNode(entry);
         if (outBid == null && outAsk == null) continue;
         return { bid: outBid, ask: outAsk };
       } catch {
