@@ -159,9 +159,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
-    queryKey: ["/api/backtest/today", selectedDate],
+    queryKey: ["/api/backtest/today", "all"],
     queryFn: async () => {
-      const res = await apiRequest("GET", `/api/backtest/today?date=${encodeURIComponent(selectedDate)}`);
+      const res = await apiRequest("GET", `/api/backtest/today?scope=all`);
       return res.json();
     },
     refetchInterval: open && tab === "live" ? 3_000 : false,
@@ -169,9 +169,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   });
 
   const { data: summary } = useQuery<BacktestTodaySummary>({
-    queryKey: ["/api/backtest/today-summary", selectedDate],
+    queryKey: ["/api/backtest/today-summary", "all"],
     queryFn: async () => {
-      const res = await apiRequest("GET", `/api/backtest/today-summary?date=${encodeURIComponent(selectedDate)}`);
+      const res = await apiRequest("GET", `/api/backtest/today-summary?scope=all`);
       return res.json();
     },
     refetchInterval: open && tab === "live" ? 3_000 : false,
@@ -259,6 +259,22 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       qc.invalidateQueries({ queryKey: ["/api/backtest/today", selectedDate] });
       qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", selectedDate] });
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
+    },
+  });
+
+  const resetTestRunMutation = useMutation({
+    mutationFn: async () => {
+      await apiRequest("POST", "/api/backtest/reset-test-run");
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today", "all"] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", "all"] });
+      qc.invalidateQueries({ queryKey: ["/api/trades"] });
+      qc.invalidateQueries({ queryKey: ["/api/broker/orders"] });
+      toast({ title: "Test run reset", description: "Cleared positions, alerts, and broker paper orders." });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Reset failed", description: err.message, variant: "destructive" });
     },
   });
 
@@ -489,25 +505,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               </button>
             </div>
             {tab === "live" && (
-              <div className="flex items-center gap-1 p-1 bg-card rounded-lg border border-border">
-                <button
-                  onClick={() => setSelectedDate(etDateOffset(0))}
-                  className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${selectedDate === etDateOffset(0) ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-                >
-                  Today
-                </button>
-                <button
-                  onClick={() => setSelectedDate(etDateOffset(-1))}
-                  className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${selectedDate === etDateOffset(-1) ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-                >
-                  Yesterday
-                </button>
-                <input
-                  type="date"
-                  value={selectedDate}
-                  onChange={(e) => setSelectedDate(e.target.value)}
-                  className="h-7 rounded-md bg-background border border-border px-2 text-[11px] text-foreground"
-                />
+              <div className="flex items-center gap-2 p-1 bg-card rounded-lg border border-border">
+                <span className="px-2 py-1.5 rounded-md text-[11px] font-medium bg-primary text-primary-foreground whitespace-nowrap">
+                  Unified Test Run
+                </span>
+                <span className="text-[10px] text-muted-foreground">All positions and P&L in one bucket</span>
               </div>
             )}
           </div>
@@ -534,6 +536,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               >
                 <Trash2 className="w-3 h-3" />
                 Clear Date
+              </button>
+              <button
+                onClick={() => {
+                  if (!window.confirm("Reset full test run? This clears all positions, alerts, and broker paper orders.")) return;
+                  resetTestRunMutation.mutate();
+                }}
+                disabled={resetTestRunMutation.isPending}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50 w-fit"
+              >
+                <Trash2 className="w-3 h-3" />
+                Reset Test Run
               </button>
             </div>
           )}

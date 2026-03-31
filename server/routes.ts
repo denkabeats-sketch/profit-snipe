@@ -3220,14 +3220,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // --- Backtest API endpoints ---
   app.get("/api/backtest/today", async (req, res) => {
     try {
+      const scopeAll = String(req.query.scope ?? "").toLowerCase() === "all";
       const date = selectedBacktestDate(req.query.date);
-      const dated = await storage.getBacktestPositionsByDate(date);
-      const openAllDates = await storage.getOpenBacktestPositions();
-      // Always include currently open positions even if they were opened on a prior date.
-      const byId = new Map<number, any>();
-      for (const p of dated) byId.set(Number(p.id), p);
-      for (const p of openAllDates) byId.set(Number(p.id), p);
-      let positions = Array.from(byId.values());
+      let positions: any[] = [];
+      if (scopeAll) {
+        positions = await db.select().from(backtestPositions).orderBy(desc(backtestPositions.entryTime)).limit(5000);
+      } else {
+        const dated = await storage.getBacktestPositionsByDate(date);
+        const openAllDates = await storage.getOpenBacktestPositions();
+        // Always include currently open positions even if they were opened on a prior date.
+        const byId = new Map<number, any>();
+        for (const p of dated) byId.set(Number(p.id), p);
+        for (const p of openAllDates) byId.set(Number(p.id), p);
+        positions = Array.from(byId.values());
+      }
 
       // Defensive duplicate detection (non-destructive): report only.
       const openBySymbol = new Map<string, typeof positions>();
@@ -3266,14 +3272,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Includes restored rows and any newly inserted valid trades.
   app.get("/api/backtest/today-summary", async (req, res) => {
     try {
+      const scopeAll = String(req.query.scope ?? "").toLowerCase() === "all";
       const date = selectedBacktestDate(req.query.date);
-      const dated = await storage.getBacktestPositionsByDate(date);
-      const openAllDates = await storage.getOpenBacktestPositions();
-      // Summary must include open positions globally so the UI mirrors "Open Positions".
-      const byId = new Map<number, any>();
-      for (const p of dated) byId.set(Number(p.id), p);
-      for (const p of openAllDates) byId.set(Number(p.id), p);
-      let positions = Array.from(byId.values());
+      let positions: any[] = [];
+      if (scopeAll) {
+        positions = await db.select().from(backtestPositions).orderBy(desc(backtestPositions.entryTime)).limit(5000);
+      } else {
+        const dated = await storage.getBacktestPositionsByDate(date);
+        const openAllDates = await storage.getOpenBacktestPositions();
+        // Summary must include open positions globally so the UI mirrors "Open Positions".
+        const byId = new Map<number, any>();
+        for (const p of dated) byId.set(Number(p.id), p);
+        for (const p of openAllDates) byId.set(Number(p.id), p);
+        positions = Array.from(byId.values());
+      }
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
@@ -3292,6 +3304,32 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       res.json(summarizeTodayBacktest(enriched as any[]));
     } catch (_err) {
       res.status(500).json({ message: "Failed to fetch backtest summary" });
+    }
+  });
+
+  // Reset a full multi-day test run into a clean slate.
+  app.post("/api/backtest/reset-test-run", async (req, res) => {
+    if (!requireDestructiveClear(res)) return;
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const [positions, alerts, broker] = await Promise.all([
+        db.delete(backtestPositions).returning({ id: backtestPositions.id }),
+        db.delete(optionTrades).returning({ id: optionTrades.id }),
+        db.delete(brokerPaperOrders).returning({ id: brokerPaperOrders.id }),
+      ]);
+      Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+      Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+      res.json({
+        ok: true,
+        deleted: {
+          positions: positions.length,
+          alerts: alerts.length,
+          brokerOrders: broker.length,
+        },
+      });
+    } catch (e) {
+      res.status(500).json({ ok: false, message: "Failed to reset test run", error: String(e) });
     }
   });
 
