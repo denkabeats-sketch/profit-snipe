@@ -425,6 +425,58 @@ type SchwabTokenSet = {
 };
 const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
 const pendingSchwabStates = new Map<string, { userId: number; createdAt: number }>();
+
+async function loadSchwabTokensForUser(userId: number): Promise<SchwabTokenSet | null> {
+  const raw = await getRuntimeStateValue(`${SCHWAB_TOKEN_KEY_PREFIX}${userId}`);
+  if (!raw) return null;
+  try {
+    const obj = JSON.parse(raw) as Partial<SchwabTokenSet>;
+    const accessToken = String(obj.accessToken ?? "");
+    const refreshToken = String(obj.refreshToken ?? "");
+    const expiresAt = Number(obj.expiresAt ?? 0);
+    if (!accessToken || !refreshToken || !Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+    return { accessToken, refreshToken, expiresAt, scope: typeof obj.scope === "string" ? obj.scope : undefined };
+  } catch {
+    return null;
+  }
+}
+
+async function saveSchwabTokensForUser(userId: number, tokens: SchwabTokenSet): Promise<void> {
+  await setRuntimeStateValue(`${SCHWAB_TOKEN_KEY_PREFIX}${userId}`, JSON.stringify(tokens));
+}
+
+async function hydrateSchwabTokenMapFromState(): Promise<void> {
+  if (schwabTokensByUserId.size > 0) return;
+  await ensureRuntimeStateTable();
+  const rows = await db.execute(sql`
+    SELECT key, value
+    FROM app_runtime_state
+    WHERE key LIKE ${`${SCHWAB_TOKEN_KEY_PREFIX}%`}
+  `);
+  const list = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
+  for (const r of list) {
+    const key = String(r?.key ?? "");
+    const m = key.match(/^schwab_tokens_user_(\d+)$/);
+    if (!m) continue;
+    const userId = Number(m[1]);
+    if (!Number.isFinite(userId) || userId <= 0) continue;
+    try {
+      const obj = JSON.parse(String(r?.value ?? "{}")) as Partial<SchwabTokenSet>;
+      const accessToken = String(obj.accessToken ?? "");
+      const refreshToken = String(obj.refreshToken ?? "");
+      const expiresAt = Number(obj.expiresAt ?? 0);
+      if (!accessToken || !refreshToken || !Number.isFinite(expiresAt) || expiresAt <= 0) continue;
+      schwabTokensByUserId.set(userId, {
+        accessToken,
+        refreshToken,
+        expiresAt,
+        scope: typeof obj.scope === "string" ? obj.scope : undefined,
+      });
+    } catch {
+      continue;
+    }
+  }
+}
 type BrokerMode = "paper" | "live";
 const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live" ? "live" : "paper";
 const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
@@ -445,6 +497,7 @@ type PaperOrder = {
 
 const RUNTIME_STATE_TABLE = "app_runtime_state";
 const RUN_START_KEY = "backtest_run_started_at";
+const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
 async function recordPaperOrder(order: PaperOrder) {
   await db.insert(brokerPaperOrders).values({
     id: order.id,
@@ -491,6 +544,22 @@ async function setRunStartAt(dt: Date) {
   await db.execute(sql`
     INSERT INTO app_runtime_state (key, value, updated_at)
     VALUES (${RUN_START_KEY}, ${dt.toISOString()}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+  `);
+}
+
+async function getRuntimeStateValue(key: string): Promise<string | null> {
+  await ensureRuntimeStateTable();
+  const rows = await db.execute(sql`SELECT value FROM app_runtime_state WHERE key = ${key} LIMIT 1`);
+  const raw = Array.isArray((rows as any)?.rows) ? (rows as any).rows[0]?.value : undefined;
+  return raw != null ? String(raw) : null;
+}
+
+async function setRuntimeStateValue(key: string, value: string): Promise<void> {
+  await ensureRuntimeStateTable();
+  await db.execute(sql`
+    INSERT INTO app_runtime_state (key, value, updated_at)
+    VALUES (${key}, ${value}, now())
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
   `);
 }
@@ -2279,11 +2348,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }
 
   async function getValidSchwabTokensForUser(userId: number): Promise<SchwabTokenSet> {
-    const current = schwabTokensByUserId.get(userId);
+    let current = schwabTokensByUserId.get(userId);
+    if (!current) {
+      const stored = await loadSchwabTokensForUser(userId);
+      if (stored) {
+        schwabTokensByUserId.set(userId, stored);
+        current = stored;
+      }
+    }
     if (!current) throw new Error("Schwab not connected for this user");
     if (Date.now() < current.expiresAt - 30_000) return current;
     const refreshed = await refreshSchwabTokens(current);
     schwabTokensByUserId.set(userId, refreshed);
+    await saveSchwabTokensForUser(userId, refreshed);
     return refreshed;
   }
 
@@ -2296,6 +2373,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }
 
   async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null } | null> {
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState();
     if (schwabTokensByUserId.size === 0) return null;
     const schwabSymbol = occToSchwabOptionSymbol(occTicker);
     if (!schwabSymbol) return null;
@@ -2306,12 +2384,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (Date.now() >= tok.expiresAt - 30_000) {
           tokens = await refreshSchwabTokens(tok);
           schwabTokensByUserId.set(userId, tokens);
+          await saveSchwabTokensForUser(userId, tokens);
         }
         const qUrl = `${SCHWAB_API_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}&fields=quote`;
         let resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
         if (resp.status === 401) {
           const refreshed = await refreshSchwabTokens(tokens);
           schwabTokensByUserId.set(userId, refreshed);
+          await saveSchwabTokensForUser(userId, refreshed);
           resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
         }
         if (!resp.ok) continue;
@@ -2366,6 +2446,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const tokens = await exchangeSchwabCodeForTokens(code);
       schwabTokensByUserId.set(pending.userId, tokens);
+      await saveSchwabTokensForUser(pending.userId, tokens);
       const base = (process.env.APP_URL || "https://profitsnipe.net").replace(/\/$/, "");
       res.redirect(`${base}/?schwab=connected`);
     } catch (e) {
@@ -2387,6 +2468,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (resp.status === 401) {
         const refreshed = await refreshSchwabTokens(tokens);
         schwabTokensByUserId.set(userId, refreshed);
+        await saveSchwabTokensForUser(userId, refreshed);
         resp = await fetch(`${SCHWAB_API_BASE}/accounts/accountNumbers`, {
           headers: { Authorization: `Bearer ${refreshed.accessToken}` },
         });
