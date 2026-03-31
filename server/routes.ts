@@ -991,6 +991,10 @@ function pickOptionSnapshotMark(snapshotRow: any): number {
   return 0;
 }
 
+function isIsoDate(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
 async function fetchPolygonOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -1076,10 +1080,17 @@ async function fetchPolygonOptionChain(
     if (iv == null || typeof iv !== "number") iv = 0.25;
     if (iv > 1) iv = iv / 100; // Polygon may return 25 for 25%
 
+    const ticker = String(details.ticker ?? "").trim();
+    const expirationDate = String(details.expiration_date ?? "").trim();
+    const strikePrice = Number(details.strike_price ?? 0);
+    if (!ticker || !isIsoDate(expirationDate) || !Number.isFinite(strikePrice) || strikePrice <= 0 || !Number.isFinite(premium) || premium <= 0) {
+      continue;
+    }
+
     out.push({
       ticker: details.ticker ?? "",
-      strikePrice: details.strike_price ?? 0,
-      expirationDate: details.expiration_date ?? "",
+      strikePrice,
+      expirationDate,
       contractType: (details.contract_type ?? contractType) as "call" | "put",
       volume,
       openInterest: oi,

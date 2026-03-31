@@ -118,14 +118,9 @@ function formatTimeET(value: string | Date | null | undefined): string {
 
 function formatExp(value: string | null | undefined): string {
   if (!value) return "—";
-  const d = new Date(`${value}T00:00:00`);
-  if (Number.isNaN(d.getTime())) return value;
-  return d.toLocaleDateString("en-US", {
-    timeZone: "America/New_York",
-    month: "2-digit",
-    day: "2-digit",
-    year: "2-digit",
-  });
+  const m = String(value).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return `${m[2]}/${m[3]}/${m[1].slice(2)}`;
+  return String(value);
 }
 
 const POLYGON_SYMBOLS = [
