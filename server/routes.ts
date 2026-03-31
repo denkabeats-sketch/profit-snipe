@@ -3259,7 +3259,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   async function fetchLiveOptionPrice(
     underlying: string,
     optionContract: string,
-    mode: "entry" | "exit" = "exit",
+    mode: "entry" | "exit" | "display_fallback" = "exit",
   ): Promise<number | null> {
     if (!POLYGON_KEY) return null;
     const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
@@ -3271,7 +3271,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (raw == null) return null;
       const r = Array.isArray(raw) ? raw[0] : raw;
       if (!r) return null;
-      const price = mode === "entry" ? pickEntryPremium(r) : pickOptionSnapshotMark(r);
+      const price =
+        mode === "entry"
+          ? pickEntryPremium(r)
+          : mode === "display_fallback"
+            ? pickLiveOptionPremium(r)
+            : pickOptionSnapshotMark(r);
       return price > 0 ? price : null;
     } catch { /* ignore */ }
     return null;
@@ -3344,6 +3349,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const pnlLongPct = ((px - entryPremium) / entryPremium) * 100;
         return { currentPremium: px, pnlPct: pnlLongPct, fromLive: true };
       }
+    }
+
+    // Final display fallback when live quotes are unavailable on this Polygon tier:
+    // use Polygon day mark so tracker still updates instead of pinning flat.
+    const dayMark = await fetchLiveOptionPrice(symbol, ticker, "display_fallback");
+    if (dayMark != null && dayMark > 0) {
+      const pnlLongPct = ((dayMark - entryPremium) / entryPremium) * 100;
+      return { currentPremium: dayMark, pnlPct: pnlLongPct, fromLive: true };
     }
 
     // Polygon-only exact contract mode: if no live quote is available, keep at entry (flat).
