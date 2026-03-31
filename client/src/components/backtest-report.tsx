@@ -126,10 +126,10 @@ function formatExp(value: string | null | undefined): string {
   const d = Number(m[3]);
   const cal = new Date(Date.UTC(y, mo - 1, d));
   if (cal.getUTCFullYear() !== y || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== d) {
-    return `${m[2]}/${m[3]}/${m[1].slice(2)} (bad date)`;
+    return `${m[1]}-${m[2]}-${m[3]} (bad date)`;
   }
   const dow = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][cal.getUTCDay()];
-  return `${m[2].padStart(2, "0")}/${m[3].padStart(2, "0")}/${m[1].slice(2)} ${dow}`;
+  return `${m[1]}-${m[2]}-${m[3]} ${dow}`;
 }
 
 function expTitle(): string {
