@@ -1260,6 +1260,24 @@ function todayET(): string {
   }).format(new Date()).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
 }
 
+function etDateOffset(daysOffset: number): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const y = Number(parts.find((p) => p.type === "year")?.value ?? "0");
+  const m = Number(parts.find((p) => p.type === "month")?.value ?? "1");
+  const d = Number(parts.find((p) => p.type === "day")?.value ?? "1");
+  const baseUtc = Date.UTC(y, m - 1, d);
+  const shifted = new Date(baseUtc + daysOffset * 24 * 60 * 60 * 1000);
+  const yy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
 function selectedBacktestDate(raw: unknown): string {
   const v = String(raw ?? "").trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
@@ -3270,10 +3288,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/backtest/today", async (req, res) => {
     try {
       const scopeAll = String(req.query.scope ?? "").toLowerCase() === "all";
+      const scopeRecent2 = String(req.query.scope ?? "").toLowerCase() === "recent2";
       const date = selectedBacktestDate(req.query.date);
       let positions: any[] = [];
       if (scopeAll) {
         positions = await db.select().from(backtestPositions).orderBy(desc(backtestPositions.entryTime)).limit(5000);
+      } else if (scopeRecent2) {
+        const d0 = etDateOffset(0);
+        const d1 = etDateOffset(-1);
+        positions = await db.select().from(backtestPositions)
+          .where(inArray(backtestPositions.tradeDate, [d0, d1]))
+          .orderBy(desc(backtestPositions.entryTime))
+          .limit(5000);
       } else {
         const dated = await storage.getBacktestPositionsByDate(date);
         const openAllDates = await storage.getOpenBacktestPositions();
@@ -3322,10 +3348,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/backtest/today-summary", async (req, res) => {
     try {
       const scopeAll = String(req.query.scope ?? "").toLowerCase() === "all";
+      const scopeRecent2 = String(req.query.scope ?? "").toLowerCase() === "recent2";
       const date = selectedBacktestDate(req.query.date);
       let positions: any[] = [];
       if (scopeAll) {
         positions = await db.select().from(backtestPositions).orderBy(desc(backtestPositions.entryTime)).limit(5000);
+      } else if (scopeRecent2) {
+        const d0 = etDateOffset(0);
+        const d1 = etDateOffset(-1);
+        positions = await db.select().from(backtestPositions)
+          .where(inArray(backtestPositions.tradeDate, [d0, d1]))
+          .orderBy(desc(backtestPositions.entryTime))
+          .limit(5000);
       } else {
         const dated = await storage.getBacktestPositionsByDate(date);
         const openAllDates = await storage.getOpenBacktestPositions();
