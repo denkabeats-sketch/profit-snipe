@@ -159,9 +159,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
-    queryKey: ["/api/backtest/today", "recent2"],
+    queryKey: ["/api/backtest/today", "all"],
     queryFn: async () => {
-      const res = await apiRequest("GET", `/api/backtest/today?scope=recent2`);
+      const res = await apiRequest("GET", `/api/backtest/today?scope=all`);
       return res.json();
     },
     refetchInterval: open && tab === "live" ? 3_000 : false,
@@ -169,9 +169,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   });
 
   const { data: summary } = useQuery<BacktestTodaySummary>({
-    queryKey: ["/api/backtest/today-summary", "recent2"],
+    queryKey: ["/api/backtest/today-summary", "all"],
     queryFn: async () => {
-      const res = await apiRequest("GET", `/api/backtest/today-summary?scope=recent2`);
+      const res = await apiRequest("GET", `/api/backtest/today-summary?scope=all`);
       return res.json();
     },
     refetchInterval: open && tab === "live" ? 3_000 : false,
@@ -267,8 +267,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       await apiRequest("POST", "/api/backtest/reset-test-run");
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["/api/backtest/today", "recent2"] });
-      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", "recent2"] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today", "all"] });
+      qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", "all"] });
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
       qc.invalidateQueries({ queryKey: ["/api/broker/orders"] });
       toast({ title: "Test run reset", description: "Cleared positions, alerts, and broker paper orders." });
@@ -507,9 +507,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             {tab === "live" && (
               <div className="flex items-center gap-2 p-1 bg-card rounded-lg border border-border">
                 <span className="px-2 py-1.5 rounded-md text-[11px] font-medium bg-primary text-primary-foreground whitespace-nowrap">
-                  Yesterday + Today
+                  Since Last Reset
                 </span>
-                <span className="text-[10px] text-muted-foreground">Only recent two-day window</span>
+                <span className="text-[10px] text-muted-foreground">All trades moving forward until you reset</span>
               </div>
             )}
           </div>
