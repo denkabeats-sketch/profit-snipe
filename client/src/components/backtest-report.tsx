@@ -180,14 +180,16 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
     queryKey: ["/api/broker/orders"],
     queryFn: async () => {
-      const res = await apiRequest("GET", "/api/broker/orders?scope=run&limit=2000");
+      const res = await apiRequest("GET", "/api/broker/orders?scope=all&limit=5000");
       return res.json();
     },
     refetchInterval: open && (tab === "live" || tab === "schwab") ? 3000 : false,
     enabled: open && (tab === "live" || tab === "schwab"),
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
-  const brokerUniqueTrades = new Set(brokerOrders.map((o) => o.sourceAlertId)).size;
+  const liveAlertIdSet = new Set(positions.map((p) => Number(p.alertId)).filter((n) => Number.isFinite(n) && n > 0));
+  const brokerOrdersForLiveScope = brokerOrders.filter((o) => liveAlertIdSet.has(Number(o.sourceAlertId)));
+  const brokerUniqueTrades = new Set(brokerOrdersForLiveScope.map((o) => o.sourceAlertId)).size;
 
   // Legacy historical status no longer used (2-year engine disabled)
 
@@ -400,7 +402,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   // Schwab tab top metrics from unique alert-linked positions.
   const schwabPositionRows = Array.from(new Map(
-    brokerOrders
+    brokerOrdersForLiveScope
       .filter((o) => o.position)
       .map((o) => [o.sourceAlertId, o.position!]),
   ).values());
@@ -727,7 +729,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 <BarChart2 className="w-4 h-4" /> Schwab Paper Trades
               </h3>
               <span className="text-[10px] text-muted-foreground/60">
-                {brokerUniqueTrades} linked trades ({brokerOrders.length} order legs)
+                {brokerUniqueTrades} linked trades ({brokerOrdersForLiveScope.length} order legs)
               </span>
             </div>
             <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
@@ -750,13 +752,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   </tr>
                 </thead>
                 <tbody>
-                  {brokerOrders.length === 0 ? (
+                  {brokerOrdersForLiveScope.length === 0 ? (
                     <tr>
                       <td colSpan={13} className="px-3 py-3 text-center text-muted-foreground">
                         No simulated broker orders yet.
                       </td>
                     </tr>
-                  ) : brokerOrders.map((o) => (
+                  ) : brokerOrdersForLiveScope.map((o) => (
                     <tr key={o.id} className="border-t border-border/40 hover:bg-card/40">
                       <td className="px-3 py-2 font-mono text-muted-foreground">{formatTimeET(o.createdAt)}</td>
                       <td className="px-3 py-2 font-display font-bold text-white">{o.symbol}</td>
