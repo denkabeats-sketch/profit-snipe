@@ -915,7 +915,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   </div>
                 }
                 <p className="text-[10px] text-muted-foreground/50 text-center">
-                  Win = genuine positive P&L exit (target hit within 5 days). Max-Hold = position closed after 5 trading days without hitting target or stop. Loss = stop-out. Rates exclude max-hold closes.
+                  Unified run tracking: positions remain open until profit target, stop-loss, or manual reset. No fixed 5-day auto-close window.
                 </p>
               </div>
             )}
