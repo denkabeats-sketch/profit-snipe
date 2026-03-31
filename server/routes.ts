@@ -2287,6 +2287,51 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return refreshed;
   }
 
+  function occToSchwabOptionSymbol(occTicker: string): string | null {
+    // OCC input: O:SPY260331C00648000 -> Schwab symbol: "SPY   260331C00648000"
+    const m = String(occTicker ?? "").trim().match(/^O:([A-Z]+)(\d{6}[CP]\d{8})$/i);
+    if (!m) return null;
+    const root = m[1].toUpperCase().padEnd(6, " ");
+    return `${root}${m[2]}`;
+  }
+
+  async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null } | null> {
+    if (schwabTokensByUserId.size === 0) return null;
+    const schwabSymbol = occToSchwabOptionSymbol(occTicker);
+    if (!schwabSymbol) return null;
+
+    for (const [userId, tok] of Array.from(schwabTokensByUserId.entries())) {
+      let tokens = tok;
+      try {
+        if (Date.now() >= tok.expiresAt - 30_000) {
+          tokens = await refreshSchwabTokens(tok);
+          schwabTokensByUserId.set(userId, tokens);
+        }
+        const qUrl = `${SCHWAB_API_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}&fields=quote`;
+        let resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
+        if (resp.status === 401) {
+          const refreshed = await refreshSchwabTokens(tokens);
+          schwabTokensByUserId.set(userId, refreshed);
+          resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+        }
+        if (!resp.ok) continue;
+
+        const json = await resp.json() as any;
+        const first = json?.[schwabSymbol] ?? json?.[Object.keys(json ?? {})[0]];
+        const quote = first?.quote ?? first ?? {};
+        const bid = toQuoteNum(quote.bidPrice ?? quote.bid ?? quote.bid_price);
+        const ask = toQuoteNum(quote.askPrice ?? quote.ask ?? quote.ask_price);
+        const outBid = Number.isFinite(bid) && bid > 0 ? bid : null;
+        const outAsk = Number.isFinite(ask) && ask > 0 ? ask : null;
+        if (outBid == null && outAsk == null) continue;
+        return { bid: outBid, ask: outAsk };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
   app.get("/api/auth/schwab/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
@@ -3172,6 +3217,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
       return { currentPremium: livePrice, pnlPct, fromLive: true };
+    }
+
+    // Fallback to Schwab live quote when Polygon NBBO is unavailable.
+    const schwabQuote = await fetchSchwabOptionQuoteAnyUser(ticker);
+    if (schwabQuote) {
+      const b = schwabQuote.bid;
+      const a = schwabQuote.ask;
+      const px =
+        Number.isFinite(b as number) && Number.isFinite(a as number) && (b as number) > 0 && (a as number) > 0
+          ? (((b as number) + (a as number)) / 2)
+          : (Number.isFinite(b as number) && (b as number) > 0 ? (b as number) : null);
+      if (px != null && px > 0) {
+        const pnlLongPct = ((px - entryPremium) / entryPremium) * 100;
+        return { currentPremium: px, pnlPct: pnlLongPct, fromLive: true };
+      }
     }
 
     // Polygon-only exact contract mode: if no live quote is available, keep at entry (flat).
