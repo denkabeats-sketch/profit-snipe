@@ -3083,6 +3083,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       const now = new Date();
+      const etToday = todayET();
       const BASE_TARGET = 20;
       const HIGH_TRIGGER = 25;
       const TRAIL_PCT = 5;
@@ -3090,6 +3091,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const STOP_LOSS_PCT = -50; // hard stop at -50% option premium
 
       for (const pos of open) {
+        const exp = String(pos.expirationDate ?? "").slice(0, 10);
+        if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
+          delete peakPnlByPosId[pos.id];
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: "0.00",
+            exitPrice: "0.00",
+            exitTime: now,
+            exitReason: "STOP_LOSS",
+            pnlPct: "-100.00",
+            status: "CLOSED",
+          });
+          await recordPaperCloseFromPosition({
+            sourceAlertId: Number(pos.alertId ?? 0),
+            symbol: String(pos.symbol),
+            // close leg marker for expired contracts
+            exitPremium: 0.01,
+          });
+          continue;
+        }
         const { currentPremium, pnlPct } = await repriceOptionPositionAsync(pos);
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
