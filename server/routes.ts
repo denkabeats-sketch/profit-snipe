@@ -1180,12 +1180,15 @@ function getRealMonthlyExpiries(monthsAhead = 6): string[] {
   return results;
 }
 
-/** Snapshot-safe expiration range. Uses today as expGte (includes weeklies) and last 3rd Friday as expLte. */
+/** Snapshot-safe expiration range. Uses today as expGte (includes weeklies) and broad expLte. */
 function getSnapshotExpirationRange(): { expGte: string; expLte: string } {
   const today = new Date().toISOString().split("T")[0];
   const expiries = getRealMonthlyExpiries(6);
   const expGte = today;
-  const expLte = expiries.length > 0 ? expiries[expiries.length - 1] : new Date(Date.now() + 60 * 86400000).toISOString().split("T")[0];
+  const expLte =
+    expiries.length > 0
+      ? expiries[expiries.length - 1]
+      : new Date(Date.now() + 60 * 86400000).toISOString().split("T")[0];
   return { expGte, expLte };
 }
 
