@@ -917,60 +917,38 @@ function pickLiveOptionPremium(snapshotRow: any): number {
  * Debit / buy-side display: anchor to real prints when quotes disagree.
  * Raw ask alone is often stale or absurd vs last trade on options (wide spreads).
  */
-function pickDebitPremium(snapshotRow: any): number {
+function pickEntryPremium(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
   const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
   const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
-  const lastTrade = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
   const mid =
     Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
       ? (bid + ask) / 2
       : NaN;
+  // Entry / buy pricing: ask first, then mid. Never use bid for buys.
+  if (Number.isFinite(ask) && ask > 0) return ask;
+  if (Number.isFinite(mid) && mid > 0) return mid;
+  return 0;
+}
 
-  // Recent print inside the book — best match to what actually traded
-  if (
-    Number.isFinite(lastTrade) &&
-    lastTrade > 0 &&
-    Number.isFinite(bid) &&
-    Number.isFinite(ask) &&
-    bid > 0 &&
-    ask > 0 &&
-    lastTrade >= bid &&
-    lastTrade <= ask
-  ) {
-    return lastTrade;
-  }
-
-  if (Number.isFinite(ask) && ask > 0) {
-    if (Number.isFinite(mid) && mid > 0 && Number.isFinite(bid) && bid > 0) {
-      const spreadWide = (ask - bid) / mid;
-      if (spreadWide > 0.45) {
-        if (Number.isFinite(lastTrade) && lastTrade > 0) {
-          return Math.min(ask, Math.max(lastTrade, mid));
-        }
-        return mid;
-      }
-    }
-    if (Number.isFinite(lastTrade) && lastTrade > 0) {
-      const hi = Math.max(ask, lastTrade);
-      const lo = Math.min(ask, lastTrade);
-      if (lo > 0 && hi / lo > 1.6) return lastTrade;
-    }
-    return ask;
-  }
-  if (Number.isFinite(lastTrade) && lastTrade > 0) return lastTrade;
+function pickExitPremium(snapshotRow: any): number {
+  const q = snapshotRow?.last_quote ?? {};
+  const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
+  const ask = toQuoteNum(q.ask ?? q.ask_price ?? q.ap);
+  const mid =
+    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+      ? (bid + ask) / 2
+      : NaN;
+  // Exit / sell pricing: mid first, then bid. Never use ask for exits.
   if (Number.isFinite(mid) && mid > 0) return mid;
   if (Number.isFinite(bid) && bid > 0) return bid;
-  const fmv = toQuoteNum(snapshotRow?.fmv);
-  if (Number.isFinite(fmv) && fmv > 0) return fmv;
-  return pickLiveOptionPremium(snapshotRow);
+  return 0;
 }
 
 /**
  * Mark for repricing one contract from Polygon snapshot.
- * When NBBO/last exist, keep full pickDebitPremium behavior. When they do not (common on
- * delayed tiers), prefer day VWAP/close before FMV so marks match what the API actually returns.
- * Scanner chain still uses pickDebitPremium only — this is repricing-only.
+ * For exits, use mid/bid only (never ask). When NBBO is unavailable (common on
+ * delayed tiers), prefer day VWAP/close before FMV so marks still move with real snapshots.
  */
 function pickOptionSnapshotMark(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
@@ -979,7 +957,10 @@ function pickOptionSnapshotMark(snapshotRow: any): number {
   const last = toQuoteNum(snapshotRow?.last_trade?.price ?? snapshotRow?.last_trade?.p);
   const hasNbbo = (Number.isFinite(bid) && bid > 0) || (Number.isFinite(ask) && ask > 0);
   const hasLast = Number.isFinite(last) && last > 0;
-  if (hasNbbo || hasLast) return pickDebitPremium(snapshotRow);
+  if (hasNbbo || hasLast) {
+    const px = pickExitPremium(snapshotRow);
+    if (px > 0) return px;
+  }
 
   const day = snapshotRow?.day ?? {};
   const dayVwap = toQuoteNum(day.vwap ?? day.vw);
@@ -1075,7 +1056,7 @@ async function fetchPolygonOptionChain(
     const volume = day.volume ?? 0;
     const oi = r.open_interest ?? 0;
     const gamma = typeof greeks.gamma === "number" ? greeks.gamma : 0;
-    const premium = pickDebitPremium(r);
+    const premium = pickEntryPremium(r);
     let iv = r.implied_volatility;
     if (iv == null || typeof iv !== "number") iv = 0.25;
     if (iv > 1) iv = iv / 100; // Polygon may return 25 for 25%
@@ -2981,7 +2962,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         let liveOptionPremium: number | null = null;
         if (!Number.isNaN(strike) && expiry) {
           const occTicker = buildOccTicker(trade.symbol, strike, expiry, optionType);
-          const quote = await fetchLiveOptionPrice(trade.symbol, occTicker);
+          const quote = await fetchLiveOptionPrice(trade.symbol, occTicker, "entry");
           if (quote != null) {
             liveOptionPremium = quote;
           }
@@ -3078,8 +3059,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
   }
 
-  // Single-contract snapshot mark for repricing / live option fetch (does not change chain scan).
-  async function fetchLiveOptionPrice(underlying: string, optionContract: string): Promise<number | null> {
+  // Single-contract snapshot mark for repricing / live option fetch.
+  async function fetchLiveOptionPrice(
+    underlying: string,
+    optionContract: string,
+    mode: "entry" | "exit" = "exit",
+  ): Promise<number | null> {
     if (!POLYGON_KEY) return null;
     const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
     try {
@@ -3090,7 +3075,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (raw == null) return null;
       const r = Array.isArray(raw) ? raw[0] : raw;
       if (!r) return null;
-      const price = pickOptionSnapshotMark(r);
+      const price = mode === "entry" ? pickEntryPremium(r) : pickOptionSnapshotMark(r);
       return price > 0 ? price : null;
     } catch { /* ignore */ }
     return null;
@@ -3273,15 +3258,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
         } else if (peak >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT) {
           delete peakPnlByPosId[pos.id];
-          const exitPnl = Math.max(BASE_TARGET, peak - TRAIL_PCT);
-          const entryPremium = parseFloat(pos.entryPrice as string);
-          const exitPremium = entryPremium * (1 + exitPnl / 100);
           await storage.updateBacktestPosition(pos.id, {
-            currentPrice: exitPremium.toFixed(2),
-            exitPrice: exitPremium.toFixed(2),
+            currentPrice: currentPremium.toFixed(2),
+            exitPrice: currentPremium.toFixed(2),
             exitTime: now,
             exitReason: "PROFIT_TARGET",
-            pnlPct: exitPnl.toFixed(2),
+            pnlPct: pnlPct.toFixed(2),
             status: "CLOSED",
           });
           void fillExitOnSheet({
@@ -3290,18 +3272,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             strike: pos.strikePrice as string,
             entryPrice: pos.entryPrice as string,
             entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: exitPremium.toFixed(2),
+            exitPrice: currentPremium.toFixed(2),
             exitTime: now.toISOString(),
-            pnlPct: exitPnl.toFixed(2),
+            pnlPct: pnlPct.toFixed(2),
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
           });
           await recordPaperCloseFromPosition({
             sourceAlertId: Number(pos.alertId ?? 0),
             symbol: String(pos.symbol),
-            exitPremium: Number(exitPremium),
+            exitPremium: Number(currentPremium),
           });
-          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: +${exitPnl.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
+          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
         } else if (pnlPct >= BASE_TARGET && peak < HIGH_TRIGGER) {
           delete peakPnlByPosId[pos.id];
           await storage.updateBacktestPosition(pos.id, {
