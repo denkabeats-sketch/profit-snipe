@@ -180,13 +180,14 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
     queryKey: ["/api/broker/orders"],
     queryFn: async () => {
-      const res = await apiRequest("GET", "/api/broker/orders?all=1&limit=5000");
+      const res = await apiRequest("GET", "/api/broker/orders?scope=run&limit=2000");
       return res.json();
     },
     refetchInterval: open && (tab === "live" || tab === "schwab") ? 3000 : false,
     enabled: open && (tab === "live" || tab === "schwab"),
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
+  const brokerUniqueTrades = new Set(brokerOrders.map((o) => o.sourceAlertId)).size;
 
   // Legacy historical status no longer used (2-year engine disabled)
 
@@ -726,7 +727,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 <BarChart2 className="w-4 h-4" /> Schwab Paper Trades
               </h3>
               <span className="text-[10px] text-muted-foreground/60">
-                {brokerOrders.length} linked simulated orders
+                {brokerUniqueTrades} linked trades ({brokerOrders.length} order legs)
               </span>
             </div>
             <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">

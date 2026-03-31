@@ -2444,11 +2444,23 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     }
     const includeAll = String(req.query?.all ?? "").toLowerCase() === "1" || String(req.query?.all ?? "").toLowerCase() === "true";
+    const scopeRun = String(req.query?.scope ?? "").toLowerCase() === "run";
     const rawLimit = Number(req.query?.limit ?? 2000);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(10000, Math.floor(rawLimit))) : 2000;
-    const whereClause = includeAll || BROKER_MODE === "paper"
-      ? undefined
-      : inArray(brokerPaperOrders.userId, [userId, 0]);
+    const conditions: any[] = [];
+    if (!(includeAll || BROKER_MODE === "paper")) {
+      conditions.push(inArray(brokerPaperOrders.userId, [userId, 0]));
+    }
+    if (scopeRun) {
+      const runStartAt = await getRunStartAt();
+      conditions.push(gte(brokerPaperOrders.createdAt, runStartAt));
+    }
+    const whereClause =
+      conditions.length === 0
+        ? undefined
+        : conditions.length === 1
+          ? conditions[0]
+          : and(...conditions);
     const rows = await db
       .select()
       .from(brokerPaperOrders)
