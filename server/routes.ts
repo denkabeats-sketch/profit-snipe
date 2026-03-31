@@ -18,7 +18,7 @@ import {
   contractPassesVolOiFilter,
 } from "@shared/scanner-filters";
 import { db } from "./db";
-import { lt, desc, asc, inArray, and, eq, gt, sql } from "drizzle-orm";
+import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
@@ -442,6 +442,9 @@ type PaperOrder = {
   createdAt: string;
   sourceAlertId: number;
 };
+
+const RUNTIME_STATE_TABLE = "app_runtime_state";
+const RUN_START_KEY = "backtest_run_started_at";
 async function recordPaperOrder(order: PaperOrder) {
   await db.insert(brokerPaperOrders).values({
     id: order.id,
@@ -455,6 +458,41 @@ async function recordPaperOrder(order: PaperOrder) {
     fillPrice: String(order.fillPrice),
     sourceAlertId: order.sourceAlertId,
   } as any);
+}
+
+async function ensureRuntimeStateTable() {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS app_runtime_state (
+      key text PRIMARY KEY,
+      value text NOT NULL,
+      updated_at timestamp NOT NULL DEFAULT now()
+    )
+  `);
+}
+
+async function getRunStartAt(): Promise<Date> {
+  await ensureRuntimeStateTable();
+  const rows = await db.execute(sql`SELECT value FROM app_runtime_state WHERE key = ${RUN_START_KEY} LIMIT 1`);
+  const raw = Array.isArray((rows as any)?.rows) ? (rows as any).rows[0]?.value : undefined;
+  const parsed = raw ? new Date(String(raw)) : null;
+  if (parsed && !Number.isNaN(parsed.getTime())) return parsed;
+  // First-run default: last 48h so current run isn't polluted by old history.
+  const fallback = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  await db.execute(sql`
+    INSERT INTO app_runtime_state (key, value, updated_at)
+    VALUES (${RUN_START_KEY}, ${fallback.toISOString()}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+  `);
+  return fallback;
+}
+
+async function setRunStartAt(dt: Date) {
+  await ensureRuntimeStateTable();
+  await db.execute(sql`
+    INSERT INTO app_runtime_state (key, value, updated_at)
+    VALUES (${RUN_START_KEY}, ${dt.toISOString()}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+  `);
 }
 
 async function recordPaperCloseFromPosition(params: {
@@ -2071,6 +2109,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       created_at timestamp NOT NULL DEFAULT now()
     )
   `);
+  await ensureRuntimeStateTable();
 
   app.use((req, res, next) => {
     if (!req.path.startsWith("/api")) return next();
@@ -3292,7 +3331,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const date = selectedBacktestDate(req.query.date);
       let positions: any[] = [];
       if (scopeAll) {
-        positions = await db.select().from(backtestPositions).orderBy(desc(backtestPositions.entryTime)).limit(5000);
+        const runStartAt = await getRunStartAt();
+        positions = await db.select().from(backtestPositions)
+          .where(gte(backtestPositions.entryTime, runStartAt))
+          .orderBy(desc(backtestPositions.entryTime))
+          .limit(5000);
       } else if (scopeRecent2) {
         const d0 = etDateOffset(0);
         const d1 = etDateOffset(-1);
@@ -3352,7 +3395,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const date = selectedBacktestDate(req.query.date);
       let positions: any[] = [];
       if (scopeAll) {
-        positions = await db.select().from(backtestPositions).orderBy(desc(backtestPositions.entryTime)).limit(5000);
+        const runStartAt = await getRunStartAt();
+        positions = await db.select().from(backtestPositions)
+          .where(gte(backtestPositions.entryTime, runStartAt))
+          .orderBy(desc(backtestPositions.entryTime))
+          .limit(5000);
       } else if (scopeRecent2) {
         const d0 = etDateOffset(0);
         const d1 = etDateOffset(-1);
@@ -3401,6 +3448,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         db.delete(optionTrades).returning({ id: optionTrades.id }),
         db.delete(brokerPaperOrders).returning({ id: brokerPaperOrders.id }),
       ]);
+      await setRunStartAt(new Date());
       Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
       Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
       res.json({
