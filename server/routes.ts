@@ -3165,7 +3165,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (!byContract.has(k)) byContract.set(k, []);
         byContract.get(k)!.push(p);
       }
-      const nowForDedupe = new Date();
       for (const [k, positions] of byContract.entries()) {
         if (positions.length <= 1) continue;
         const sorted = [...positions].sort((a, b) => {
@@ -3178,14 +3177,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         console.warn(`⚠️ Duplicate OPEN contract ${k}: ${positions.length}. Keeping id=${keep.id}, closing ${closeDupes.length} duplicates.`);
         for (const dup of closeDupes) {
           delete peakPnlByPosId[dup.id];
-          await storage.updateBacktestPosition(dup.id, {
-            currentPrice: String(dup.entryPrice ?? "0.00"),
-            exitPrice: String(dup.entryPrice ?? "0.00"),
-            exitTime: nowForDedupe,
-            exitReason: "VOID",
-            pnlPct: "0.00",
-            status: "CLOSED",
-          });
+          await db.delete(backtestPositions).where(eq(backtestPositions.id, dup.id));
         }
       }
       open = await storage.getOpenBacktestPositions();
@@ -3371,6 +3363,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Keep positions OPEN after market close; no forced EOD finalization.
 
       // Reprice remaining open positions for display (live Polygon price when available)
+      positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           try {
@@ -3422,6 +3415,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
+      positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           try {
