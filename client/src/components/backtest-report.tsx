@@ -59,6 +59,8 @@ interface BrokerOrderWithAlert {
   } | null;
   position: {
     status: string;
+    strikePrice: string | null;
+    expirationDate: string | null;
     pnlPct: number | null;
     exitReason: string | null;
     exitPrice: number | null;
@@ -111,6 +113,18 @@ function formatTimeET(value: string | Date | null | undefined): string {
     hour: "2-digit",
     minute: "2-digit",
     hour12: true,
+  });
+}
+
+function formatExp(value: string | null | undefined): string {
+  if (!value) return "—";
+  const d = new Date(`${value}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toLocaleDateString("en-US", {
+    timeZone: "America/New_York",
+    month: "2-digit",
+    day: "2-digit",
+    year: "2-digit",
   });
 }
 
@@ -613,6 +627,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <th className="text-left px-3 py-2">Symbol</th>
                             <th className="text-left px-3 py-2">Dir</th>
                             <th className="text-left px-3 py-2">Strategy</th>
+                            <th className="text-right px-3 py-2">Strike</th>
+                            <th className="text-right px-3 py-2">Exp</th>
                             <th className="text-right px-3 py-2">Entry</th>
                             <th className="text-right px-3 py-2">Current</th>
                             <th className="text-right px-3 py-2">P&L%</th>
@@ -631,6 +647,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
                                 <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
                                 <td className="px-3 py-2 text-muted-foreground">{strategyLabel[p.strategy] ?? p.strategy}</td>
+                                <td className="px-3 py-2 text-right font-mono">{p.strikePrice ?? "—"}</td>
+                                <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                 <td className="px-3 py-2 text-right font-mono">${entry.toFixed(2)}</td>
                                 <td className="px-3 py-2 text-right font-mono">
                                   ${current.toFixed(2)}
@@ -672,11 +690,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         </div>
                       </div>
                       <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                        <table className="w-full min-w-[680px] text-xs">
+                        <table className="w-full min-w-[860px] text-xs">
                           <thead className="bg-card/80 text-muted-foreground">
                             <tr>
                               <th className="text-left px-3 py-2">Symbol</th>
                               <th className="text-left px-3 py-2">Dir</th>
+                              <th className="text-right px-3 py-2">Strike</th>
+                              <th className="text-right px-3 py-2">Exp</th>
                               <th className="text-right px-3 py-2">Entry</th>
                               <th className="text-right px-3 py-2">Exit</th>
                               <th className="text-right px-3 py-2">P&L%</th>
@@ -691,6 +711,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
                                   <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
                                   <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
+                                  <td className="px-3 py-2 text-right font-mono">{p.strikePrice ?? "—"}</td>
+                                  <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.exitPrice as string ?? p.entryPrice as string).toFixed(2)}</td>
                                   <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
@@ -733,12 +755,14 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               </span>
             </div>
             <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-              <table className="w-full min-w-[1380px] text-xs">
+              <table className="w-full min-w-[1540px] text-xs">
                 <thead className="bg-card/80 text-muted-foreground">
                   <tr>
                     <th className="text-left px-3 py-2">Time (ET)</th>
                     <th className="text-left px-3 py-2">Symbol</th>
                     <th className="text-left px-3 py-2">Side</th>
+                    <th className="text-right px-3 py-2">Strike</th>
+                    <th className="text-right px-3 py-2">Exp</th>
                     <th className="text-right px-3 py-2">Qty</th>
                     <th className="text-right px-3 py-2">Entry</th>
                     <th className="text-right px-3 py-2">Current</th>
@@ -754,7 +778,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 <tbody>
                   {brokerOrdersForLiveScope.length === 0 ? (
                     <tr>
-                      <td colSpan={13} className="px-3 py-3 text-center text-muted-foreground">
+                      <td colSpan={15} className="px-3 py-3 text-center text-muted-foreground">
                         No simulated broker orders yet.
                       </td>
                     </tr>
@@ -767,6 +791,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           {o.side}
                         </span>
                       </td>
+                      <td className="px-3 py-2 text-right font-mono">{o.position?.strikePrice ?? o.alert?.strikePrice ?? "—"}</td>
+                      <td className="px-3 py-2 text-right font-mono">{formatExp(o.position?.expirationDate ?? o.alert?.expirationDate ?? null)}</td>
                       <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
                       <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>
                       <td className="px-3 py-2 text-right font-mono">

@@ -2484,6 +2484,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       ? await db.select({
           alertId: backtestPositions.alertId,
           status: backtestPositions.status,
+          strikePrice: backtestPositions.strikePrice,
+          expirationDate: backtestPositions.expirationDate,
           pnlPct: backtestPositions.pnlPct,
           exitReason: backtestPositions.exitReason,
           exitPrice: backtestPositions.exitPrice,
@@ -2506,6 +2508,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         alert: alertById.get(o.sourceAlertId) ?? null,
         position: pos ? {
           status: String(pos.status),
+          strikePrice: pos.strikePrice != null ? String(pos.strikePrice) : null,
+          expirationDate: pos.expirationDate ? String(pos.expirationDate) : null,
           pnlPct,
           exitReason: pos.exitReason ? String(pos.exitReason) : null,
           exitPrice: pos.exitPrice != null ? Number(pos.exitPrice) : null,
