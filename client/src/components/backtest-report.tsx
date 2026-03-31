@@ -397,65 +397,24 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       return a.winRate - b.winRate;
     });
 
-  // Flat list of all today's trades (open + closed), sorted by entry time — easy to
-  // screenshot or share as a "trade tape" for the day.
-  const allToday = [...positions].sort((a, b) => {
-    const aTime = a.entryTime ? new Date(a.entryTime as unknown as string).getTime() : 0;
-    const bTime = b.entryTime ? new Date(b.entryTime as unknown as string).getTime() : 0;
-    return aTime - bTime;
-  });
-
-  function handleExportCsv() {
-    if (allToday.length === 0) return;
-    const header = [
-      "time_in_et",
-      "time_out_et",
-      "symbol",
-      "direction",
-      "strategy",
-      "entry_price",
-      "exit_or_current_price",
-      "pnl_pct",
-      "status",
-    ];
-    const rows = allToday.map((p) => {
-      const isClosed = p.status === "CLOSED";
-      const entry = parseFloat(p.entryPrice as string ?? "0");
-      const exitOrCurrent = parseFloat(
-        (isClosed ? p.exitPrice : p.currentPrice) as string ?? (p.entryPrice as string),
-      );
-      const pnl = parseFloat(p.pnlPct as string ?? "0");
-      return [
-        formatTimeET(p.entryTime as unknown as string),
-        isClosed ? formatTimeET(p.exitTime as unknown as string) : "",
-        p.symbol,
-        p.direction,
-        strategyLabel[p.strategy] ?? p.strategy,
-        entry.toFixed(2),
-        exitOrCurrent.toFixed(2),
-        pnl.toFixed(2),
-        p.status,
-      ].map((field) => {
-        const s = String(field ?? "");
-        // Quote fields that contain commas or quotes
-        if (s.includes(",") || s.includes("\"")) {
-          return `"${s.replace(/"/g, '""')}"`;
-        }
-        return s;
-      }).join(",");
-    });
-    const csv = [header.join(","), ...rows].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    const today = new Date().toISOString().slice(0, 10);
-    a.download = `profit-snipe-today-${today}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }
+  // Schwab tab top metrics from unique alert-linked positions.
+  const schwabPositionRows = Array.from(new Map(
+    brokerOrders
+      .filter((o) => o.position)
+      .map((o) => [o.sourceAlertId, o.position!]),
+  ).values());
+  const schwabClosed = schwabPositionRows.filter((p) => p.status === "CLOSED");
+  const schwabOpen = schwabPositionRows.filter((p) => p.status === "OPEN");
+  const schwabWins = schwabClosed.filter((p) => (p.pnlPct ?? 0) > 0).length;
+  const schwabLosses = schwabClosed.filter((p) => (p.pnlPct ?? 0) < 0).length;
+  const schwabDecisive = schwabWins + schwabLosses;
+  const schwabWinRate = schwabDecisive ? (schwabWins / schwabDecisive) * 100 : 0;
+  const schwabLossRate = schwabDecisive ? (schwabLosses / schwabDecisive) * 100 : 0;
+  const schwabGrossGainsPct = schwabClosed.filter((p) => (p.pnlPct ?? 0) > 0).reduce((s, p) => s + Number(p.pnlPct ?? 0), 0);
+  const schwabGrossLossesPct = schwabClosed.filter((p) => (p.pnlPct ?? 0) < 0).reduce((s, p) => s + Math.abs(Number(p.pnlPct ?? 0)), 0);
+  const schwabAvgWin = schwabWins ? schwabGrossGainsPct / schwabWins : 0;
+  const schwabAvgLoss = schwabLosses ? -(schwabGrossLossesPct / schwabLosses) : 0;
+  const schwabProfitFactor = schwabGrossLossesPct > 0 ? schwabGrossGainsPct / schwabGrossLossesPct : schwabWins > 0 ? Infinity : 0;
 
   const strategyLabel: Record<string, string> = {
     SINGLE: "Single Stock",
@@ -654,14 +613,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <th className="text-right px-3 py-2">Entry</th>
                             <th className="text-right px-3 py-2">Current</th>
                             <th className="text-right px-3 py-2">P&L%</th>
-                            <th className="text-right px-3 py-2">Drawdown%</th>
                             <th className="text-right px-3 py-2">Status</th>
                           </tr>
                         </thead>
                         <tbody>
                           {openPos.map(p => {
                             const pnl = parseFloat(p.pnlPct as string ?? "0");
-                            const dd = Math.min(pnl, 0); // current drawdown from entry (only negative side)
                             const entry = parseFloat(p.entryPrice as string ?? "0");
                             const current = parseFloat(p.currentPrice as string ?? p.entryPrice as string ?? "0");
                             const isFlatFromEntry = entry > 0 && Math.abs(current - entry) < 0.005 && Math.abs(pnl) < 0.01;
@@ -684,9 +641,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                   )}
                                 </td>
                                 <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
-                                <td className="px-3 py-2 text-right font-mono text-red-400 font-bold">
-                                  {dd === 0 ? "0.00%" : pnlDisplay(dd)}
-                                </td>
                                 <td className="px-3 py-2 text-right">{exitBadge(null)}</td>
                               </tr>
                             );
@@ -748,78 +702,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   );
                 })}
 
-                {allToday.length > 0 && (
-                  <div>
-                    <div className="flex items-center justify-between mb-2 mt-4">
-                      <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
-                        <Clock className="w-4 h-4" /> Today's Trade Tape
-                      </h3>
-                      <div className="flex items-center gap-3">
-                        <span className="text-[10px] text-muted-foreground/60">
-                          {allToday.length} total trades · ordered by entry time (ET)
-                        </span>
-                        <button
-                          onClick={handleExportCsv}
-                          className="text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded border border-border hover:border-primary/60 hover:text-primary transition-colors"
-                        >
-                          Export CSV
-                        </button>
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[980px] text-xs">
-                        <thead className="bg-card/80 text-muted-foreground">
-                          <tr>
-                            <th className="text-left px-3 py-2">Time In (ET)</th>
-                            <th className="text-left px-3 py-2">Time Out</th>
-                            <th className="text-left px-3 py-2">Symbol</th>
-                            <th className="text-left px-3 py-2">Dir</th>
-                            <th className="text-left px-3 py-2">Strategy</th>
-                            <th className="text-right px-3 py-2">Entry</th>
-                            <th className="text-right px-3 py-2">Exit / Current</th>
-                            <th className="text-right px-3 py-2">P&L%</th>
-                            <th className="text-right px-3 py-2">Status</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {allToday.map(p => {
-                            const pnl = parseFloat(p.pnlPct as string ?? "0");
-                            const isClosed = p.status === "CLOSED";
-                            const entry = parseFloat(p.entryPrice as string ?? "0");
-                            const exitOrCurrent = parseFloat(
-                              (isClosed ? p.exitPrice : p.currentPrice) as string ?? (p.entryPrice as string),
-                            );
-                            const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
-                            return (
-                              <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
-                                <td className="px-3 py-2 font-mono text-muted-foreground">
-                                  {formatTimeET(p.entryTime as unknown as string)}
-                                </td>
-                                <td className="px-3 py-2 font-mono text-muted-foreground">
-                                  {isClosed ? formatTimeET(p.exitTime as unknown as string) : "—"}
-                                </td>
-                                <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
-                                <td className="px-3 py-2">
-                                  <span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>
-                                    {displayDir}
-                                  </span>
-                                </td>
-                                <td className="px-3 py-2 text-muted-foreground">{strategyLabel[p.strategy] ?? p.strategy}</td>
-                                <td className="px-3 py-2 text-right font-mono">${entry.toFixed(2)}</td>
-                                <td className="px-3 py-2 text-right font-mono">${exitOrCurrent.toFixed(2)}</td>
-                                <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>
-                                  {pnlDisplay(pnl)}
-                                </td>
-                                <td className="px-3 py-2 text-right">{exitBadge(isClosed ? p.exitReason : null, pnl)}</td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
                 <p className="text-[10px] text-muted-foreground/50 text-center">
                   Unified run tracking: positions remain open until profit target, stop-loss, or manual reset. No fixed 5-day auto-close window.
                 </p>
@@ -831,6 +713,14 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         {/* ── SCHWAB TRADES TAB ───────────────────────────────────────────── */}
         {tab === "schwab" && (
           <div className="mt-6 flex flex-col gap-4">
+            <StatCards cards={[
+              { label: "Decisive Closes", value: String(schwabDecisive), sub: `${schwabOpen.length} open`, color: "text-primary" },
+              { label: "Win Rate", value: schwabDecisive ? `${schwabWinRate.toFixed(0)}%` : "—", sub: `${schwabWins} wins`, color: schwabWinRate >= 50 ? "text-emerald-400" : schwabDecisive > 0 ? "text-orange-400" : "text-muted-foreground" },
+              { label: "Loss Rate", value: schwabDecisive ? `${schwabLossRate.toFixed(0)}%` : "—", sub: `${schwabLosses} losses`, color: schwabLossRate > 50 ? "text-red-400" : schwabLossRate > 0 ? "text-orange-400" : "text-muted-foreground" },
+              { label: "Avg Win", value: schwabWins ? `+${schwabAvgWin.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
+              { label: "Avg Loss", value: schwabLosses ? `${schwabAvgLoss.toFixed(1)}%` : "—", sub: "per loser", color: "text-red-400" },
+              { label: "Profit Factor", value: schwabProfitFactor === Infinity ? "∞" : schwabProfitFactor > 0 ? `${schwabProfitFactor.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: schwabProfitFactor >= 1 ? "text-emerald-400" : schwabProfitFactor > 0 ? "text-red-400" : "text-muted-foreground" },
+            ]} />
             <div className="flex items-center justify-between mb-2">
               <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
                 <BarChart2 className="w-4 h-4" /> Schwab Paper Trades
