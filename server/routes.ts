@@ -1322,6 +1322,17 @@ function toNum(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** CLOSED rows: P&L% from entry vs exit so the tracker never disagrees with the price columns. */
+function normalizeClosedPositionDisplayPnl(p: any): any {
+  if (String(p?.status ?? "") !== "CLOSED") return p;
+  if (String(p.exitReason ?? "").toUpperCase() === "EXPIRED") return p;
+  const entry = toNum(p.entryPrice);
+  const exit = toNum(p.exitPrice ?? p.currentPrice);
+  if (entry <= 0 || !Number.isFinite(exit)) return p;
+  const pnl = ((exit - entry) / entry) * 100;
+  return { ...p, pnlPct: pnl.toFixed(2) };
+}
+
 function summarizeTodayBacktest(positions: any[]) {
   const openPos = positions.filter((p) => p.status === "OPEN");
   const closed = positions.filter((p) => p.status === "CLOSED");
@@ -2475,9 +2486,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const linkedPositions = ids.length > 0
       ? await db.select({
           alertId: backtestPositions.alertId,
+          symbol: backtestPositions.symbol,
           status: backtestPositions.status,
           strikePrice: backtestPositions.strikePrice,
           expirationDate: backtestPositions.expirationDate,
+          optionType: backtestPositions.optionType,
+          optionIV: backtestPositions.optionIV,
+          entryPrice: backtestPositions.entryPrice,
           pnlPct: backtestPositions.pnlPct,
           exitReason: backtestPositions.exitReason,
           exitPrice: backtestPositions.exitPrice,
@@ -2485,7 +2500,40 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }).from(backtestPositions).where(inArray(backtestPositions.alertId, ids))
       : [];
     const alertById = new Map(alerts.map((a) => [a.id, a]));
-    const posByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
+    const rawPosByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
+    const posPairs = await Promise.all(
+      Array.from(rawPosByAlertId.entries()).map(async ([alertId, pos]) => {
+        let out: any = { ...pos };
+        if (String(pos.status) === "CLOSED") {
+          out = normalizeClosedPositionDisplayPnl(out);
+        } else if (
+          String(pos.status) === "OPEN" &&
+          pos.strikePrice &&
+          pos.expirationDate &&
+          pos.symbol
+        ) {
+          try {
+            const { currentPremium, pnlPct } = await repriceOptionPositionAsync({
+              entryPrice: pos.entryPrice != null ? String(pos.entryPrice) : null,
+              strikePrice: pos.strikePrice != null ? String(pos.strikePrice) : null,
+              optionIV: pos.optionIV != null ? String(pos.optionIV) : null,
+              expirationDate: pos.expirationDate != null ? String(pos.expirationDate) : null,
+              optionType: pos.optionType != null ? String(pos.optionType) : null,
+              symbol: String(pos.symbol),
+            });
+            out = {
+              ...out,
+              currentPrice: currentPremium.toFixed(2),
+              pnlPct: pnlPct.toFixed(2),
+            };
+          } catch {
+            /* keep raw */
+          }
+        }
+        return [alertId, out] as const;
+      }),
+    );
+    const posByAlertId = new Map(posPairs);
     const linked = orders.map((o) => {
       const pos = posByAlertId.get(o.sourceAlertId) ?? null;
       const pnlPct = pos?.pnlPct != null ? Number(pos.pnlPct) : null;
@@ -3374,6 +3422,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Reprice remaining open positions for display (live Polygon price when available)
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
       const enriched = await Promise.all(positions.map(async (p) => {
+        if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           try {
             const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
@@ -3426,6 +3475,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
       const enriched = await Promise.all(positions.map(async (p) => {
+        if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           try {
             const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
