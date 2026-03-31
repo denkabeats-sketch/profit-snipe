@@ -116,11 +116,24 @@ function formatTimeET(value: string | Date | null | undefined): string {
   });
 }
 
+/** Expiration as stored: YYYY-MM-DD from the chain (no TZ shift). Weekday shows that weeklies are normal. */
 function formatExp(value: string | null | undefined): string {
   if (!value) return "—";
   const m = String(value).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (m) return `${m[2]}/${m[3]}/${m[1].slice(2)}`;
-  return String(value);
+  if (!m) return String(value);
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const cal = new Date(Date.UTC(y, mo - 1, d));
+  if (cal.getUTCFullYear() !== y || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== d) {
+    return `${m[2]}/${m[3]}/${m[1].slice(2)} (bad date)`;
+  }
+  const dow = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][cal.getUTCDay()];
+  return `${m[2].padStart(2, "0")}/${m[3].padStart(2, "0")}/${m[1].slice(2)} ${dow}`;
+}
+
+function expTitle(): string {
+  return "Expiration from Polygon (OCC date). Includes weekly cycles — not only 3rd Friday monthlies.";
 }
 
 const POLYGON_SYMBOLS = [
@@ -623,7 +636,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <th className="text-left px-3 py-2">Dir</th>
                             <th className="text-left px-3 py-2">Strategy</th>
                             <th className="text-right px-3 py-2">Strike</th>
-                            <th className="text-right px-3 py-2">Exp</th>
+                            <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                             <th className="text-right px-3 py-2">Entry</th>
                             <th className="text-right px-3 py-2">Current</th>
                             <th className="text-right px-3 py-2">P&L%</th>
@@ -691,7 +704,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               <th className="text-left px-3 py-2">Symbol</th>
                               <th className="text-left px-3 py-2">Dir</th>
                               <th className="text-right px-3 py-2">Strike</th>
-                              <th className="text-right px-3 py-2">Exp</th>
+                              <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                               <th className="text-right px-3 py-2">Entry</th>
                               <th className="text-right px-3 py-2">Exit</th>
                               <th className="text-right px-3 py-2">P&L%</th>
@@ -757,7 +770,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     <th className="text-left px-3 py-2">Symbol</th>
                     <th className="text-left px-3 py-2">Side</th>
                     <th className="text-right px-3 py-2">Strike</th>
-                    <th className="text-right px-3 py-2">Exp</th>
+                    <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                     <th className="text-right px-3 py-2">Qty</th>
                     <th className="text-right px-3 py-2">Entry</th>
                     <th className="text-right px-3 py-2">Current</th>
