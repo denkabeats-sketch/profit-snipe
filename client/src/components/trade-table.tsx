@@ -8,6 +8,7 @@ import {
   contractPassesVolOiFilter,
   COND_NOTIONAL_MIN,
   COND_BLOCK_MIN,
+  alertFilterHitCount,
 } from "@shared/scanner-filters";
 import { Zap, Star, StarOff, Lock } from "lucide-react";
 import { useWatchlist } from "@/hooks/use-watchlist";
@@ -48,7 +49,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
       const orbLow = Number(t.openingLow);
       const isCall = t.optionType.toUpperCase() === "CALL";
       const cOrb = stockPrice > 0 && orbHigh > 0 && orbLow > 0 && (isCall ? stockPrice > orbHigh : stockPrice < orbLow);
-      const cGamma = gamma >= 0.005;
+      const cGamma = gamma >= COND_GAMMA_MIN;
       const cVolOI = oi > 0 && volume / oi >= 0.8;
       const cNotional = volume * premium * 100 >= 75_000;
       const cBlock = volume >= 150;
@@ -117,12 +118,22 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const isCall    = trade.optionType.toUpperCase() === "CALL";
 
                 // 5-condition scoring — UI thresholds mirror server COND_* values
-                const cOrb        = isCall ? stockPrice > orbHigh : stockPrice < orbLow;
+                const cOrb        = stockPrice > 0 && orbHigh > 0 && orbLow > 0 && (isCall ? stockPrice > orbHigh : stockPrice < orbLow);
                 const cGamma      = gamma >= COND_GAMMA_MIN;
                 const cVolOI      = contractPassesVolOiFilter({ volume, openInterest: oi });
                 const cNotional   = (volume * premium * 100) >= COND_NOTIONAL_MIN;
                 const cBlock      = volume >= COND_BLOCK_MIN;
-                const totalHits   = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
+                const persistedHits = trade.filterHits != null && trade.filterHits !== undefined ? Number(trade.filterHits) : null;
+                const totalHits =
+                  persistedHits != null && Number.isFinite(persistedHits)
+                    ? persistedHits
+                    : alertFilterHitCount({
+                        orbBreakout: cOrb,
+                        gamma,
+                        volume,
+                        openInterest: oi,
+                        premium,
+                      });
                 const allFive     = totalHits === 5;
                 if (totalHits < 3) return null;
 

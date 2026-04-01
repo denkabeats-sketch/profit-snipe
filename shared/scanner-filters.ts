@@ -32,3 +32,24 @@ export function contractPassesVolOiFilter(c: { volume: number; openInterest: num
   // Hard: require volume strictly greater than open interest.
   return v > oi;
 }
+
+/** Five-filter count for UI + scanner (ORB + gamma + V/OI + notional + block). */
+export function alertFilterHitCount(input: {
+  orbBreakout: boolean;
+  gamma: number;
+  volume: number;
+  openInterest: number;
+  premium: number;
+}): number {
+  const v = input.volume ?? 0;
+  const oi = input.openInterest ?? 0;
+  const prem = input.premium ?? 0;
+  const notional = v * prem * 100;
+  return [
+    input.orbBreakout,
+    input.gamma >= COND_GAMMA_MIN,
+    contractPassesVolOiFilter({ volume: v, openInterest: oi }),
+    notional >= COND_NOTIONAL_MIN,
+    v >= COND_BLOCK_MIN,
+  ].filter(Boolean).length;
+}

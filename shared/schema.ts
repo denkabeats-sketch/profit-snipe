@@ -32,6 +32,8 @@ export const optionTrades = pgTable("option_trades", {
   stockPrice: numeric("stock_price"),
   openingHigh: numeric("opening_high"),
   openingLow: numeric("opening_low"),
+  /** Snapshotted at alert generation (3–5); avoids live price ORB drift vs table. */
+  filterHits: integer("filter_hits"),
   timestamp: timestamp("timestamp").defaultNow().notNull(),
 });
 

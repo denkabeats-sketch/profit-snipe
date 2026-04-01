@@ -10,6 +10,7 @@ import {
   COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_MULTIPLE,
   contractPassesVolOiFilter,
+  alertFilterHitCount,
 } from "@shared/scanner-filters";
 import { 
   BarChart, 
@@ -692,22 +693,33 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             const volume  = Number(t.volume);
             const oi      = Number(t.openInterest);
             const prem    = Number(t.premium);
-            const spot    = detailSpot;
+            const spotAtAlert = Number(t.stockPrice);
+            const liveSpot = livePrices?.[t.symbol] ?? spotAtAlert;
             const orbH    = Number(t.openingHigh);
             const orbL    = Number(t.openingLow);
             const isCall  = t.optionType?.toUpperCase() === "CALL";
             const notional = volume * prem * 100;
             const volOIPass = contractPassesVolOiFilter({ volume, openInterest: oi });
             const volOI = oi > 0 ? volume / oi : 0;
+            const orbPassAtAlert = isCall ? spotAtAlert > orbH : spotAtAlert < orbL;
+            const orbPassLive = isCall ? liveSpot > orbH : liveSpot < orbL;
 
             const conditions = [
               {
                 key: "ORB",
                 label: "Opening Range Break",
-                pass: isCall ? spot > orbH : spot < orbL,
+                pass: orbPassAtAlert,
                 detail: isCall
-                  ? `$${spot.toFixed(2)} > $${orbH.toFixed(2)} high`
-                  : `$${spot.toFixed(2)} < $${orbL.toFixed(2)} low`,
+                  ? `$${spotAtAlert.toFixed(2)} > $${orbH.toFixed(2)} high (at alert)${
+                      Math.abs(spotAtAlert - liveSpot) > 0.008
+                        ? ` · live $${liveSpot.toFixed(2)} ${orbPassLive ? "still outside" : "now inside"} ORB`
+                        : ""
+                    }`
+                  : `$${spotAtAlert.toFixed(2)} < $${orbL.toFixed(2)} low (at alert)${
+                      Math.abs(spotAtAlert - liveSpot) > 0.008
+                        ? ` · live $${liveSpot.toFixed(2)} ${orbPassLive ? "still outside" : "now inside"} ORB`
+                        : ""
+                    }`,
                 color: "orange",
               },
               {
@@ -742,7 +754,16 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               },
             ] as const;
 
-            const passCount = conditions.filter(c => c.pass).length;
+            const persistedHits = t.filterHits != null && t.filterHits !== undefined ? Number(t.filterHits) : NaN;
+            const passCount = Number.isFinite(persistedHits)
+              ? persistedHits
+              : alertFilterHitCount({
+                  orbBreakout: orbPassAtAlert,
+                  gamma,
+                  volume,
+                  openInterest: oi,
+                  premium: prem,
+                });
 
             const colorMap: Record<string, string> = {
               orange: "text-orange-400 border-orange-400/30 bg-orange-400/5",

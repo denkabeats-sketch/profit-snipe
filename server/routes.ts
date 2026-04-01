@@ -14,6 +14,7 @@ import {
   COND_BLOCK_MIN,
   conditionsMet,
   contractPassesVolOiFilter,
+  alertFilterHitCount,
 } from "@shared/scanner-filters";
 import { db } from "./db";
 import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
@@ -1768,14 +1769,13 @@ function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
 }
 
 function scannerFilterHits(c: OptionChainContract): number {
-  const notional = (c.volume ?? 0) * (c.premium ?? 0) * 100;
-  return [
-    true, // ORB already satisfied before contract ranking
-    (c.gamma ?? 0) >= COND_GAMMA_MIN,
-    contractPassesVolOiFilter(c),
-    notional >= COND_NOTIONAL_MIN,
-    (c.volume ?? 0) >= COND_BLOCK_MIN,
-  ].filter(Boolean).length;
+  return alertFilterHitCount({
+    orbBreakout: true,
+    gamma: c.gamma ?? 0,
+    volume: c.volume ?? 0,
+    openInterest: c.openInterest ?? 0,
+    premium: c.premium ?? 0,
+  });
 }
 
 function pickContractForAlert(qualifying: OptionChainContract[], spot: number): OptionChainContract {
@@ -1786,14 +1786,27 @@ function pickContractForAlert(qualifying: OptionChainContract[], spot: number): 
     notional: (c.volume ?? 0) * (c.premium ?? 0) * 100,
   }));
   const byHits = (h: number) => scored.filter((x) => x.hits === h);
-  // Prefer 4/5 then 3/5 so these are not starved by constant 5/5 picks.
-  const pool = byHits(4).length ? byHits(4) : (byHits(3).length ? byHits(3) : scored);
-  pool.sort((a, b) => {
+  const tiers = ([3, 4, 5] as const)
+    .map((h) => ({ h, rows: byHits(h) }))
+    .filter((t) => t.rows.length > 0);
+  if (tiers.length === 0) return qualifying[0];
+  // Weight lower hit tiers so 3/5 and 4/5 actually surface when present (4:2:1).
+  const weights = tiers.map((t) => (t.h === 3 ? 4 : t.h === 4 ? 2 : 1));
+  let r = Math.random() * weights.reduce((a, b) => a + b, 0);
+  let chosen = tiers[0];
+  for (let i = 0; i < tiers.length; i++) {
+    r -= weights[i];
+    if (r <= 0) {
+      chosen = tiers[i];
+      break;
+    }
+  }
+  chosen.rows.sort((a, b) => {
     if (Math.abs(a.atmDist - b.atmDist) > 0.0001) return a.atmDist - b.atmDist;
     if (Math.abs(a.notional - b.notional) > 1) return b.notional - a.notional;
     return (b.c.gamma ?? 0) - (a.c.gamma ?? 0);
   });
-  return pool[0].c;
+  return chosen.rows[0].c;
 }
 
 async function generateQualifiedTrade() {
@@ -1986,14 +1999,13 @@ async function generateQualifiedTrade() {
     }
 
     // Final safety gate: require at least 3/5 total filters
-    const bestNotional = best.volume * best.premium * 100;
-    const finalHits = [
-      true, // orb: reaching this point means last closed 5m candle is outside ORB
-      best.gamma >= COND_GAMMA_MIN,
-      contractPassesVolOiFilter(best),
-      bestNotional >= COND_NOTIONAL_MIN,
-      best.volume >= COND_BLOCK_MIN,
-    ].filter(Boolean).length;
+    const finalHits = alertFilterHitCount({
+      orbBreakout: true,
+      gamma: best.gamma,
+      volume: best.volume,
+      openInterest: best.openInterest,
+      premium: best.premium,
+    });
     if (finalHits < MIN_FILTER_HITS_REQUIRED) { blocked.finalGate++; continue; }
 
     // Cooldown + direction are applied after a successful DB insert (live scanner).
@@ -2012,6 +2024,7 @@ async function generateQualifiedTrade() {
       stockPrice:        S.toFixed(2),
       openingHigh:       orbHigh.toFixed(2),
       openingLow:        orbLow.toFixed(2),
+      filterHits:        finalHits,
     };
   }
 
@@ -2258,14 +2271,13 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       const best = pickContractForAlert(pool, S);
 
       // Final safety gate for backfill too: require at least 3/5 total filters
-      const bestNotional = best.volume * best.premium * 100;
-      const finalHits = [
-        true, // orb: reaching this point means we are outside ORB
-        best.gamma >= COND_GAMMA_MIN,
-        contractPassesVolOiFilter(best),
-        bestNotional >= COND_NOTIONAL_MIN,
-        best.volume >= COND_BLOCK_MIN,
-      ].filter(Boolean).length;
+      const finalHits = alertFilterHitCount({
+        orbBreakout: true,
+        gamma: best.gamma,
+        volume: best.volume,
+        openInterest: best.openInterest,
+        premium: best.premium,
+      });
       if (finalHits < MIN_FILTER_HITS_REQUIRED) continue;
 
       lastAlertBarTime[symbol] = barEnd;
@@ -2296,6 +2308,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
           stockPrice: String(S.toFixed(2)),
           openingHigh: String(orbH.toFixed(2)),
           openingLow: String(orbL.toFixed(2)),
+          filterHits: finalHits,
           timestamp: new Date(barEnd),
         } as any);
         if (row) {
@@ -2315,6 +2328,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
 // Route registration
 // ---------------------------------------------------------------------------
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`);
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
       id text PRIMARY KEY,
