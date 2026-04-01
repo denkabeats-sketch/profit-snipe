@@ -254,17 +254,14 @@ export function VolumeChart({ trades }: VolumeChartProps) {
 
       // 1) Real Polygon option flow (preferred)
       const flow = optionsFlow[o.symbol];
-      let calls: number;
-      let puts: number;
+      let calls = 0;
+      let puts = 0;
       if (flow && (flow.callVol > 0 || flow.putVol > 0)) {
         calls = flow.callVol;
         puts  = flow.putVol;
       } else if (tradeMap[o.symbol]) {
         calls = tradeMap[o.symbol].calls;
         puts  = tradeMap[o.symbol].puts;
-      } else {
-        calls = isCall ? score : isPut ? score * 0.12 : score * 0.5;
-        puts  = isPut  ? score : isCall ? score * 0.12 : score * 0.5;
       }
 
       return {
@@ -415,6 +412,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       {highlightedTrade && (() => {
         const liveSpot = livePrices?.[highlightedTrade.symbol];
         const spotDisplay = liveSpot ?? Number(highlightedTrade.stockPrice);
+        const detailSpot = liveSpot ?? Number(highlightedTrade.stockPrice);
         const detectedStrike = Number(highlightedTrade.strikePrice);
         const pctFromSpot = liveSpot ? ((detectedStrike - liveSpot) / liveSpot * 100) : null;
         const otmLabel = pctFromSpot !== null
@@ -453,10 +451,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               </Button>
             </div>
 
-            <div className="h-[300px] w-full relative border border-border/50 rounded-lg bg-background/50 overflow-x-auto overflow-y-hidden">
+            <div className="h-[300px] w-full relative border border-border/50 rounded-lg bg-background/50 overflow-hidden">
               {gammaTrendData.length > 1 ? (
-                <div style={{ minWidth: `${Math.max(gammaTrendData.length * 68, 700)}px`, height: '100%' }}>
-                <ComposedChart width={Math.max(gammaTrendData.length * 68, 700)} height={300} data={gammaTrendData} margin={{ top: 16, right: 24, left: -10, bottom: 28 }}>
+                <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={gammaTrendData} margin={{ top: 16, right: 24, left: -10, bottom: 28 }}>
                     <defs>
                       <linearGradient id="gammaGrad" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="5%"  stopColor="hsl(var(--primary))" stopOpacity={0.35}/>
@@ -537,7 +535,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       <Label value={`K $${(() => { const v = detectedStrike; return v % 1 === 0 ? v.toFixed(0) : v.toFixed(2); })()}`} position="insideTopRight" fill="hsl(var(--warning))" fontSize={9} />
                     </ReferenceLine>
                   </ComposedChart>
-                </div>
+                </ResponsiveContainer>
               ) : (
                 <div className="flex flex-col items-center justify-center h-full text-muted-foreground text-xs gap-2">
                   <Activity className="w-6 h-6 opacity-30" />
@@ -640,7 +638,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             const volume  = Number(t.volume);
             const oi      = Number(t.openInterest);
             const prem    = Number(t.premium);
-            const spot    = Number(t.stockPrice);
+            const spot    = detailSpot;
             const orbH    = Number(t.openingHigh);
             const orbL    = Number(t.openingLow);
             const isCall  = t.optionType?.toUpperCase() === "CALL";
@@ -738,7 +736,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
           {(() => {
             const t = highlightedTrade;
             if (!t) return null;
-            const spot  = Number(t.stockPrice);
+            const spot  = detailSpot;
             const orbH  = Number(t.openingHigh);
             const orbL  = Number(t.openingLow);
             const isCall = t.optionType?.toUpperCase() === "CALL";
@@ -862,7 +860,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             <div className="mb-3 h-[180px] w-full border border-border/50 rounded-xl bg-slate-950 p-3 relative overflow-hidden shadow-inner">
             <div className="absolute top-4 left-5 z-10">
               <div className="flex items-center gap-2">
-                <span className="text-base font-mono font-black text-white tracking-tighter">${Number(highlightedTrade?.stockPrice || 0).toFixed(2)}</span>
+                <span className="text-base font-mono font-black text-white tracking-tighter">${detailSpot.toFixed(2)}</span>
                 <Badge className="bg-blue-500 text-white hover:bg-blue-600 text-[10px] font-bold px-2 py-0">SPOT</Badge>
                 {ohlcBars && ohlcBars.length > 1 && (() => {
                   const last = ohlcBars[ohlcBars.length - 1];
