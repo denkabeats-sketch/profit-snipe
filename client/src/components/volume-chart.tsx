@@ -344,6 +344,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     return null;
   };
 
+  const detailSpot = highlightedTrade
+    ? (livePrices?.[highlightedTrade.symbol] ?? Number(highlightedTrade.stockPrice))
+    : 0;
+
   return (
     <div className="flex flex-col gap-6">
       {activeAlert && (
