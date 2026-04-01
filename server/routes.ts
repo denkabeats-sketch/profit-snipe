@@ -1738,6 +1738,19 @@ const MIN_PREMIUM      = 1.65;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
+const scannerDiagnostics: {
+  lastRunAt: number;
+  activeSymbols: number;
+  blocked: Record<string, number>;
+  lastOutcome: "no_active_symbols" | "blocked" | "qualified";
+  lastQualifiedTrade: null | { symbol: string; optionType: string; premium: number; expirationDate: string; strikePrice: number; at: number };
+} = {
+  lastRunAt: 0,
+  activeSymbols: 0,
+  blocked: {},
+  lastOutcome: "blocked",
+  lastQualifiedTrade: null,
+};
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
@@ -1755,6 +1768,7 @@ function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
 }
 
 async function generateQualifiedTrade() {
+  scannerDiagnostics.lastRunAt = Date.now();
   const now = Date.now();
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
@@ -1772,7 +1786,10 @@ async function generateQualifiedTrade() {
   }
 
   const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
+  scannerDiagnostics.activeSymbols = activeSymbols.length;
   if (activeSymbols.length === 0) {
+    scannerDiagnostics.lastOutcome = "no_active_symbols";
+    scannerDiagnostics.blocked = { noActiveSymbols: 1 };
     if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrade: 0 active symbols (ORB not locked or no prices)");
     return null;
   }
@@ -1976,6 +1993,8 @@ async function generateQualifiedTrade() {
     lastScannerDiagLogAt = now;
     console.log("ℹ️ Scanner blocked breakdown:", blocked);
   }
+  scannerDiagnostics.lastOutcome = "blocked";
+  scannerDiagnostics.blocked = { ...blocked };
   return null;
 }
 
@@ -3279,6 +3298,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       const trade = await generateQualifiedTrade();
       if (trade) {
+        scannerDiagnostics.lastOutcome = "qualified";
+        scannerDiagnostics.lastQualifiedTrade = {
+          symbol: trade.symbol,
+          optionType: trade.optionType,
+          premium: Number(trade.premium),
+          expirationDate: trade.expirationDate,
+          strikePrice: Number(trade.strikePrice),
+          at: Date.now(),
+        };
         // Race-safe: any alert for this symbol in the cooldown window blocks (any strike).
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
         const recentSameSymbol = await db.select({ id: optionTrades.id }).from(optionTrades).where(
@@ -3868,6 +3896,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/prices", async (_req, res) => {
     try { res.json(await fetchLivePrices()); }
     catch { res.status(500).json({ message: "Failed to fetch live prices" }); }
+  });
+
+  app.get("/api/scanner/health", async (_req, res) => {
+    try {
+      const prices = await fetchLivePrices();
+      const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
+      const priced = Object.keys(prices).length;
+      const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
+      res.json({
+        ok: true,
+        marketOpen: isMarketOpen(),
+        pricedSymbols: priced,
+        orbLockedSymbols: locked,
+        connectedSchwabUsers: connectedUsers,
+        diagnostics: scannerDiagnostics,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, message: "scanner health failed", error: String(err) });
+    }
   });
 
   type LargeFlowOrder = {
