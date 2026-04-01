@@ -566,28 +566,49 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             {gammaTrendData.length > 0 && (
               <div className="rounded-lg border border-border/50 bg-background/40 p-3">
                 <div className="flex items-center justify-between mb-2">
-                  <h4 className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                  <h4 className="text-[11px] font-black uppercase tracking-widest text-white">
                     Gamma By Strike
                   </h4>
                   <span className="text-[10px] font-mono text-primary">
                     Peak @ ${gammaTrendData.reduce((a, b) => (a.gamma > b.gamma ? a : b)).strike.toFixed(2)}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-36 overflow-y-auto">
-                  {gammaTrendData.map((g, idx) => (
-                    <div
-                      key={`${g.strike}-${idx}`}
-                      className={cn(
-                        "rounded border px-2 py-1 font-mono text-[10px] flex items-center justify-between",
-                        g.isDetected
-                          ? "border-[hsl(var(--warning))]/50 bg-[hsl(var(--warning))]/10 text-[hsl(var(--warning))]"
-                          : "border-border/50 bg-card/50 text-muted-foreground",
-                      )}
-                    >
-                      <span>${g.strike.toFixed(2)}</span>
-                      <span className="font-bold">{g.gamma.toFixed(4)}</span>
-                    </div>
-                  ))}
+                <div className="overflow-x-auto max-h-44 overflow-y-auto rounded border border-border/40">
+                  <table className="w-full text-[10px] font-mono">
+                    <thead className="bg-card/80 text-muted-foreground">
+                      <tr>
+                        <th className="px-2 py-1 text-left">Strike</th>
+                        <th className="px-2 py-1 text-right">Gamma</th>
+                        <th className="px-2 py-1 text-right">Dist %</th>
+                        <th className="px-2 py-1 text-right">Vol</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {gammaTrendData.map((g, idx) => {
+                        const distPct = detailSpot > 0 ? ((g.strike - detailSpot) / detailSpot) * 100 : 0;
+                        return (
+                          <tr
+                            key={`${g.strike}-${idx}`}
+                            className={cn(
+                              "border-t border-border/30",
+                              g.isDetected && "bg-[hsl(var(--warning))]/10",
+                            )}
+                          >
+                            <td className={cn("px-2 py-1", g.isDetected ? "text-[hsl(var(--warning))] font-bold" : "text-foreground")}>
+                              ${g.strike.toFixed(2)}
+                            </td>
+                            <td className={cn("px-2 py-1 text-right", g.gamma > 0.01 ? "text-emerald-300 font-bold" : "text-muted-foreground")}>
+                              {g.gamma.toFixed(4)}
+                            </td>
+                            <td className={cn("px-2 py-1 text-right", distPct >= 0 ? "text-emerald-400/80" : "text-rose-400/80")}>
+                              {distPct >= 0 ? "+" : ""}{distPct.toFixed(2)}%
+                            </td>
+                            <td className="px-2 py-1 text-right text-muted-foreground">{Number(g.volume).toLocaleString()}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             )}
