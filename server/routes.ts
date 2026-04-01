@@ -1767,6 +1767,35 @@ function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
   return "NEUTRAL";
 }
 
+function scannerFilterHits(c: OptionChainContract): number {
+  const notional = (c.volume ?? 0) * (c.premium ?? 0) * 100;
+  return [
+    true, // ORB already satisfied before contract ranking
+    (c.gamma ?? 0) >= COND_GAMMA_MIN,
+    contractPassesVolOiFilter(c),
+    notional >= COND_NOTIONAL_MIN,
+    (c.volume ?? 0) >= COND_BLOCK_MIN,
+  ].filter(Boolean).length;
+}
+
+function pickContractForAlert(qualifying: OptionChainContract[], spot: number): OptionChainContract {
+  const scored = qualifying.map((c) => ({
+    c,
+    hits: scannerFilterHits(c),
+    atmDist: Math.abs((c.strikePrice - spot) / Math.max(spot, 1)),
+    notional: (c.volume ?? 0) * (c.premium ?? 0) * 100,
+  }));
+  const byHits = (h: number) => scored.filter((x) => x.hits === h);
+  // Prefer 4/5 then 3/5 so these are not starved by constant 5/5 picks.
+  const pool = byHits(4).length ? byHits(4) : (byHits(3).length ? byHits(3) : scored);
+  pool.sort((a, b) => {
+    if (Math.abs(a.atmDist - b.atmDist) > 0.0001) return a.atmDist - b.atmDist;
+    if (Math.abs(a.notional - b.notional) > 1) return b.notional - a.notional;
+    return (b.c.gamma ?? 0) - (a.c.gamma ?? 0);
+  });
+  return pool[0].c;
+}
+
 async function generateQualifiedTrade() {
   scannerDiagnostics.lastRunAt = Date.now();
   const now = Date.now();
@@ -1939,10 +1968,7 @@ async function generateQualifiedTrade() {
       continue;
     }
 
-    const best = [...qualifying].sort((a, b) => {
-      if (Math.abs(a.gamma - b.gamma) > 0.001) return b.gamma - a.gamma;
-      return (b.volume * b.premium * 100) - (a.volume * a.premium * 100);
-    })[0];
+    const best = pickContractForAlert(qualifying, S);
 
     const sideNotional = best.volume * best.premium * 100;
     if (optionType === "CALL") {
@@ -2229,10 +2255,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       const pool = qualifying;
       if (pool.length === 0) continue;
 
-      const best = pool.sort((a, b) => {
-        if (Math.abs(a.gamma - b.gamma) > 0.001) return b.gamma - a.gamma;
-        return (b.volume * b.premium * 100) - (a.volume * a.premium * 100);
-      })[0];
+      const best = pickContractForAlert(pool, S);
 
       // Final safety gate for backfill too: require at least 3/5 total filters
       const bestNotional = best.volume * best.premium * 100;
