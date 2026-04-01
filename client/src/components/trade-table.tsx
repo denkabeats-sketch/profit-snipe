@@ -28,6 +28,13 @@ function formatTimeET(value: string | Date): string {
   }).format(new Date(value));
 }
 
+function formatLargeNotional(notional: number): string {
+  if (!Number.isFinite(notional) || notional <= 0) return "$0";
+  if (notional >= 1_000_000) return `$${(notional / 1_000_000).toFixed(2)}M`;
+  if (notional >= 1_000) return `$${(notional / 1_000).toFixed(0)}k`;
+  return `$${notional.toFixed(0)}`;
+}
+
 export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableProps) {
   const { watchlist, addToWatchlist, removeFromWatchlist } = useWatchlist();
   const { visibleTrades, hiddenCount } = useMemo(() => {
@@ -214,7 +221,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                       ${premium.toFixed(2)}
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right font-mono", cNotional && "text-emerald-300 font-bold")}>
-                      {notional >= 1000 ? `$${(notional / 1000).toFixed(0)}k` : `$${notional.toFixed(0)}`}
+                      {formatLargeNotional(notional)}
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right", cBlock && "text-[hsl(var(--warning))] font-bold")}>
                       {volume.toLocaleString()}
