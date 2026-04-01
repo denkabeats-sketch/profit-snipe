@@ -333,7 +333,6 @@ const LIVE_PUT_THRESH: Record<string, number> = {
   PLTR: 0.0050, ARM: 0.0050, NOW: 0.0040, ABNB: 0.0050,
   SNOW: 0.0040, PANW: 0.0040, CRWD: 0.0050, TSLA: 0.0050,
 };
-const POLYGON_KEY = process.env.POLYGON_API_KEY ?? "";
 const FORCE_MARKET_OPEN = process.env.FORCE_MARKET_OPEN === "true";
 
 // Real-world typical single-stock IV as a multiple of VIX
@@ -433,6 +432,79 @@ type SchwabOAuthEnv = {
 const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
 const schwabPaperTokensByUserId = new Map<number, SchwabTokenSet>();
 const pendingSchwabStates = new Map<string, { userId: number; createdAt: number; app: SchwabAppKind }>();
+
+async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKind): Promise<SchwabTokenSet> {
+  const cfg = getSchwabOAuthEnv(app);
+  const clientId = cfg.clientId;
+  const clientSecret = cfg.clientSecret;
+  if (!clientId || !clientSecret) throw new Error("Schwab OAuth env vars missing");
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: old.refreshToken,
+  });
+  const enc = (v: string) => encodeURIComponent(v);
+  const basicRaw = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+  const basicEncoded = Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString("base64");
+  const attempts: Array<{ headers: Record<string, string>; body: string }> = [
+    { headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
+    { headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
+    { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
+  ];
+  for (const a of attempts) {
+    const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+    if (!resp.ok) continue;
+    const json = await resp.json() as any;
+    const accessToken = String(json?.access_token ?? "");
+    const refreshToken = String(json?.refresh_token ?? old.refreshToken);
+    const expiresInSec = Number(json?.expires_in ?? 1800);
+    if (!accessToken) continue;
+    return {
+      accessToken,
+      refreshToken,
+      expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
+      scope: typeof json?.scope === "string" ? json.scope : old.scope,
+    };
+  }
+  throw new Error("Schwab token refresh failed");
+}
+
+async function getAnyValidSchwabAccessToken(): Promise<string | null> {
+  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
+  if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
+  const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
+    { app: "default", map: schwabTokensByUserId },
+    { app: "paper", map: schwabPaperTokensByUserId },
+  ];
+  for (const src of sources) {
+    for (const [userId, tok] of Array.from(src.map.entries())) {
+      try {
+        let active = tok;
+        if (Date.now() >= tok.expiresAt - 30_000) {
+          active = await refreshSchwabTokensTopLevel(tok, src.app);
+          src.map.set(userId, active);
+          await saveSchwabTokensForUser(userId, active, src.app);
+        }
+        if (active.accessToken) return active.accessToken;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null> {
+  const token = await getAnyValidSchwabAccessToken();
+  if (!token) return null;
+  const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
+  try {
+    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
 
 function getSchwabOAuthEnv(app: SchwabAppKind): SchwabOAuthEnv {
   if (app === "paper") {
@@ -825,32 +897,25 @@ const PRICE_TTL = 15_000;
 const PRICE_MAX_AGE_MS = 45_000;
 let isFetchingPrices = false;
 
-// Polygon snapshot only — every value comes from this response (no 5m/DB/synthetic spot).
+// Schwab-only stock snapshot path.
 async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
-  try {
-    const res = await fetch(
-      `https://api.polygon.io/v2/snapshot/locale/us/markets/stocks/tickers/${symbol}?apiKey=${POLYGON_KEY}`,
-      { headers: { "User-Agent": "GammaScout/1.0" } }
-    );
-    if (!res.ok) return null;
-    const json = await res.json() as any;
-    const t = json?.ticker;
-    const bid = t?.last_quote?.bid ?? t?.last_quote?.bid_price ?? t?.lastQuote?.p;
-    const ask = t?.last_quote?.ask ?? t?.last_quote?.ask_price ?? t?.lastQuote?.P;
-    const quoteMid =
-      typeof bid === "number" && typeof ask === "number" && bid > 0 && ask > 0
-        ? (bid + ask) / 2
-        : null;
-    const lastTrade = t?.lastTrade?.p;
-    const dayC = t?.day?.c;
-    const minC = t?.min?.c;
-    const price =
-      quoteMid ??
-      (typeof lastTrade === "number" && lastTrade > 0 ? lastTrade : null) ??
-      (typeof dayC === "number" && dayC > 0 ? dayC : null) ??
-      (typeof minC === "number" && minC > 0 ? minC : null);
-    return typeof price === "number" && price > 0 ? price : null;
-  } catch { return null; }
+  const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(symbol)}`);
+  if (!js || typeof js !== "object") return null;
+  const node = (js[symbol] ?? js[String(symbol).toUpperCase()] ?? Object.values(js)[0]) as any;
+  if (!node || typeof node !== "object") return null;
+  const q = node.quote ?? node.regular ?? node.extended ?? node;
+  const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bestBidPrice);
+  const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.bestAskPrice);
+  const last = toQuoteNum(q.lastPrice ?? q.last ?? q.mark ?? q.markPrice ?? q.closePrice);
+  const mid =
+    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+      ? (bid + ask) / 2
+      : NaN;
+  if (Number.isFinite(mid) && mid > 0) return mid;
+  if (Number.isFinite(last) && last > 0) return last;
+  if (Number.isFinite(bid) && bid > 0) return bid;
+  if (Number.isFinite(ask) && ask > 0) return ask;
+  return null;
 }
 
 async function fetchLivePrices(): Promise<Record<string, number>> {
@@ -873,12 +938,12 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
   // Old rows can be stale and cause incorrect spot pricing in strategy cards.
 
   try {
-    let polygonHits = 0;
+    let schwabHits = 0;
     for (const sym of SYMBOLS) {
       try {
-        // Polygon-only stock snapshot price
+        // Schwab-only stock snapshot price
         const price = await fetchPriceForSymbol(sym);
-        if (price) { polygonHits++; }
+        if (price) { schwabHits++; }
 
         if (price) {
           livePrices[sym] = price;
@@ -890,8 +955,8 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
       }
       await sleep(250); // 250 ms spacing
     }
-    const liveHits = polygonHits;
-    console.log(`  ✓ Polygon: ${polygonHits}, SymbolsWithPrices: ${liveHits}`);
+    const liveHits = schwabHits;
+    console.log(`  ✓ Schwab: ${schwabHits}, SymbolsWithPrices: ${liveHits}`);
     // Purge stale symbols so API never serves old carried-forward values as "live".
     const cutoff = Date.now() - PRICE_MAX_AGE_MS;
     for (const sym of Object.keys(livePrices)) {
@@ -923,22 +988,28 @@ async function fetchPolygonContracts(symbol: string): Promise<ContractCache> {
   const future = new Date();
   future.setMonth(future.getMonth() + 3);
   const futureStr = future.toISOString().split("T")[0];
-
-  const url =
-    `https://api.polygon.io/v3/reference/options/contracts` +
-    `?underlying_ticker=${symbol}&contract_type=call` +
-    `&expiration_date.gte=${today}&expiration_date.lte=${futureStr}` +
-    `&limit=1000&sort=expiration_date&order=asc&apiKey=${POLYGON_KEY}`;
-
-  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = await res.json() as any;
-  if (!json.results?.length) throw new Error(`No results (status=${json.status})`);
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    contractType: "CALL",
+    fromDate: today,
+    toDate: futureStr,
+    strikeCount: "200",
+    includeQuotes: "FALSE",
+    strategy: "SINGLE",
+  });
+  const json = await fetchSchwabJsonAnyUser(`/marketdata/v1/chains?${params.toString()}`);
+  if (!json || typeof json !== "object") throw new Error("No Schwab chain response");
 
   const strikesByExpiry: Record<string, Set<number>> = {};
-  for (const c of json.results as Array<{ expiration_date: string; strike_price: number }>) {
-    if (!strikesByExpiry[c.expiration_date]) strikesByExpiry[c.expiration_date] = new Set();
-    strikesByExpiry[c.expiration_date].add(c.strike_price);
+  const map = json.callExpDateMap ?? {};
+  for (const [expKey, byStrike] of Object.entries(map as Record<string, any>)) {
+    const exp = String(expKey).split(":")[0];
+    if (!isIsoDate(exp)) continue;
+    if (!strikesByExpiry[exp]) strikesByExpiry[exp] = new Set();
+    for (const strikeKey of Object.keys((byStrike ?? {}) as Record<string, any>)) {
+      const strike = Number(strikeKey);
+      if (Number.isFinite(strike) && strike > 0) strikesByExpiry[exp].add(strike);
+    }
   }
 
   const expiries = Object.keys(strikesByExpiry).sort();
@@ -972,7 +1043,7 @@ async function buildContractCache() {
 }
 
 // ---------------------------------------------------------------------------
-// Polygon Option Chain Snapshot — real volume, OI, gamma for live flow
+// Schwab Option Chain Snapshot — real market data for live flow
 // ---------------------------------------------------------------------------
 interface OptionChainContract {
   ticker: string;
@@ -986,7 +1057,7 @@ interface OptionChainContract {
   impliedVolatility: number;
 }
 
-const POLYGON_OPTIONS_DEBUG = false;
+const SCHWAB_OPTIONS_DEBUG = false;
 
 function toQuoteNum(v: unknown): number {
   if (typeof v === "number" && Number.isFinite(v)) return v;
@@ -1087,102 +1158,62 @@ async function fetchPolygonOptionChain(
   strikePriceGte?: number,
   strikePriceLte?: number
 ): Promise<OptionChainContract[]> {
-  const params: Record<string, string> = {
-    contract_type: contractType,
-    "expiration_date.gte": expirationDateGte,
-    "expiration_date.lte": expirationDateLte,
-    limit: "250",
-    apiKey: POLYGON_KEY,
-  };
-  if (strikePriceGte != null) params["strike_price.gte"] = String(strikePriceGte);
-  if (strikePriceLte != null) params["strike_price.lte"] = String(strikePriceLte);
-  const qs = new URLSearchParams(params).toString();
-
-  const url = `https://api.polygon.io/v3/snapshot/options/${symbol}?${qs}`;
-  if (POLYGON_OPTIONS_DEBUG) console.log(`[DEBUG] Polygon snapshot request: ${url.replace(POLYGON_KEY, "KEY")}`);
-
-  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-  const rawBody = await res.text();
-
-  if (!res.ok) {
-    console.log(`[DEBUG] Polygon ${res.status} for ${symbol}: ${rawBody.slice(0, 500)}`);
-    return [];
-  }
-
-  let json: any;
-  try {
-    json = JSON.parse(rawBody);
-  } catch {
-    console.log(`[DEBUG] Polygon invalid JSON for ${symbol}`);
-    return [];
-  }
-
-  let results = json.results ?? [];
-  const status = json.status ?? "?";
-  const nextUrl = json.next_url;
-
-  if (results.length === 0) {
-    console.log(`[DEBUG] Polygon snapshot 0 results for ${symbol} ${contractType} | status=${status} | keys=${Object.keys(json).join(",")} | next_url=${!!nextUrl}`);
-    const sample = rawBody.slice(0, 600);
-    if (!sample.includes("results")) console.log(`[DEBUG] Raw response sample: ${sample}`);
-
-    // Retry with no expiration filter — date range may exclude all contracts
-    const minimalUrl = `https://api.polygon.io/v3/snapshot/options/${symbol}?contract_type=${contractType}&limit=250&apiKey=${POLYGON_KEY}`;
-    if (POLYGON_OPTIONS_DEBUG) console.log(`[DEBUG] Retry without date filter: ${minimalUrl.replace(POLYGON_KEY, "KEY")}`);
-    const retry = await fetch(minimalUrl, { headers: { "User-Agent": "GammaScout/1.0" } });
-    const retryBody = await retry.text();
-    if (retry.ok) {
-      const retryJson = JSON.parse(retryBody) as any;
-      const retryResults = retryJson.results ?? [];
-      if (retryResults.length > 0) {
-        const expGteD = new Date(expirationDateGte + "T12:00:00").getTime();
-        const expLteD = new Date(expirationDateLte + "T23:59:59").getTime();
-        results = retryResults.filter((r: any) => {
-          const exp = r.details?.expiration_date;
-          if (!exp) return false;
-          const t = new Date(exp + "T12:00:00").getTime();
-          return t >= expGteD && t <= expLteD;
-        });
-        if (results.length > 0) console.log(`[DEBUG] Retry OK: ${retryResults.length} total → ${results.length} after date filter`);
-      }
-    }
-  } else if (POLYGON_OPTIONS_DEBUG && results.length > 0) {
-    const first = results[0];
-    console.log(`[DEBUG] Polygon snapshot OK ${symbol}: ${results.length} contracts, first keys: ${Object.keys(first || {}).join(",")}`);
-  }
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    contractType: contractType.toUpperCase(),
+    fromDate: expirationDateGte,
+    toDate: expirationDateLte,
+    strikeCount: "50",
+    includeQuotes: "TRUE",
+    strategy: "SINGLE",
+  });
+  if (strikePriceGte != null) params.set("strike", String(strikePriceGte));
+  const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/chains?${params.toString()}`);
+  if (!js || typeof js !== "object") return [];
+  const map = contractType === "call" ? js.callExpDateMap : js.putExpDateMap;
+  if (!map || typeof map !== "object") return [];
   const out: OptionChainContract[] = [];
-
-  for (const r of results) {
-    const details = r.details ?? {};
-    const day = r.day ?? {};
-    const greeks = r.greeks ?? {};
-    const volume = day.volume ?? 0;
-    const oi = r.open_interest ?? 0;
-    const gamma = typeof greeks.gamma === "number" ? greeks.gamma : 0;
-    const premium = pickEntryPremium(r);
-    let iv = r.implied_volatility;
-    if (iv == null || typeof iv !== "number") iv = 0.25;
-    if (iv > 1) iv = iv / 100; // Polygon may return 25 for 25%
-
-    const ticker = String(details.ticker ?? "").trim();
-    const expirationDate = String(details.expiration_date ?? "").trim();
-    const strikePrice = Number(details.strike_price ?? 0);
-    if (!ticker || !isIsoDate(expirationDate) || !Number.isFinite(strikePrice) || strikePrice <= 0 || !Number.isFinite(premium) || premium <= 0) {
-      continue;
+  for (const [expKey, byStrike] of Object.entries(map as Record<string, any>)) {
+    const exp = String(expKey).split(":")[0];
+    if (!isIsoDate(exp)) continue;
+    if (exp < expirationDateGte || exp > expirationDateLte) continue;
+    if (!byStrike || typeof byStrike !== "object") continue;
+    for (const [strikeKey, arr] of Object.entries(byStrike as Record<string, any>)) {
+      const strike = Number(strikeKey);
+      if (!Number.isFinite(strike) || strike <= 0) continue;
+      if (strikePriceGte != null && strike < strikePriceGte) continue;
+      if (strikePriceLte != null && strike > strikePriceLte) continue;
+      const row = Array.isArray(arr) ? arr[0] : null;
+      if (!row || typeof row !== "object") continue;
+      const bid = toQuoteNum(row.bid ?? row.bidPrice);
+      const ask = toQuoteNum(row.ask ?? row.askPrice);
+      const mid =
+        Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+          ? (bid + ask) / 2
+          : NaN;
+      const premium = Number.isFinite(ask) && ask > 0 ? ask : (Number.isFinite(mid) && mid > 0 ? mid : NaN);
+      if (!Number.isFinite(premium) || premium <= 0) continue;
+      const ivRaw = toQuoteNum(row.volatility ?? row.iv);
+      const iv = Number.isFinite(ivRaw) && ivRaw > 0 ? (ivRaw > 1 ? ivRaw / 100 : ivRaw) : 0.25;
+      const oi = Number(row.openInterest ?? 0);
+      const vol = Number(row.totalVolume ?? row.volume ?? 0);
+      const gamma = toQuoteNum(row.gamma ?? row.greeks?.gamma);
+      const contractSym = String(row.symbol ?? row.optionDeliverablesList?.[0]?.symbol ?? "").trim();
+      if (!contractSym) continue;
+      out.push({
+        ticker: contractSym,
+        strikePrice: strike,
+        expirationDate: exp,
+        contractType,
+        volume: Number.isFinite(vol) ? vol : 0,
+        openInterest: Number.isFinite(oi) ? oi : 0,
+        gamma: Number.isFinite(gamma) ? gamma : 0,
+        premium,
+        impliedVolatility: iv,
+      });
     }
-
-    out.push({
-      ticker: details.ticker ?? "",
-      strikePrice,
-      expirationDate,
-      contractType: (details.contract_type ?? contractType) as "call" | "put",
-      volume,
-      openInterest: oi,
-      gamma,
-      premium,
-      impliedVolatility: iv,
-    });
   }
+  if (SCHWAB_OPTIONS_DEBUG) console.log(`[DEBUG] Schwab chain ${symbol} ${contractType}: ${out.length} rows`);
   return out;
 }
 
@@ -1198,21 +1229,28 @@ async function fetchPolygonOHLC(symbol: string): Promise<OHLCBar[]> {
   const now = Date.now();
   if (ohlcCache[symbol] && now - ohlcCache[symbol].ts < OHLC_TTL) return ohlcCache[symbol].bars;
 
-  const toDate = new Date().toISOString().split("T")[0];
-  const fromDate = new Date(now - 35 * 86400000).toISOString().split("T")[0];
-  const url =
-    `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/1/day/${fromDate}/${toDate}` +
-    `?adjusted=true&sort=asc&limit=50&apiKey=${POLYGON_KEY}`;
-
-  const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-  if (!res.ok) throw new Error(`Polygon OHLC HTTP ${res.status}`);
-  const json = await res.json() as any;
-  if (!json.results?.length) throw new Error("No OHLC results");
-
-  const bars: OHLCBar[] = json.results.map((r: any) => ({
-    date: new Date(r.t).toISOString().split("T")[0],
-    open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v
-  }));
+  const startDate = now - 35 * 86400000;
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    periodType: "month",
+    period: "2",
+    frequencyType: "daily",
+    frequency: "1",
+    needExtendedHoursData: "false",
+    startDate: String(startDate),
+    endDate: String(now),
+  });
+  const json = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+  const candles = (json?.candles ?? json?.results) as Array<{ datetime?: number; t?: number; open?: number; o?: number; high?: number; h?: number; low?: number; l?: number; close?: number; c?: number; volume?: number; v?: number }> | undefined;
+  if (!candles?.length) throw new Error("No OHLC results");
+  const bars: OHLCBar[] = candles.map((r: any) => ({
+    date: new Date(Number(r.datetime ?? r.t ?? 0)).toISOString().split("T")[0],
+    open: Number(r.open ?? r.o),
+    high: Number(r.high ?? r.h),
+    low: Number(r.low ?? r.l),
+    close: Number(r.close ?? r.c),
+    volume: Number(r.volume ?? r.v ?? 0),
+  })).filter((b) => b.date && Number.isFinite(b.open) && Number.isFinite(b.high) && Number.isFinite(b.low) && Number.isFinite(b.close));
 
   ohlcCache[symbol] = { bars, ts: now };
   return bars;
@@ -1541,51 +1579,71 @@ interface FiveMinBar {
 }
 
 async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> {
-  if (!POLYGON_KEY) return null;
-  const etDate = todayET();
-  const url =
-    `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/5/minute/${etDate}/${etDate}` +
-    `?adjusted=true&sort=asc&limit=500&apiKey=${POLYGON_KEY}`;
+  const end = Date.now();
+  const start = end - 24 * 60 * 60 * 1000;
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    periodType: "day",
+    period: "1",
+    frequencyType: "minute",
+    frequency: "5",
+    needExtendedHoursData: "false",
+    startDate: String(start),
+    endDate: String(end),
+  });
+  const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
   try {
-    const resp = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-    if (!resp.ok) return null;
-    const data = await resp.json() as any;
-    const bars = data.results as Array<{ t: number; c: number; h: number; l: number }> | undefined;
+    const bars = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; close?: number; c?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
     if (!bars?.length) return null;
 
     const now = Date.now();
     // 5-min bar starting at t ends at t + 5 min. Only use fully closed bars.
     const FIVE_MIN_MS = 5 * 60 * 1000;
-    const closedBars = bars.filter(b => b.t < now - FIVE_MIN_MS);
+    const closedBars = bars.filter((b) => {
+      const t = Number(b.datetime ?? b.t ?? 0);
+      return Number.isFinite(t) && t > 0 && t < now - FIVE_MIN_MS;
+    });
     if (closedBars.length === 0) return null; // No fully closed 5-min bar yet
     const last = closedBars[closedBars.length - 1];
-    if (!last || typeof last.c !== "number") return null;
-    return { close: last.c, high: last.h, low: last.l };
+    const close = Number(last.close ?? last.c);
+    const high = Number(last.high ?? last.h);
+    const low = Number(last.low ?? last.l);
+    if (!Number.isFinite(close) || !Number.isFinite(high) || !Number.isFinite(low)) return null;
+    return { close, high, low };
   } catch {
     return null;
   }
 }
 
 async function fetchAndLockRealOrb(): Promise<number> {
-  if (!POLYGON_KEY) return 0;
   const etDate = getOrbFetchDate();
+  const start = new Date(`${etDate}T09:30:00-04:00`).getTime();
+  const end = new Date(`${etDate}T10:30:00-04:00`).getTime();
   let locked = 0;
   for (const symbol of SYMBOLS) {
     if (lockedOrbHigh[symbol]) continue;
     try {
-      // Use 1-minute bars — matches Think or Swim ORB (tick-level precision for H/L)
-      const url = `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/1/minute/${etDate}/${etDate}?adjusted=true&sort=asc&limit=500&apiKey=${POLYGON_KEY}`;
-      const resp = await fetch(url);
-      const data = await resp.json() as any;
-      if (!data.results?.length) continue;
+      const params = new URLSearchParams({
+        symbol: symbol.toUpperCase(),
+        periodType: "day",
+        period: "1",
+        frequencyType: "minute",
+        frequency: "1",
+        needExtendedHoursData: "false",
+        startDate: String(start),
+        endDate: String(end),
+      });
+      const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+      const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
+      if (!candles?.length) continue;
       // Opening range: first 15 min — 9:30–9:45 ET (bars 9:30, 9:31, … 9:44)
-      const orbBars = data.results.filter((b: any) => {
-        const { hour, minute } = getEtHourMinute(b.t);
+      const orbBars = candles.filter((b: any) => {
+        const { hour, minute } = getEtHourMinute(Number(b.datetime ?? b.t ?? 0));
         return hour === 9 && minute >= 30 && minute < 45;
       });
       if (orbBars.length > 0) {
-        const orbH = Math.max(...orbBars.map((b: any) => b.h));
-        const orbL = Math.min(...orbBars.map((b: any) => b.l));
+        const orbH = Math.max(...orbBars.map((b: any) => Number(b.high ?? b.h)));
+        const orbL = Math.min(...orbBars.map((b: any) => Number(b.low ?? b.l)));
         if (orbL < orbH) {
           lockedOrbHigh[symbol] = orbH;
           lockedOrbLow[symbol]  = orbL;
@@ -1595,7 +1653,7 @@ async function fetchAndLockRealOrb(): Promise<number> {
       await sleep(150);
     } catch {}
   }
-  if (locked > 0) console.log(`📐 ORB locked from Polygon for ${locked} symbols (first 15 min: 9:30–9:45 ET)`);
+  if (locked > 0) console.log(`📐 ORB locked from Schwab for ${locked} symbols (first 15 min: 9:30–9:45 ET)`);
   return locked;
 }
 
@@ -1987,28 +2045,41 @@ function simulateIntradayExit(
 // Backfill today's alerts — replay 5-min bars and insert all qualifying breakouts
 // ---------------------------------------------------------------------------
 async function fetchTodayFiveMinBars(symbol: string): Promise<Array<{ t: number; o: number; h: number; l: number; c: number }>> {
-  if (!POLYGON_KEY) return [];
-  const etDate = getOrbFetchDate();
-  const url =
-    `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/5/minute/${etDate}/${etDate}` +
-    `?adjusted=true&sort=asc&limit=500&apiKey=${POLYGON_KEY}`;
-  try {
-    const resp = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-    if (!resp.ok) return [];
-    const data = await resp.json() as any;
-    const bars = data.results as Array<{ t: number; o: number; h: number; l: number; c: number }> | undefined;
-    return bars ?? [];
-  } catch {
-    return [];
-  }
+  const end = Date.now();
+  const start = end - 24 * 60 * 60 * 1000;
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    periodType: "day",
+    period: "1",
+    frequencyType: "minute",
+    frequency: "5",
+    needExtendedHoursData: "false",
+    startDate: String(start),
+    endDate: String(end),
+  });
+  const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+  const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; open?: number; o?: number; high?: number; h?: number; low?: number; l?: number; close?: number; c?: number }> | undefined;
+  if (!candles?.length) return [];
+  return candles
+    .map((b) => ({
+      t: Number(b.datetime ?? b.t ?? 0),
+      o: Number(b.open ?? b.o ?? NaN),
+      h: Number(b.high ?? b.h ?? NaN),
+      l: Number(b.low ?? b.l ?? NaN),
+      c: Number(b.close ?? b.c ?? NaN),
+    }))
+    .filter((b) => Number.isFinite(b.t) && Number.isFinite(b.o) && Number.isFinite(b.h) && Number.isFinite(b.l) && Number.isFinite(b.c));
 }
 
 async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: string[] }> {
   const errors: string[] = [];
   const inserted: Array<{ symbol: string; optionType: string; barTime: number }> = [];
 
-  if (!POLYGON_KEY) {
-    return { inserted: 0, errors: ["POLYGON_API_KEY not set"] };
+  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
+  if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
+  const hasSchwabToken = schwabTokensByUserId.size > 0 || schwabPaperTokensByUserId.size > 0;
+  if (!hasSchwabToken) {
+    return { inserted: 0, errors: ["Schwab tokens not connected"] };
   }
 
   // 1. Fetch 5-min bars for all symbols
@@ -3098,21 +3169,31 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         let orbLow = 999999;
         
         try {
-          // Fetch 1-min bars — matches Think or Swim ORB precision
-          const url = `https://api.polygon.io/v2/aggs/ticker/${symbol}/range/1/minute/${etDate}/${etDate}?adjusted=true&sort=asc&limit=500&apiKey=${process.env.POLYGON_API_KEY || ""}`;
-          const resp = await fetch(url);
-          const data = await resp.json() as any;
-          
-          if (data.results?.length) {
+          // Fetch 1-min bars from Schwab price history for ORB precision
+          const start = new Date(`${etDate}T09:30:00-04:00`).getTime();
+          const end = new Date(`${etDate}T10:30:00-04:00`).getTime();
+          const params = new URLSearchParams({
+            symbol: symbol.toUpperCase(),
+            periodType: "day",
+            period: "1",
+            frequencyType: "minute",
+            frequency: "1",
+            needExtendedHoursData: "false",
+            startDate: String(start),
+            endDate: String(end),
+          });
+          const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+          const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
+          if (candles?.length) {
             // Filter to first 15 min (9:30–9:45 ET) — bars 9:30, 9:31, … 9:44
-            const orbBars = data.results.filter((b: any) => {
-              const { hour, minute } = getEtHourMinute(b.t);
+            const orbBars = candles.filter((b: any) => {
+              const { hour, minute } = getEtHourMinute(Number(b.datetime ?? b.t ?? 0));
               return hour === 9 && minute >= 30 && minute < 45;
             });
             
             if (orbBars.length > 0) {
-              orbHigh = Math.max(...orbBars.map((b: any) => b.h));
-              orbLow  = Math.min(...orbBars.map((b: any) => b.l));
+              orbHigh = Math.max(...orbBars.map((b: any) => Number(b.high ?? b.h)));
+              orbLow  = Math.min(...orbBars.map((b: any) => Number(b.low ?? b.l)));
             }
           }
         } catch (_e) {
@@ -3326,83 +3407,45 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
   }
 
-  async function fetchPolygonSnapshotRow(
-    underlying: string,
-    optionContract: string,
-  ): Promise<any | null> {
-    if (!POLYGON_KEY) return null;
-    const ua = { "User-Agent": "GammaScout/1.0" };
-    const directUrl = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
-    try {
-      const directRes = await fetch(directUrl, { headers: ua });
-      if (directRes.ok) {
-        const directJson = await directRes.json() as any;
-        const directRaw = directJson.results;
-        const directRow = Array.isArray(directRaw) ? directRaw[0] : directRaw;
-        if (directRow) return directRow;
-      }
-    } catch {
-      // try chain endpoint below
-    }
-
-    // Some Polygon plans/contracts are populated on chain snapshot while single-contract can be sparse.
-    const chainUrl = `https://api.polygon.io/v3/snapshot/options/${underlying}?ticker=${encodeURIComponent(optionContract)}&limit=10&apiKey=${POLYGON_KEY}`;
-    try {
-      const chainRes = await fetch(chainUrl, { headers: ua });
-      if (!chainRes.ok) return null;
-      const chainJson = await chainRes.json() as any;
-      const chainRows = Array.isArray(chainJson.results) ? chainJson.results : [];
-      if (chainRows.length === 0) return null;
-      const exact = chainRows.find((r: any) => String(r?.details?.ticker ?? "").toUpperCase() === String(optionContract).toUpperCase());
-      return exact ?? chainRows[0] ?? null;
-    } catch {
-      return null;
-    }
+  async function fetchSchwabOptionSnapshotRow(optionContract: string): Promise<any | null> {
+    const q = await fetchSchwabOptionQuoteAnyUser(optionContract);
+    if (!q) return null;
+    return {
+      last_quote: {
+        bid: q.bid,
+        ask: q.ask,
+      },
+    };
   }
 
-  async function fetchPolygonLatestTradePrice(optionContract: string): Promise<number | null> {
-    if (!POLYGON_KEY) return null;
-    const url = `https://api.polygon.io/v3/trades/${encodeURIComponent(optionContract)}?order=desc&limit=1&sort=timestamp&apiKey=${POLYGON_KEY}`;
-    try {
-      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-      if (!res.ok) return null;
-      const json = await res.json() as any;
-      const rows = Array.isArray(json?.results) ? json.results : [];
-      const p = toQuoteNum(rows[0]?.price ?? rows[0]?.p);
-      return p > 0 ? p : null;
-    } catch {
-      return null;
-    }
-  }
-
-  // Single-contract snapshot mark for repricing / live option fetch.
+  // Single-contract mark for repricing / live option fetch (Schwab only).
   async function fetchLiveOptionPrice(
     underlying: string,
     optionContract: string,
     mode: "entry" | "exit" = "exit",
   ): Promise<number | null> {
-    const r = await fetchPolygonSnapshotRow(underlying, optionContract);
+    const r = await fetchSchwabOptionSnapshotRow(optionContract);
     if (!r) return null;
     try {
       const price =
         mode === "entry"
           ? pickEntryPremium(r)
           : pickOptionSnapshotMark(r);
-      if (price > 0) return price;
-      // Real Polygon print path when snapshot quote/trade is empty.
-      return await fetchPolygonLatestTradePrice(optionContract);
+      return price > 0 ? price : null;
     } catch { /* ignore */ }
-    return await fetchPolygonLatestTradePrice(optionContract);
+    return null;
   }
 
-  // Fetch live option quote (bid/ask/last) from Polygon for a specific contract.
+  // Fetch live option quote (bid/ask/last) from Schwab for a specific contract.
   async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null } | null> {
-    const r = await fetchPolygonSnapshotRow(underlying, optionContract);
-    if (!r) return null;
+    const q = await fetchSchwabOptionQuoteAnyUser(optionContract);
+    if (!q) return null;
     try {
-      const bidN = toQuoteNum(r.last_quote?.bid);
-      const askN = toQuoteNum(r.last_quote?.ask);
-      const lastN = toQuoteNum(r.last_trade?.price ?? r.last_trade?.p);
+      const bidN = toQuoteNum(q.bid);
+      const askN = toQuoteNum(q.ask);
+      const lastN = Number.isFinite(bidN) && Number.isFinite(askN) && bidN > 0 && askN > 0
+        ? (bidN + askN) / 2
+        : NaN;
       const bid = bidN > 0 ? bidN : null;
       const ask = askN > 0 ? askN : null;
       const last = lastN > 0 ? lastN : null;
@@ -3413,7 +3456,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }
 
-  // Reprice an option position: use live Polygon price only. If unavailable, keep entry price flat.
+  // Reprice an option position: use live Schwab option quote only.
   async function repriceOptionPositionAsync(pos: {
     entryPrice: string | null;
     strikePrice?: string | null;
