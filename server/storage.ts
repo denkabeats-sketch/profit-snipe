@@ -14,6 +14,9 @@ function toNum(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** Tiny buffer: scanner stores spot/OR levels to 2 decimals; a real breakout can round equal. */
+const ORB_ROUNDING_EPS = 0.0005;
+
 function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
   const stockPrice = toNum(trade.stockPrice);
   const openingHigh = toNum(trade.openingHigh);
@@ -28,9 +31,9 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
   const orbBreakout =
     hasOrbBounds &&
     (optionType === "CALL"
-      ? stockPrice > openingHigh
+      ? stockPrice + ORB_ROUNDING_EPS > openingHigh
       : optionType === "PUT"
-        ? stockPrice < openingLow
+        ? stockPrice - ORB_ROUNDING_EPS < openingLow
         : false);
 
   return {
@@ -80,15 +83,18 @@ export class DatabaseStorage implements IStorage {
       throw new Error(`Alert rejected: V/OI requirements not met`);
     }
 
-    const flags = getFilterFlags(trade);
-    const hits = Object.values(flags).filter(Boolean).length;
-    if (hits < ALERT_MIN_FILTER_HITS) {
-      const symbol = String(trade.symbol ?? "UNKNOWN");
-      const optionType = String(trade.optionType ?? "UNKNOWN");
-      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} — ${hits}/5 filters`, flags);
-      throw new Error(
-        `Alert rejected: requires at least ${ALERT_MIN_FILTER_HITS} flow filters, got ${hits}`,
-      );
+    const scannerHits = trade.filterHits != null ? Number(trade.filterHits) : NaN;
+    if (!(Number.isFinite(scannerHits) && scannerHits >= ALERT_MIN_FILTER_HITS)) {
+      const flags = getFilterFlags(trade);
+      const hits = Object.values(flags).filter(Boolean).length;
+      if (hits < ALERT_MIN_FILTER_HITS) {
+        const symbol = String(trade.symbol ?? "UNKNOWN");
+        const optionType = String(trade.optionType ?? "UNKNOWN");
+        console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} — ${hits}/5 filters`, flags);
+        throw new Error(
+          `Alert rejected: requires at least ${ALERT_MIN_FILTER_HITS} flow filters, got ${hits}`,
+        );
+      }
     }
     const [inserted] = await db.insert(optionTrades).values(trade).returning();
     return inserted;
