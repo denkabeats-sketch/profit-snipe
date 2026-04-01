@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTrades } from "@/hooks/use-trades";
 import { useWatchlist } from "@/hooks/use-watchlist";
@@ -12,6 +12,29 @@ import { Button } from "@/components/ui-elements";
 import { Link } from "wouter";
 import { Radar, Play, Pause, ListFilter, Zap, BookOpen, Star, StarOff, MoonStar, BarChart2, TrendingUp, TrendingDown, Minus } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
+
+class WidgetErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean }> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(error: unknown) {
+    console.error("Widget render error:", error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-xs text-red-300">
+          Scanner side panel failed to render. Refresh page.
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function formatCountdown(secs: number): string {
   const h = Math.floor(secs / 3600);
@@ -258,7 +281,9 @@ export function Dashboard() {
 
             {/* Right Side: Charts & Scans (1/3 width) */}
             <div className="lg:col-span-1 flex flex-col gap-6">
-              <VolumeChart trades={trades} />
+              <WidgetErrorBoundary>
+                <VolumeChart trades={trades} />
+              </WidgetErrorBoundary>
 
               {/* Watchlist panel */}
               <div className="bg-yellow-500/5 border border-yellow-500/20 rounded-xl p-4 backdrop-blur-md">
