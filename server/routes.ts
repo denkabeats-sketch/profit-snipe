@@ -860,6 +860,14 @@ const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 const lastAlertDirection: Record<string, "CALL" | "PUT"> = {};
 const DIRECTION_LOCK_MS = 15 * 60 * 1000;
 
+/** Rotate who is "first" among symbols tied on cooldown so every ticker gets regular priority. */
+let scannerRotationCursor = 0;
+
+/** Set `SCANNER_IGNORE_MARKET_REGIME=true` on the server to allow PUTs in BULL / CALLs in BEAR (per-symbol ORB still applies). */
+const SCANNER_IGNORE_MARKET_REGIME =
+  process.env.SCANNER_IGNORE_MARKET_REGIME === "1" ||
+  process.env.SCANNER_IGNORE_MARKET_REGIME === "true";
+
 async function fetchVix(): Promise<number> {
   try {
     const res = await fetch(
@@ -1839,11 +1847,22 @@ async function generateQualifiedTrade() {
   for (const k of Object.keys(callNotionalBySymbol)) delete callNotionalBySymbol[k];
   for (const k of Object.keys(putNotionalBySymbol)) delete putNotionalBySymbol[k];
 
-  // Shuffle and check all symbols — don't rely on random sampling to find breakouts
-  const shuffled = [...activeSymbols].sort(() => Math.random() - 0.5);
+  // Fair scan order: prioritize symbols that have waited longest since their last alert (including never),
+  // then rotate starting index so the same "AAPL-first" tie does not starve the rest indefinitely.
+  const sortedActive = [...activeSymbols].sort((a, b) => {
+    const ta = lastAlertTime[a] ?? 0;
+    const tb = lastAlertTime[b] ?? 0;
+    if (ta !== tb) return ta - tb;
+    return a.localeCompare(b);
+  });
+  const nAct = sortedActive.length;
+  const rot = nAct > 0 ? scannerRotationCursor % nAct : 0;
+  scannerRotationCursor++;
+  const symbolScanOrder =
+    nAct === 0 ? [] : [...sortedActive.slice(rot), ...sortedActive.slice(0, rot)];
   const blocked = { noBar: 0, insideOrb: 0, cooldown: 0, directionLock: 0, regime: 0, minStock: 0, noContracts: 0, noQualifying: 0, imbalance: 0, finalGate: 0 };
 
-  for (const symbol of shuffled) {
+  for (const symbol of symbolScanOrder) {
 
     // ── ORB GATE: already guaranteed by activeSymbols filter above ──
     const orbHigh = lockedOrbHigh[symbol]!;
@@ -1903,8 +1922,8 @@ async function generateQualifiedTrade() {
     // Breakout: fire as soon as price is outside the ORB (no extra % buffer).
     if (breakPct <= 0) continue;
 
-    // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both
-    const regime = getMarketRegime();
+    // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
+    const regime = SCANNER_IGNORE_MARKET_REGIME ? ("NEUTRAL" as const) : getMarketRegime();
     if (regime === "BULL" && !isCall) { blocked.regime++; continue; }
     if (regime === "BEAR" && isCall) { blocked.regime++; continue; }
 
