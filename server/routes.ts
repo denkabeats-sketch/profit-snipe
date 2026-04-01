@@ -1205,7 +1205,7 @@ async function fetchPolygonOptionChain(
       const iv = Number.isFinite(ivRaw) && ivRaw > 0 ? (ivRaw > 1 ? ivRaw / 100 : ivRaw) : 0.25;
       const oi = Number(row.openInterest ?? 0);
       const vol = Number(row.totalVolume ?? row.volume ?? 0);
-      const gamma = toQuoteNum(row.gamma ?? row.greeks?.gamma);
+      const gamma = gammaFromSchwabChainRow(row);
       const contractSym = String(row.symbol ?? row.optionDeliverablesList?.[0]?.symbol ?? "").trim();
       if (!contractSym) continue;
       out.push({
@@ -1223,6 +1223,98 @@ async function fetchPolygonOptionChain(
   }
   if (SCHWAB_OPTIONS_DEBUG) console.log(`[DEBUG] Schwab chain ${symbol} ${contractType}: ${out.length} rows`);
   return out;
+}
+
+function gammaFromSchwabChainRow(row: any): number {
+  if (!row || typeof row !== "object") return 0;
+  const direct = toQuoteNum(row.gamma ?? row.Gamma);
+  if (Number.isFinite(direct) && direct !== 0) return direct;
+  const nested = row.greeks ?? row.Greek ?? row.optionGreeks;
+  if (nested && typeof nested === "object") {
+    const g = toQuoteNum((nested as any).gamma ?? (nested as any).Gamma);
+    if (Number.isFinite(g)) return g;
+  }
+  const again = toQuoteNum(row.raw?.gamma);
+  return Number.isFinite(again) ? again : 0;
+}
+
+/** OCC option key for Schwab quote lookups (shared by scanner + API routes). */
+function buildOccTicker(symbol: string, strike: number, expiry: string, optionType: string): string {
+  const ym = String(expiry ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  let y: string;
+  let mo: string;
+  let day: string;
+  if (ym) {
+    y = ym[1].slice(-2);
+    mo = ym[2];
+    day = ym[3];
+  } else {
+    const d = new Date(`${expiry}T12:00:00Z`);
+    y = String(d.getUTCFullYear()).slice(-2);
+    mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+    day = String(d.getUTCDate()).padStart(2, "0");
+  }
+  const cp = (optionType ?? "CALL").toUpperCase().startsWith("C") ? "C" : "P";
+  const strStrike = String(Math.round(strike * 1000)).padStart(8, "0");
+  return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
+}
+
+function occToSchwabOptionSymbol(occTicker: string): string | null {
+  const m = String(occTicker ?? "").trim().match(/^O:([A-Z]+)(\d{6}[CP]\d{8})$/i);
+  if (!m) return null;
+  const root = m[1].toUpperCase().padEnd(6, " ");
+  return `${root}${m[2]}`;
+}
+
+function normalizeSchwabSymbolKey(s: string): string {
+  return String(s ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+}
+
+function findSchwabQuotesPayloadEntry(json: any, schwabSymbol: string): any {
+  if (!json || typeof json !== "object") return null;
+  const want = normalizeSchwabSymbolKey(schwabSymbol);
+  for (const [k, v] of Object.entries(json)) {
+    if (k === "errors" || k === "error" || k === "message") continue;
+    if (normalizeSchwabSymbolKey(k) === want) return v;
+  }
+  for (const [k, v] of Object.entries(json)) {
+    if (k === "errors" || k === "error") continue;
+    return v;
+  }
+  return null;
+}
+
+function extractGammaFromSchwabQuoteNode(node: any): number | null {
+  if (!node || typeof node !== "object") return null;
+  const buckets = [node.quote, node.regular, node.extended, node];
+  for (const q of buckets) {
+    if (!q || typeof q !== "object") continue;
+    const g = toQuoteNum(
+      (q as any).gamma ?? (q as any).Gamma ?? (q as any).greeks?.gamma ?? (q as any).greeks?.Gamma,
+    );
+    if (Number.isFinite(g) && g !== 0) return g;
+  }
+  const top = toQuoteNum((node as any).gamma ?? (node as any).greeks?.gamma);
+  if (Number.isFinite(top) && top !== 0) return top;
+  return null;
+}
+
+/** Schwab chains often omit greeks; quotes payload usually includes gamma for the same contract. */
+async function fetchSchwabOptionGammaFromQuotes(occTicker: string): Promise<number | null> {
+  const schwabSymbol = occToSchwabOptionSymbol(occTicker);
+  if (!schwabSymbol) return null;
+  const token = await getAnyValidSchwabAccessToken();
+  if (!token) return null;
+  const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`;
+  try {
+    const resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${token}` } });
+    if (!resp.ok) return null;
+    const json = await resp.json() as any;
+    const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
+    return extractGammaFromSchwabQuoteNode(entry);
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,6 +2121,16 @@ async function generateQualifiedTrade() {
 
     // Cooldown + direction are applied after a successful DB insert (live scanner).
 
+    // Chains often omit greeks; quotes usually have gamma — persist for UI honesty (4/5 can skip γ).
+    let gammaPersist = best.gamma;
+    if (!Number.isFinite(gammaPersist) || gammaPersist <= 0) {
+      try {
+        const occ = buildOccTicker(symbol, best.strikePrice, best.expirationDate, optionType);
+        const gQ = await fetchSchwabOptionGammaFromQuotes(occ);
+        if (gQ != null && Number.isFinite(gQ) && gQ > 0) gammaPersist = gQ;
+      } catch { /* ignore */ }
+    }
+
     return {
       symbol,
       strikePrice:       best.strikePrice.toFixed(2),
@@ -2037,7 +2139,7 @@ async function generateQualifiedTrade() {
       volume:            best.volume,
       openInterest:      best.openInterest,
       impliedVolatility: best.impliedVolatility.toFixed(2),
-      gamma:             best.gamma.toFixed(4),
+      gamma:             gammaPersist.toFixed(4),
       premium:           best.premium.toFixed(2),
       tradeType:         isCall ? "BUY" : "SELL",
       stockPrice:        S.toFixed(2),
@@ -2301,6 +2403,15 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
 
       lastAlertBarTime[symbol] = barEnd;
 
+      let gammaRow = best.gamma;
+      if (!Number.isFinite(gammaRow) || gammaRow <= 0) {
+        try {
+          const occ = buildOccTicker(symbol, best.strikePrice, best.expirationDate, isCall ? "CALL" : "PUT");
+          const gQ = await fetchSchwabOptionGammaFromQuotes(occ);
+          if (gQ != null && Number.isFinite(gQ) && gQ > 0) gammaRow = gQ;
+        } catch { /* ignore */ }
+      }
+
       try {
         // Skip if an identical alert already exists (symbol + expiry + strike)
         const existing = await db.select({ id: optionTrades.id }).from(optionTrades).where(
@@ -2321,7 +2432,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
           volume: best.volume,
           openInterest: best.openInterest,
           impliedVolatility: String(best.impliedVolatility.toFixed(2)),
-          gamma: String(best.gamma.toFixed(4)),
+          gamma: String(gammaRow.toFixed(4)),
           premium: String(best.premium.toFixed(2)),
           tradeType: isCall ? "BUY" : "SELL",
           stockPrice: String(S.toFixed(2)),
@@ -4298,6 +4409,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  /** Same as `ORB_ROUNDING_EPS` in storage `getFilterFlags` — without this, .toFixed(2) spot vs ORB can tie and alerts disappear from GET /api/trades while rows exist in DB. */
+  const DISPLAY_ORB_EPS = 0.0005;
   const ALERTS_VISIBLE_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
   app.get(api.trades.list.path, async (req, res) => {
     try {
@@ -4320,7 +4433,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const orbLow = Number(t.openingLow);
         const isCall = String(t.optionType).toUpperCase() === "CALL";
 
-        const cOrb = isCall ? spot > orbHigh : spot < orbLow;
+        const hasOrbBounds = spot > 0 && orbHigh > 0 && orbLow > 0;
+        const cOrb =
+          hasOrbBounds &&
+          (isCall ? spot + DISPLAY_ORB_EPS > orbHigh : spot - DISPLAY_ORB_EPS < orbLow);
         const cGamma = gamma >= COND_GAMMA_MIN;
         const cVolOI = contractPassesVolOiFilter({ volume, openInterest: oi });
         const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
@@ -4355,7 +4471,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const orbHigh = Number(t.openingHigh);
         const orbLow = Number(t.openingLow);
         const isCall = String(t.optionType).toUpperCase() === "CALL";
-        const cOrb = isCall ? spot > orbHigh : spot < orbLow;
+        const hasOrbBounds = spot > 0 && orbHigh > 0 && orbLow > 0;
+        const cOrb =
+          hasOrbBounds &&
+          (isCall ? spot + DISPLAY_ORB_EPS > orbHigh : spot - DISPLAY_ORB_EPS < orbLow);
         const cGamma = gamma >= COND_GAMMA_MIN;
         const cVolOI = contractPassesVolOiFilter({ volume, openInterest: oi });
         const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
