@@ -1,6 +1,5 @@
 import crypto from "crypto";
 import Stripe from "stripe";
-import { runPolygonBacktest } from "./polygon-backtest";
 import type { Express, Request, Response } from "express";
 import type { Server } from "http";
 import passport from "passport";
@@ -3871,29 +3870,111 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     catch { res.status(500).json({ message: "Failed to fetch live prices" }); }
   });
 
-  // Real option flow (call + put volume) per symbol — for Volume Distribution chart
-  const optionsFlowCache: { data: Record<string, { callVol: number; putVol: number }>; ts: number } = { data: {}, ts: 0 };
+  type LargeFlowOrder = {
+    ticker: string;
+    optionType: "call" | "put";
+    strikePrice: number;
+    expirationDate: string;
+    volume: number;
+    openInterest: number;
+    premium: number;
+    notional: number;
+    volOi: number;
+  };
+  type OptionsFlowRow = {
+    callVol: number;
+    putVol: number;
+    largeCallCount: number;
+    largePutCount: number;
+    topLargeCalls: LargeFlowOrder[];
+    topLargePuts: LargeFlowOrder[];
+  };
+  // Real option flow (call + put volume + large-lot proxies) per symbol.
+  const optionsFlowCache: { data: Record<string, OptionsFlowRow>; ts: number } = { data: {}, ts: 0 };
+  const largeFlowTapeCache: { data: Array<{ symbol: string } & LargeFlowOrder>; ts: number } = { data: [], ts: 0 };
   const OPTIONS_FLOW_TTL = 10 * 1000; // 10s (near real-time)
+  const LARGE_FLOW_NOTIONAL_MIN = 25_000;
+  const LARGE_FLOW_BLOCK_MIN = 100;
+  const LARGE_FLOW_MIN_VOL_OI = 1.2;
 
-  async function fetchOptionsFlow(): Promise<Record<string, { callVol: number; putVol: number }>> {
+  async function fetchOptionsFlow(): Promise<Record<string, OptionsFlowRow>> {
     const { expGte, expLte } = getSnapshotExpirationRange();
     const symbolsToFetch = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "META", "TSLA", "AMD", "PLTR", "AMZN", "GOOGL", "COIN"];
-    const flow: Record<string, { callVol: number; putVol: number }> = {};
+    const flow: Record<string, OptionsFlowRow> = {};
+    const tape: Array<{ symbol: string } & LargeFlowOrder> = [];
     for (const symbol of symbolsToFetch) {
       try {
         const [calls, puts] = await Promise.all([
           fetchPolygonOptionChain(symbol, "call", expGte, expLte),
           fetchPolygonOptionChain(symbol, "put", expGte, expLte),
         ]);
+        const largeCalls = calls
+          .filter((c) => {
+            const volume = Number(c.volume ?? 0);
+            const oi = Number(c.openInterest ?? 0);
+            const premium = Number(c.premium ?? 0);
+            const notional = volume * premium * 100;
+            const volOi = oi > 0 ? volume / oi : Infinity;
+            return (notional >= LARGE_FLOW_NOTIONAL_MIN || volume >= LARGE_FLOW_BLOCK_MIN) && volOi >= LARGE_FLOW_MIN_VOL_OI;
+          })
+          .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
+          .slice(0, 8);
+        const largePuts = puts
+          .filter((p) => {
+            const volume = Number(p.volume ?? 0);
+            const oi = Number(p.openInterest ?? 0);
+            const premium = Number(p.premium ?? 0);
+            const notional = volume * premium * 100;
+            const volOi = oi > 0 ? volume / oi : Infinity;
+            return (notional >= LARGE_FLOW_NOTIONAL_MIN || volume >= LARGE_FLOW_BLOCK_MIN) && volOi >= LARGE_FLOW_MIN_VOL_OI;
+          })
+          .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
+          .slice(0, 8);
+
         flow[symbol] = {
           callVol: calls.reduce((s, c) => s + (c.volume ?? 0), 0),
           putVol:  puts.reduce((s, p) => s + (p.volume ?? 0), 0),
+          largeCallCount: largeCalls.length,
+          largePutCount: largePuts.length,
+          topLargeCalls: largeCalls.map((c) => ({
+            ticker: c.ticker,
+            optionType: "call",
+            strikePrice: c.strikePrice,
+            expirationDate: c.expirationDate,
+            volume: c.volume,
+            openInterest: c.openInterest,
+            premium: c.premium,
+            notional: c.volume * c.premium * 100,
+            volOi: c.openInterest > 0 ? c.volume / c.openInterest : Infinity,
+          })),
+          topLargePuts: largePuts.map((p) => ({
+            ticker: p.ticker,
+            optionType: "put",
+            strikePrice: p.strikePrice,
+            expirationDate: p.expirationDate,
+            volume: p.volume,
+            openInterest: p.openInterest,
+            premium: p.premium,
+            notional: p.volume * p.premium * 100,
+            volOi: p.openInterest > 0 ? p.volume / p.openInterest : Infinity,
+          })),
         };
+        for (const r of flow[symbol].topLargeCalls) tape.push({ symbol, ...r });
+        for (const r of flow[symbol].topLargePuts) tape.push({ symbol, ...r });
         // no artificial delay between symbols — keep flow data fresh
       } catch {
-        flow[symbol] = { callVol: 0, putVol: 0 };
+        flow[symbol] = {
+          callVol: 0,
+          putVol: 0,
+          largeCallCount: 0,
+          largePutCount: 0,
+          topLargeCalls: [],
+          topLargePuts: [],
+        };
       }
     }
+    largeFlowTapeCache.data = tape.sort((a, b) => b.notional - a.notional).slice(0, 100);
+    largeFlowTapeCache.ts = Date.now();
     return flow;
   }
 
@@ -3913,6 +3994,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  // Large-contract tape proxy from live Schwab option-chain flow snapshots.
+  app.get("/api/options-flow/large-orders", async (_req, res) => {
+    try {
+      const now = Date.now();
+      if (largeFlowTapeCache.data.length > 0 && now - largeFlowTapeCache.ts < OPTIONS_FLOW_TTL) {
+        return res.json(largeFlowTapeCache.data);
+      }
+      // Recompute through primary flow path so both endpoints stay consistent.
+      await fetchOptionsFlow();
+      return res.json(largeFlowTapeCache.data);
+    } catch (err) {
+      console.error("Large orders flow fetch error:", err);
+      res.status(500).json({ message: "Failed to fetch large orders flow" });
+    }
+  });
+
   // Warm options-flow cache on startup so Volume Distribution has data
   setTimeout(async () => {
     try {
@@ -3925,17 +4022,35 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }, 20_000);
 
-  // Real 30-day daily OHLC from Polygon
+  // 3-month symbol report sourced from tracker/backtest positions (Schwab-fed live engine).
   app.get("/api/backtest/polygon", async (req, res) => {
     try {
       const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(60, Math.max(1, Math.round(rawMonths))) : 24;
-      const result = await runPolygonBacktest(sym, months);
-      res.json(result);
+      const cutoff = new Date();
+      cutoff.setMonth(cutoff.getMonth() - months);
+      const rows = await db.select().from(backtestPositions).where(and(
+        eq(backtestPositions.symbol, sym),
+        gte(backtestPositions.entryTime, cutoff),
+      )).orderBy(desc(backtestPositions.entryTime));
+      const trades = rows
+        .filter((r) => r.status === "CLOSED" || r.status === "EXPIRED")
+        .map((r) => ({
+          symbol: r.symbol,
+          tradeDate: r.tradeDate,
+          entryPrice: Number(r.entryPrice ?? 0),
+          exitPrice: r.exitPrice != null ? Number(r.exitPrice) : null,
+          pnlPct: Number(r.pnlPct ?? 0),
+          exitReason: r.exitReason ?? (r.status === "EXPIRED" ? "MAX_HOLD" : "CLOSED"),
+          optionType: r.optionType,
+          strikePrice: r.strikePrice != null ? Number(r.strikePrice) : null,
+          expirationDate: r.expirationDate,
+        }));
+      res.json({ trades, totalTrades: trades.length });
     } catch (err) {
-      console.error("Polygon backtest error:", err);
-      res.status(500).json({ message: "Polygon backtest failed", error: String(err) });
+      console.error("3-month symbol backtest error:", err);
+      res.status(500).json({ message: "3-month backtest failed", error: String(err) });
     }
   });
 

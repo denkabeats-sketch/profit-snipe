@@ -173,7 +173,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const { toast } = useToast();
   const [pollingHistorical, setPollingHistorical] = useState(false);
 
-  // All-symbol Polygon backtest matrix (Polygon tab)
+  // All-symbol 3-month backtest matrix (Schwab-fed data)
   const [polygonMatrix, setPolygonMatrix] = useState<Record<string, { trades: any[]; totalTrades: number }> | null>(null);
   const [polygonMatrixLoading, setPolygonMatrixLoading] = useState(false);
   const [polygonMatrixError, setPolygonMatrixError] = useState<string | null>(null);
@@ -215,7 +215,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   // Legacy historical status no longer used (2-year engine disabled)
 
-  // Load all-symbol Polygon backtest (3 months) when Polygon tab is opened
+  // Load all-symbol 3-month backtest (3 months) when tab is opened
   useEffect(() => {
     if (!open || tab !== "polygon") return;
     let cancelled = false;
@@ -239,7 +239,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       } catch (e: any) {
         if (!cancelled) {
           setPolygonMatrix(null);
-          setPolygonMatrixError("Polygon backtest (all symbols) failed – see server logs.");
+          setPolygonMatrixError("3-month backtest (all symbols) failed – see server logs.");
         }
       } finally {
         if (!cancelled) setPolygonMatrixLoading(false);
@@ -843,13 +843,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
           </div>
         )}
 
-        {/* ── POLYGON TAB (ALL SYMBOLS) ─────────────────────────────────────── */}
+        {/* ── 3-MONTH TAB (ALL SYMBOLS) ─────────────────────────────────────── */}
         {tab === "polygon" && (
           <div className="mt-6 flex flex-col gap-4">
             {polygonMatrixLoading && (
               <div className="flex items-center justify-center py-8 text-xs text-muted-foreground gap-2">
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Running 3-month Polygon backtest for all symbols...
+                Running 3-month backtest for all symbols...
               </div>
             )}
             {polygonMatrixError && (
@@ -897,7 +897,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
                 <div className="flex items-center justify-between mt-4">
                   <span className="text-[11px] text-muted-foreground uppercase tracking-widest">
-                    3-Month Polygon Backtest — All Symbols
+                    3-Month Schwab Backtest — All Symbols
                   </span>
                   <span className="text-[11px] font-mono text-muted-foreground">
                     {POLYGON_SYMBOLS.length} symbols
