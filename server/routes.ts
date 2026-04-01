@@ -3,7 +3,6 @@ import Stripe from "stripe";
 import { runPolygonBacktest } from "./polygon-backtest";
 import type { Express, Request, Response } from "express";
 import type { Server } from "http";
-import fs from "fs";
 import passport from "passport";
 import { google } from "googleapis";
 import { storage } from "./storage";
@@ -425,11 +424,41 @@ type SchwabTokenSet = {
   expiresAt: number; // epoch ms
   scope?: string;
 };
+type SchwabAppKind = "default" | "paper";
+type SchwabOAuthEnv = {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+};
 const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
-const pendingSchwabStates = new Map<string, { userId: number; createdAt: number }>();
+const schwabPaperTokensByUserId = new Map<number, SchwabTokenSet>();
+const pendingSchwabStates = new Map<string, { userId: number; createdAt: number; app: SchwabAppKind }>();
 
-async function loadSchwabTokensForUser(userId: number): Promise<SchwabTokenSet | null> {
-  const raw = await getRuntimeStateValue(`${SCHWAB_TOKEN_KEY_PREFIX}${userId}`);
+function getSchwabOAuthEnv(app: SchwabAppKind): SchwabOAuthEnv {
+  if (app === "paper") {
+    return {
+      clientId: String(process.env.SCHWAB_PAPER_CLIENT_ID ?? "").trim(),
+      clientSecret: String(process.env.SCHWAB_PAPER_CLIENT_SECRET ?? "").trim(),
+      redirectUri: String(process.env.SCHWAB_PAPER_REDIRECT_URI ?? "").trim(),
+    };
+  }
+  return {
+    clientId: String(process.env.SCHWAB_CLIENT_ID ?? "").trim(),
+    clientSecret: String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim(),
+    redirectUri: String(process.env.SCHWAB_REDIRECT_URI ?? "").trim(),
+  };
+}
+
+function getSchwabTokenMap(app: SchwabAppKind): Map<number, SchwabTokenSet> {
+  return app === "paper" ? schwabPaperTokensByUserId : schwabTokensByUserId;
+}
+
+function schwabTokenStatePrefix(app: SchwabAppKind): string {
+  return app === "paper" ? SCHWAB_PAPER_TOKEN_KEY_PREFIX : SCHWAB_TOKEN_KEY_PREFIX;
+}
+
+async function loadSchwabTokensForUser(userId: number, app: SchwabAppKind = "default"): Promise<SchwabTokenSet | null> {
+  const raw = await getRuntimeStateValue(`${schwabTokenStatePrefix(app)}${userId}`);
   if (!raw) return null;
   try {
     const obj = JSON.parse(raw) as Partial<SchwabTokenSet>;
@@ -443,22 +472,26 @@ async function loadSchwabTokensForUser(userId: number): Promise<SchwabTokenSet |
   }
 }
 
-async function saveSchwabTokensForUser(userId: number, tokens: SchwabTokenSet): Promise<void> {
-  await setRuntimeStateValue(`${SCHWAB_TOKEN_KEY_PREFIX}${userId}`, JSON.stringify(tokens));
+async function saveSchwabTokensForUser(userId: number, tokens: SchwabTokenSet, app: SchwabAppKind = "default"): Promise<void> {
+  await setRuntimeStateValue(`${schwabTokenStatePrefix(app)}${userId}`, JSON.stringify(tokens));
 }
 
-async function hydrateSchwabTokenMapFromState(): Promise<void> {
-  if (schwabTokensByUserId.size > 0) return;
+async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): Promise<void> {
+  const targetMap = getSchwabTokenMap(app);
+  if (targetMap.size > 0) return;
   await ensureRuntimeStateTable();
+  const keyPrefix = schwabTokenStatePrefix(app);
   const rows = await db.execute(sql`
     SELECT key, value
     FROM app_runtime_state
-    WHERE key LIKE ${`${SCHWAB_TOKEN_KEY_PREFIX}%`}
+    WHERE key LIKE ${`${keyPrefix}%`}
   `);
   const list = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
   for (const r of list) {
     const key = String(r?.key ?? "");
-    const m = key.match(/^schwab_tokens_user_(\d+)$/);
+    const m = app === "paper"
+      ? key.match(/^schwab_paper_tokens_user_(\d+)$/)
+      : key.match(/^schwab_tokens_user_(\d+)$/);
     if (!m) continue;
     const userId = Number(m[1]);
     if (!Number.isFinite(userId) || userId <= 0) continue;
@@ -468,7 +501,7 @@ async function hydrateSchwabTokenMapFromState(): Promise<void> {
       const refreshToken = String(obj.refreshToken ?? "");
       const expiresAt = Number(obj.expiresAt ?? 0);
       if (!accessToken || !refreshToken || !Number.isFinite(expiresAt) || expiresAt <= 0) continue;
-      schwabTokensByUserId.set(userId, {
+      targetMap.set(userId, {
         accessToken,
         refreshToken,
         expiresAt,
@@ -500,6 +533,7 @@ type PaperOrder = {
 const RUNTIME_STATE_TABLE = "app_runtime_state";
 const RUN_START_KEY = "backtest_run_started_at";
 const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
+const SCHWAB_PAPER_TOKEN_KEY_PREFIX = "schwab_paper_tokens_user_";
 async function recordPaperOrder(order: PaperOrder) {
   await db.insert(brokerPaperOrders).values({
     id: order.id,
@@ -781,22 +815,14 @@ function symbolIV(symbol: string): number {
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
-const PRICE_CACHE_FILE = "/tmp/profit-snipe-prices.json";
-
-// Seed livePrices from disk cache first — survives server restarts and API outages
-let livePrices: Record<string, number> = (() => {
-  try {
-    if (fs.existsSync(PRICE_CACHE_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(PRICE_CACHE_FILE, "utf-8")) as Record<string, number>;
-      if (raw && typeof raw === "object") return raw;
-    }
-  } catch {}
-  return {};
-})();
+// In-memory only: return fresh Polygon quotes, never reboot-stale disk values.
+let livePrices: Record<string, number> = {};
+let livePriceUpdatedAt: Record<string, number> = {};
 
 let lastPriceFetch = 0;
 // ~15s so scanner + dashboard see fresh spots without hammering Polygon (full refresh ~5s).
 const PRICE_TTL = 15_000;
+const PRICE_MAX_AGE_MS = 45_000;
 let isFetchingPrices = false;
 
 // Polygon snapshot only — every value comes from this response (no 5m/DB/synthetic spot).
@@ -829,7 +855,15 @@ async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
 
 async function fetchLivePrices(): Promise<Record<string, number>> {
   const now = Date.now();
-  if (now - lastPriceFetch < PRICE_TTL && Object.keys(livePrices).length > 0) return livePrices;
+  if (now - lastPriceFetch < PRICE_TTL && Object.keys(livePrices).length > 0) {
+    const freshOnly: Record<string, number> = {};
+    for (const [sym, px] of Object.entries(livePrices)) {
+      const ts = livePriceUpdatedAt[sym] ?? 0;
+      if (ts > 0 && now - ts <= PRICE_MAX_AGE_MS) freshOnly[sym] = px;
+    }
+    livePrices = freshOnly;
+    return livePrices;
+  }
   if (isFetchingPrices) { while (isFetchingPrices) await sleep(500); return livePrices; }
 
   isFetchingPrices = true;
@@ -848,6 +882,7 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
 
         if (price) {
           livePrices[sym] = price;
+          livePriceUpdatedAt[sym] = now;
           console.log(`  ${sym}: $${price.toFixed(2)}`);
         }
       } catch {
@@ -857,9 +892,12 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
     }
     const liveHits = polygonHits;
     console.log(`  ✓ Polygon: ${polygonHits}, SymbolsWithPrices: ${liveHits}`);
-    // Persist to disk so prices survive server restarts and API outages
-    if (liveHits > 0) {
-      try { fs.writeFileSync(PRICE_CACHE_FILE, JSON.stringify(livePrices)); } catch {}
+    // Purge stale symbols so API never serves old carried-forward values as "live".
+    const cutoff = Date.now() - PRICE_MAX_AGE_MS;
+    for (const sym of Object.keys(livePrices)) {
+      if ((livePriceUpdatedAt[sym] ?? 0) < cutoff) {
+        delete livePrices[sym];
+      }
     }
     lastPriceFetch = Date.now();
   } finally {
@@ -976,6 +1014,9 @@ function pickLiveOptionPremium(snapshotRow: any): number {
   if (Number.isFinite(lastTrade) && lastTrade > 0) return lastTrade;
 
   const day = snapshotRow?.day ?? {};
+  // Display fallback: prefer intraday average first, then close/open.
+  const dayVwap = toQuoteNum(day.vwap ?? day.vw);
+  if (Number.isFinite(dayVwap) && dayVwap > 0) return dayVwap;
   const dayClose = toQuoteNum(day.close ?? day.c);
   if (Number.isFinite(dayClose) && dayClose > 0) return dayClose;
   const dayOpen = toQuoteNum(day.open ?? day.o);
@@ -2231,15 +2272,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({ user: { id: u.id, email: u.email, plan, isAdmin: isAdminEmail(u.email) } });
   });
 
-  async function exchangeSchwabCodeForTokens(code: string): Promise<SchwabTokenSet> {
-    const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
-    const clientSecret = String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim();
-    const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
+  async function exchangeSchwabCodeForTokens(code: string, app: SchwabAppKind = "default"): Promise<SchwabTokenSet> {
+    const { clientId, clientSecret, redirectUri } = getSchwabOAuthEnv(app);
     if (!clientId || !clientSecret || !redirectUri) {
       const missing = [
-        !clientId ? "SCHWAB_CLIENT_ID" : null,
-        !clientSecret ? "SCHWAB_CLIENT_SECRET" : null,
-        !redirectUri ? "SCHWAB_REDIRECT_URI" : null,
+        !clientId ? (app === "paper" ? "SCHWAB_PAPER_CLIENT_ID" : "SCHWAB_CLIENT_ID") : null,
+        !clientSecret ? (app === "paper" ? "SCHWAB_PAPER_CLIENT_SECRET" : "SCHWAB_CLIENT_SECRET") : null,
+        !redirectUri ? (app === "paper" ? "SCHWAB_PAPER_REDIRECT_URI" : "SCHWAB_REDIRECT_URI") : null,
       ].filter(Boolean).join(", ");
       throw new Error(`Schwab OAuth env vars missing: ${missing}`);
     }
@@ -2297,9 +2336,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     };
   }
 
-  async function refreshSchwabTokens(old: SchwabTokenSet): Promise<SchwabTokenSet> {
-    const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
-    const clientSecret = String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim();
+  async function refreshSchwabTokens(old: SchwabTokenSet, app: SchwabAppKind = "default"): Promise<SchwabTokenSet> {
+    const { clientId, clientSecret } = getSchwabOAuthEnv(app);
     if (!clientId || !clientSecret) throw new Error("Schwab OAuth env vars missing");
     const body = new URLSearchParams({
       grant_type: "refresh_token",
@@ -2349,20 +2387,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     };
   }
 
-  async function getValidSchwabTokensForUser(userId: number): Promise<SchwabTokenSet> {
-    let current = schwabTokensByUserId.get(userId);
+  async function getValidSchwabTokensForUser(userId: number, app: SchwabAppKind = "default"): Promise<SchwabTokenSet> {
+    const map = getSchwabTokenMap(app);
+    let current = map.get(userId);
     if (!current) {
-      const stored = await loadSchwabTokensForUser(userId);
+      const stored = await loadSchwabTokensForUser(userId, app);
       if (stored) {
-        schwabTokensByUserId.set(userId, stored);
+        map.set(userId, stored);
         current = stored;
       }
     }
     if (!current) throw new Error("Schwab not connected for this user");
     if (Date.now() < current.expiresAt - 30_000) return current;
-    const refreshed = await refreshSchwabTokens(current);
-    schwabTokensByUserId.set(userId, refreshed);
-    await saveSchwabTokensForUser(userId, refreshed);
+    const refreshed = await refreshSchwabTokens(current, app);
+    map.set(userId, refreshed);
+    await saveSchwabTokensForUser(userId, refreshed, app);
     return refreshed;
   }
 
@@ -2407,25 +2446,33 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }
 
   async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null } | null> {
-    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState();
-    if (schwabTokensByUserId.size === 0) return null;
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
+    if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
+    if (schwabTokensByUserId.size === 0 && schwabPaperTokensByUserId.size === 0) return null;
     const schwabSymbol = occToSchwabOptionSymbol(occTicker);
     if (!schwabSymbol) return null;
 
-    for (const [userId, tok] of Array.from(schwabTokensByUserId.entries())) {
+    const sources: Array<{ app: SchwabAppKind; userId: number; tok: SchwabTokenSet }> = [
+      ...Array.from(schwabTokensByUserId.entries()).map(([userId, tok]) => ({ app: "default" as const, userId, tok })),
+      ...Array.from(schwabPaperTokensByUserId.entries()).map(([userId, tok]) => ({ app: "paper" as const, userId, tok })),
+    ];
+
+    for (const source of sources) {
+      const { app, userId, tok } = source;
+      const map = getSchwabTokenMap(app);
       let tokens = tok;
       try {
         if (Date.now() >= tok.expiresAt - 30_000) {
-          tokens = await refreshSchwabTokens(tok);
-          schwabTokensByUserId.set(userId, tokens);
-          await saveSchwabTokensForUser(userId, tokens);
+          tokens = await refreshSchwabTokens(tok, app);
+          map.set(userId, tokens);
+          await saveSchwabTokensForUser(userId, tokens, app);
         }
         const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`;
         let resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
         if (resp.status === 401) {
-          const refreshed = await refreshSchwabTokens(tokens);
-          schwabTokensByUserId.set(userId, refreshed);
-          await saveSchwabTokensForUser(userId, refreshed);
+          const refreshed = await refreshSchwabTokens(tokens, app);
+          map.set(userId, refreshed);
+          await saveSchwabTokensForUser(userId, refreshed, app);
           resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
         }
         if (!resp.ok) continue;
@@ -2444,8 +2491,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/auth/schwab/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
-    const clientId = String(process.env.SCHWAB_CLIENT_ID ?? "").trim();
-    const redirectUri = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
+    const { clientId, redirectUri } = getSchwabOAuthEnv("default");
     if (!clientId || !redirectUri) {
       const missing = [
         !clientId ? "SCHWAB_CLIENT_ID" : null,
@@ -2455,7 +2501,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     const userId = (req.user as { id: number }).id;
     const state = crypto.randomBytes(24).toString("hex");
-    pendingSchwabStates.set(state, { userId, createdAt: Date.now() });
+    pendingSchwabStates.set(state, { userId, createdAt: Date.now(), app: "default" });
+    const url = new URL(SCHWAB_AUTH_BASE);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("state", state);
+    res.redirect(url.toString());
+  });
+
+  app.get("/api/auth/schwab-paper/login", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const { clientId, redirectUri } = getSchwabOAuthEnv("paper");
+    if (!clientId || !redirectUri) {
+      const missing = [
+        !clientId ? "SCHWAB_PAPER_CLIENT_ID" : null,
+        !redirectUri ? "SCHWAB_PAPER_REDIRECT_URI" : null,
+      ].filter(Boolean);
+      return res.status(500).json({ message: "Schwab paper OAuth env not configured", missing });
+    }
+    const userId = (req.user as { id: number }).id;
+    const state = crypto.randomBytes(24).toString("hex");
+    pendingSchwabStates.set(state, { userId, createdAt: Date.now(), app: "paper" });
     const url = new URL(SCHWAB_AUTH_BASE);
     url.searchParams.set("response_type", "code");
     url.searchParams.set("client_id", clientId);
@@ -2474,11 +2541,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(400).json({ message: "Invalid/expired Schwab state" });
     }
     try {
-      const tokens = await exchangeSchwabCodeForTokens(code);
-      schwabTokensByUserId.set(pending.userId, tokens);
-      await saveSchwabTokensForUser(pending.userId, tokens);
+      const tokens = await exchangeSchwabCodeForTokens(code, pending.app);
+      const map = getSchwabTokenMap(pending.app);
+      map.set(pending.userId, tokens);
+      await saveSchwabTokensForUser(pending.userId, tokens, pending.app);
       const base = (process.env.APP_URL || "https://profitsnipe.net").replace(/\/$/, "");
-      res.redirect(`${base}/?schwab=connected`);
+      const param = pending.app === "paper" ? "schwab_paper" : "schwab";
+      res.redirect(`${base}/?${param}=connected`);
     } catch (e) {
       console.error("Schwab callback error:", e);
       res.status(500).json({ message: String((e as Error)?.message ?? e) });
@@ -2488,17 +2557,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/broker/accounts", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
+    const appKind: SchwabAppKind =
+      String(req.query.app ?? "").toLowerCase() === "paper" ? "paper" : "default";
     try {
-      const tokens = await getValidSchwabTokensForUser(userId);
+      const tokens = await getValidSchwabTokensForUser(userId, appKind);
       const call = async (path: string) => fetch(`${SCHWAB_API_BASE}${path}`, {
         headers: { Authorization: `Bearer ${tokens.accessToken}` },
       });
 
       let resp = await call("/accounts/accountNumbers");
       if (resp.status === 401) {
-        const refreshed = await refreshSchwabTokens(tokens);
-        schwabTokensByUserId.set(userId, refreshed);
-        await saveSchwabTokensForUser(userId, refreshed);
+        const refreshed = await refreshSchwabTokens(tokens, appKind);
+        getSchwabTokenMap(appKind).set(userId, refreshed);
+        await saveSchwabTokensForUser(userId, refreshed, appKind);
         resp = await fetch(`${SCHWAB_API_BASE}/accounts/accountNumbers`, {
           headers: { Authorization: `Bearer ${refreshed.accessToken}` },
         });
@@ -3255,45 +3326,80 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
   }
 
+  async function fetchPolygonSnapshotRow(
+    underlying: string,
+    optionContract: string,
+  ): Promise<any | null> {
+    if (!POLYGON_KEY) return null;
+    const ua = { "User-Agent": "GammaScout/1.0" };
+    const directUrl = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
+    try {
+      const directRes = await fetch(directUrl, { headers: ua });
+      if (directRes.ok) {
+        const directJson = await directRes.json() as any;
+        const directRaw = directJson.results;
+        const directRow = Array.isArray(directRaw) ? directRaw[0] : directRaw;
+        if (directRow) return directRow;
+      }
+    } catch {
+      // try chain endpoint below
+    }
+
+    // Some Polygon plans/contracts are populated on chain snapshot while single-contract can be sparse.
+    const chainUrl = `https://api.polygon.io/v3/snapshot/options/${underlying}?ticker=${encodeURIComponent(optionContract)}&limit=10&apiKey=${POLYGON_KEY}`;
+    try {
+      const chainRes = await fetch(chainUrl, { headers: ua });
+      if (!chainRes.ok) return null;
+      const chainJson = await chainRes.json() as any;
+      const chainRows = Array.isArray(chainJson.results) ? chainJson.results : [];
+      if (chainRows.length === 0) return null;
+      const exact = chainRows.find((r: any) => String(r?.details?.ticker ?? "").toUpperCase() === String(optionContract).toUpperCase());
+      return exact ?? chainRows[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchPolygonLatestTradePrice(optionContract: string): Promise<number | null> {
+    if (!POLYGON_KEY) return null;
+    const url = `https://api.polygon.io/v3/trades/${encodeURIComponent(optionContract)}?order=desc&limit=1&sort=timestamp&apiKey=${POLYGON_KEY}`;
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
+      if (!res.ok) return null;
+      const json = await res.json() as any;
+      const rows = Array.isArray(json?.results) ? json.results : [];
+      const p = toQuoteNum(rows[0]?.price ?? rows[0]?.p);
+      return p > 0 ? p : null;
+    } catch {
+      return null;
+    }
+  }
+
   // Single-contract snapshot mark for repricing / live option fetch.
   async function fetchLiveOptionPrice(
     underlying: string,
     optionContract: string,
-    mode: "entry" | "exit" | "display_fallback" = "exit",
+    mode: "entry" | "exit" = "exit",
   ): Promise<number | null> {
-    if (!POLYGON_KEY) return null;
-    const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
+    const r = await fetchPolygonSnapshotRow(underlying, optionContract);
+    if (!r) return null;
     try {
-      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-      if (!res.ok) return null;
-      const json = await res.json() as any;
-      const raw = json.results;
-      if (raw == null) return null;
-      const r = Array.isArray(raw) ? raw[0] : raw;
-      if (!r) return null;
       const price =
         mode === "entry"
           ? pickEntryPremium(r)
-          : mode === "display_fallback"
-            ? pickLiveOptionPremium(r)
-            : pickOptionSnapshotMark(r);
-      return price > 0 ? price : null;
+          : pickOptionSnapshotMark(r);
+      if (price > 0) return price;
+      // Real Polygon print path when snapshot quote/trade is empty.
+      return await fetchPolygonLatestTradePrice(optionContract);
     } catch { /* ignore */ }
-    return null;
+    return await fetchPolygonLatestTradePrice(optionContract);
   }
 
   // Fetch live option quote (bid/ask/last) from Polygon for a specific contract.
   async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null } | null> {
-    if (!POLYGON_KEY) return null;
-    const url = `https://api.polygon.io/v3/snapshot/options/${underlying}/${optionContract}?apiKey=${POLYGON_KEY}`;
+    const r = await fetchPolygonSnapshotRow(underlying, optionContract);
+    if (!r) return null;
     try {
-      const res = await fetch(url, { headers: { "User-Agent": "GammaScout/1.0" } });
-      if (!res.ok) return null;
-      const json = await res.json() as any;
-      const raw = json.results;
-      if (raw == null) return null;
-      const r = Array.isArray(raw) ? raw[0] : raw;
-      if (!r) return null;
       const bidN = toQuoteNum(r.last_quote?.bid);
       const askN = toQuoteNum(r.last_quote?.ask);
       const lastN = toQuoteNum(r.last_trade?.price ?? r.last_trade?.p);
@@ -3336,30 +3442,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return { currentPremium: livePrice, pnlPct, fromLive: true };
     }
 
-    // Fallback to Schwab live quote when Polygon NBBO is unavailable.
-    const schwabQuote = await fetchSchwabOptionQuoteAnyUser(ticker);
-    if (schwabQuote) {
-      const b = schwabQuote.bid;
-      const a = schwabQuote.ask;
-      const px =
-        Number.isFinite(b as number) && Number.isFinite(a as number) && (b as number) > 0 && (a as number) > 0
-          ? (((b as number) + (a as number)) / 2)
-          : (Number.isFinite(b as number) && (b as number) > 0 ? (b as number) : null);
-      if (px != null && px > 0) {
-        const pnlLongPct = ((px - entryPremium) / entryPremium) * 100;
-        return { currentPremium: px, pnlPct: pnlLongPct, fromLive: true };
-      }
-    }
-
-    // Final display fallback when live quotes are unavailable on this Polygon tier:
-    // use Polygon day mark so tracker still updates instead of pinning flat.
-    const dayMark = await fetchLiveOptionPrice(symbol, ticker, "display_fallback");
-    if (dayMark != null && dayMark > 0) {
-      const pnlLongPct = ((dayMark - entryPremium) / entryPremium) * 100;
-      return { currentPremium: dayMark, pnlPct: pnlLongPct, fromLive: true };
-    }
-
-    // Polygon-only exact contract mode: if no live quote is available, keep at entry (flat).
+    // No fallback marks: if no Polygon quote/last is available, keep at entry (flat).
     return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
   }
 
