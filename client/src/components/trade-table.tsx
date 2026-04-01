@@ -75,6 +75,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Ticker</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Strike</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Premium</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Large $</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Volume</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">OI</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">IV</th>
@@ -84,7 +85,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
           <tbody className="font-mono text-sm divide-y divide-white/5">
             {visibleTrades.length === 0 && hiddenCount === 0 ? (
               <tr>
-                <td colSpan={9} className="px-4 py-8 text-center text-muted-foreground">
+                <td colSpan={10} className="px-4 py-8 text-center text-muted-foreground">
                   {filterType === "WATCHLIST" && watchlist.length === 0
                     ? "Star tickers using the ☆ icon to populate your watchlist feed."
                     : filterType === "WATCHLIST"
@@ -102,6 +103,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const volume    = Number(trade.volume);
                 const oi        = Number(trade.openInterest);
                 const premium   = Number(trade.premium);
+                const notional  = volume * premium * 100;
                 const stockPrice  = Number(trade.stockPrice);
                 const orbHigh   = Number(trade.openingHigh);
                 const orbLow    = Number(trade.openingLow);
@@ -211,6 +213,9 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     <td className="px-2 sm:px-4 py-3 text-right font-mono">
                       ${premium.toFixed(2)}
                     </td>
+                    <td className={cn("px-2 sm:px-4 py-3 text-right font-mono", cNotional && "text-emerald-300 font-bold")}>
+                      {notional >= 1000 ? `$${(notional / 1000).toFixed(0)}k` : `$${notional.toFixed(0)}`}
+                    </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right", cBlock && "text-[hsl(var(--warning))] font-bold")}>
                       {volume.toLocaleString()}
                     </td>
@@ -228,7 +233,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
               })}
               {hiddenCount > 0 && (
                 <tr>
-                  <td colSpan={9} className="px-4 py-6 text-center">
+                  <td colSpan={10} className="px-4 py-6 text-center">
                     <div className="flex flex-col items-center gap-2">
                       <div className="flex items-center gap-2 text-muted-foreground">
                         <Lock className="w-4 h-4" />
