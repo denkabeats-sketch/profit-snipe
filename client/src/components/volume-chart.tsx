@@ -562,6 +562,35 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 Put Side Vol
               </div>
             </div>
+
+            {gammaTrendData.length > 0 && (
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                <div className="flex items-center justify-between mb-2">
+                  <h4 className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                    Gamma By Strike
+                  </h4>
+                  <span className="text-[10px] font-mono text-primary">
+                    Peak @ ${gammaTrendData.reduce((a, b) => (a.gamma > b.gamma ? a : b)).strike.toFixed(2)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-36 overflow-y-auto">
+                  {gammaTrendData.map((g, idx) => (
+                    <div
+                      key={`${g.strike}-${idx}`}
+                      className={cn(
+                        "rounded border px-2 py-1 font-mono text-[10px] flex items-center justify-between",
+                        g.isDetected
+                          ? "border-[hsl(var(--warning))]/50 bg-[hsl(var(--warning))]/10 text-[hsl(var(--warning))]"
+                          : "border-border/50 bg-card/50 text-muted-foreground",
+                      )}
+                    >
+                      <span>${g.strike.toFixed(2)}</span>
+                      <span className="font-bold">{g.gamma.toFixed(4)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </Card>
         );
       })()}
