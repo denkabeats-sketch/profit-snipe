@@ -850,9 +850,13 @@ const ticksAboveOrb: Record<string, number> = {};
 const ticksBelowOrb: Record<string, number> = {};
 
 // Process memory mirror of last live insert (direction lock). Symbol cooldown is enforced in DB too
-// so multiple Render instances cannot bypass the 1-hour-per-ticker rule.
+// so multiple Render instances cannot bypass the per-ticker cooldown.
 const lastAlertTime: Record<string, number> = {};
-const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
+/** Per-symbol min gap between alerts — was 30m and starved the feed; 10m matches typical scan cadence. */
+const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+
+/** Same order of magnitude as storage `ORB_ROUNDING_EPS` — live spot vs locked ORB can tie at 2 decimals. */
+const SCANNER_ORB_LIVE_EPS = 0.0005;
 
 // Directional lock: once a symbol fires CALL, block PUT on that symbol for 15 min and vice versa.
 // Prevents the same stock from firing opposing directions within the same trend window
@@ -1678,6 +1682,13 @@ interface FiveMinBar {
   low: number;
 }
 
+/** Schwab price history usually uses epoch ms; some clients return seconds — normalize so closed-bar logic works. */
+function normalizeSchwabCandleTimeMs(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return NaN;
+  if (raw < 1e12) return raw * 1000;
+  return raw;
+}
+
 async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> {
   const end = Date.now();
   const start = end - 24 * 60 * 60 * 1000;
@@ -1697,14 +1708,17 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
     if (!bars?.length) return null;
 
     const now = Date.now();
-    // 5-min bar starting at t ends at t + 5 min. Only use fully closed bars.
     const FIVE_MIN_MS = 5 * 60 * 1000;
-    const closedBars = bars.filter((b) => {
-      const t = Number(b.datetime ?? b.t ?? 0);
-      return Number.isFinite(t) && t > 0 && t < now - FIVE_MIN_MS;
-    });
-    if (closedBars.length === 0) return null; // No fully closed 5-min bar yet
-    const last = closedBars[closedBars.length - 1];
+    const withT = bars
+      .map((b) => ({
+        t: normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0)),
+        b,
+      }))
+      .filter((x) => Number.isFinite(x.t) && x.t > 0);
+    withT.sort((a, b) => a.t - b.t);
+    const closedBars = withT.filter((x) => x.t < now - FIVE_MIN_MS);
+    if (closedBars.length === 0) return null;
+    const last = closedBars[closedBars.length - 1].b;
     const close = Number(last.close ?? last.c);
     const high = Number(last.high ?? last.h);
     const low = Number(last.low ?? last.l);
@@ -1855,16 +1869,17 @@ const scannerDiagnostics: {
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
-// BULL  = avg > +0.20% → only CALL alerts fire
-// BEAR  = avg < -0.20% → only PUT alerts fire
-// NEUTRAL = in between → both directions allowed
+// BULL  = avg > +band → only CALL alerts fire
+// BEAR  = avg < -band → only PUT alerts fire
+// NEUTRAL = in between → both directions allowed (band 0.5% vs old 0.2% → more time in NEUTRAL, more alerts)
 function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
   const tracked = SYMBOLS.filter(s => sessionOpenPrices[s] > 0 && livePrices[s]);
   if (tracked.length === 0) return "NEUTRAL";
   const drifts = tracked.map(s => (livePrices[s] - sessionOpenPrices[s]) / sessionOpenPrices[s]);
   const avg = drifts.reduce((a, b) => a + b, 0) / drifts.length;
-  if (avg < -0.002) return "BEAR";
-  if (avg > 0.002)  return "BULL";
+  const band = 0.005;
+  if (avg < -band) return "BEAR";
+  if (avg > band) return "BULL";
   return "NEUTRAL";
 }
 
@@ -1967,6 +1982,8 @@ async function generateQualifiedTrade() {
     const lastClosedBar = await getLastFiveMinuteBar(symbol);
     if (!lastClosedBar) { blocked.noBar++; continue; }
     const close5m = lastClosedBar.close;
+    const high5m = lastClosedBar.high;
+    const low5m = lastClosedBar.low;
     // Spot from batch cache or a fresh Polygon snapshot only (no candle/DB stand-ins).
     let S: number | undefined = livePrices[symbol];
     if (!Number.isFinite(S) || S == null || S <= 0) {
@@ -1984,25 +2001,42 @@ async function generateQualifiedTrade() {
     let isCall: boolean;
     let breakPct: number;
 
-    const ORB_BREAKOUT_BUFFER = 0.00; // no extra buffer — fire at true ORB break
-    const callLevel = orbHigh + ORB_BREAKOUT_BUFFER;
-    const putLevel  = orbLow  - ORB_BREAKOUT_BUFFER;
-    if (close5m > callLevel) {
-      isCall   = true;
-      breakPct = (close5m - orbHigh) / orbHigh;
-    } else if (close5m < putLevel) {
-      isCall   = false;
-      breakPct = (orbLow - close5m) / orbLow;
+    const callLevel = orbHigh;
+    const putLevel = orbLow;
+    // Use wick or close — requiring only the 5m *close* outside ORB suppressed most real breakouts.
+    const callBreakout = close5m > callLevel || high5m > callLevel;
+    const putBreakout = close5m < putLevel || low5m < putLevel;
+
+    if (callBreakout && !putBreakout) {
+      isCall = true;
+      breakPct = Math.max(
+        (close5m - orbHigh) / orbHigh,
+        (high5m - orbHigh) / orbHigh,
+      );
+    } else if (putBreakout && !callBreakout) {
+      isCall = false;
+      breakPct = Math.max(
+        (orbLow - close5m) / orbLow,
+        (orbLow - low5m) / orbLow,
+      );
+    } else if (callBreakout && putBreakout) {
+      const up = Math.max((high5m - orbHigh) / orbHigh, (close5m - orbHigh) / orbHigh);
+      const dn = Math.max((orbLow - low5m) / orbLow, (orbLow - close5m) / orbLow);
+      if (up >= dn) {
+        isCall = true;
+        breakPct = up;
+      } else {
+        isCall = false;
+        breakPct = dn;
+      }
     } else {
       blocked.insideOrb++;
-      continue; // Last closed 5m candle is inside ORB — no breakout
+      continue;
     }
 
-    // Extra guard: require CURRENT price to also be outside the ORB.
-    // This prevents cases where the 5m candle close broke out, but by the
-    // time we render/emit the alert the live price is already back "in range".
-    if (isCall && S <= callLevel) { blocked.insideOrb++; continue; }
-    if (!isCall && S >= putLevel) { blocked.insideOrb++; continue; }
+    // Live spot must still be on the breakout side (epsilon matches storage + GET /api/trades).
+    if (isCall && !(S + SCANNER_ORB_LIVE_EPS > orbHigh)) { blocked.insideOrb++; continue; }
+    if (!isCall && !(S - SCANNER_ORB_LIVE_EPS < orbLow)) { blocked.insideOrb++; continue; }
 
     // DIRECTIONAL LOCK: if the last alert on this symbol was in the opposite direction
     // within the past 15 minutes, skip. Prevents CALL then PUT on same stock within
@@ -2011,8 +2045,7 @@ async function generateQualifiedTrade() {
     const thisDir: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
     if (lastDir && lastDir !== thisDir && lastAlertTime[symbol] && now - lastAlertTime[symbol] < DIRECTION_LOCK_MS) { blocked.directionLock++; continue; }
 
-    // Breakout: fire as soon as price is outside the ORB (no extra % buffer).
-    if (breakPct <= 0) continue;
+    if (!Number.isFinite(breakPct)) continue;
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
     const regime = SCANNER_IGNORE_MARKET_REGIME ? ("NEUTRAL" as const) : getMarketRegime();
