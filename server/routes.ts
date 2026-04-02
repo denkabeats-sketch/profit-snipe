@@ -1617,6 +1617,21 @@ function summarizeTodayBacktest(positions: any[]) {
   const avgOpenUp = openUp.length ? openUp.reduce((s, p) => s + toNum(p.pnlPct), 0) / openUp.length : 0;
   const avgOpenDown = openDown.length ? openDown.reduce((s, p) => s + toNum(p.pnlPct), 0) / openDown.length : 0;
 
+  /** Option debit for 1 contract: premium/sh × 100. Same sizing as $ P&L rows. */
+  const investAtEntry = (p: any): number => {
+    const entry = toNum(p.entryPrice);
+    return entry > 0 ? entry * 100 : 0;
+  };
+  const totalInvestedDollar = positions.reduce((s, p) => s + investAtEntry(p), 0);
+  const investedOpenDollar = openPos.reduce((s, p) => s + investAtEntry(p), 0);
+  const investedClosedDollar = closed.reduce((s, p) => s + investAtEntry(p), 0);
+  const investedByTradeDate: Record<string, number> = {};
+  for (const p of positions) {
+    const d = String(p.tradeDate ?? "").trim();
+    if (!d) continue;
+    investedByTradeDate[d] = (investedByTradeDate[d] ?? 0) + investAtEntry(p);
+  }
+
   return {
     total: positions.length,
     open: openPos.length,
@@ -1637,6 +1652,10 @@ function summarizeTodayBacktest(positions: any[]) {
     openDown: openDown.length,
     avgOpenUp,
     avgOpenDown,
+    totalInvestedDollar,
+    investedOpenDollar,
+    investedClosedDollar,
+    investedByTradeDate,
   };
 }
 

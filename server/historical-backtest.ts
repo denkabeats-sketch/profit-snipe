@@ -431,6 +431,8 @@ export interface HistoricalBacktestResult {
   avgLossPct:number;
   profitFactor:number;
   totalDollarPnl:number;
+  totalInvestedDollar:number;
+  investedByDate: Record<string, number>;
   symbolsProcessed:number;
   dateRange:{from:string;to:string};
   monthsBack:number;
@@ -460,6 +462,13 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
   const grossLosses = Math.abs(lossTrades.reduce((s,t) => s + t.pnlPct, 0));
   const profitFactor = grossLosses > 0 ? grossGains / grossLosses : winTrades.length > 0 ? 99 : 0;
   const totalDollarPnl = allTrades.reduce((s,t) => s + (t.pnlPct/100) * t.entryPrice * 100, 0);
+  const totalInvestedDollar = allTrades.reduce((s, t) => s + t.entryPrice * 100, 0);
+  const investedByDate: Record<string, number> = {};
+  for (const t of allTrades) {
+    const d = String(t.date ?? "").trim();
+    if (!d) continue;
+    investedByDate[d] = (investedByDate[d] ?? 0) + t.entryPrice * 100;
+  }
 
   // ── Per-symbol breakdown ──────────────────────────────────────────────────
   const symMap: Record<string, { trades:number; wins:number; losses:number; flat:number; sumWin:number }> = {};
@@ -493,6 +502,8 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
     losses: lossTrades.length,
     eodFlat: eodFlat.length,
     winRate, avgWinPct, avgLossPct, profitFactor, totalDollarPnl,
+    totalInvestedDollar,
+    investedByDate,
     symbolsProcessed,
     dateRange: { from: fromStr, to: toStr },
     monthsBack,

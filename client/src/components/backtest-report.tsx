@@ -34,6 +34,11 @@ interface BacktestTodaySummary {
   openDown: number;
   avgOpenUp: number;
   avgOpenDown: number;
+  /** Sum of entry debit (premium × 100) for every position — sizing Schwab cash needs. */
+  totalInvestedDollar: number;
+  investedOpenDollar: number;
+  investedClosedDollar: number;
+  investedByTradeDate: Record<string, number>;
 }
 
 interface BrokerOrderWithAlert {
@@ -134,6 +139,18 @@ function formatExp(value: string | null | undefined): string {
 
 function expTitle(): string {
   return "Expiration from Polygon (OCC date). Includes weekly cycles — not only 3rd Friday monthlies.";
+}
+
+const OPTION_MULTIPLIER = 100;
+
+/** Debit to open one long option contract (premium per share × 100). Matches server backtest $ P&L basis. */
+function debitOneContract(entryPremium: number | string | null | undefined): number {
+  const n = typeof entryPremium === "number" ? entryPremium : parseFloat(String(entryPremium ?? "0"));
+  return Number.isFinite(n) && n > 0 ? n * OPTION_MULTIPLIER : 0;
+}
+
+function formatInvested(n: number): string {
+  return `$${Math.round(n).toLocaleString("en-US")}`;
 }
 
 const POLYGON_SYMBOLS = [
@@ -365,7 +382,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const grossGainsDollar  = winTrades.reduce((s, p) => s + Math.max(0, dollarPnl(p)), 0);
   const grossLossesDollar = lossTrades.reduce((s, p) => s + Math.abs(Math.min(0, dollarPnl(p))), 0);
   const profitFactor = grossLossesDollar > 0 ? grossGainsDollar / grossLossesDollar : wins > 0 ? Infinity : 0;
-  const display = summary ?? {
+  const investedByTradeDateClient: Record<string, number> = {};
+  for (const p of positions) {
+    const d = String(p.tradeDate ?? "").trim();
+    if (!d) continue;
+    investedByTradeDateClient[d] = (investedByTradeDateClient[d] ?? 0) + debitOneContract(p.entryPrice);
+  }
+  const displayFallback: BacktestTodaySummary = {
     total: positions.length,
     open: openPos.length,
     closed: closed.length,
@@ -385,7 +408,36 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     openDown: openDown.length,
     avgOpenUp,
     avgOpenDown,
+    totalInvestedDollar: positions.reduce((s, p) => s + debitOneContract(p.entryPrice), 0),
+    investedOpenDollar: openPos.reduce((s, p) => s + debitOneContract(p.entryPrice), 0),
+    investedClosedDollar: closed.reduce((s, p) => s + debitOneContract(p.entryPrice), 0),
+    investedByTradeDate: investedByTradeDateClient,
   };
+  const s = summary as Partial<BacktestTodaySummary> | undefined;
+  const display: BacktestTodaySummary = {
+    ...displayFallback,
+    ...(s ?? {}),
+    totalInvestedDollar: s?.totalInvestedDollar ?? displayFallback.totalInvestedDollar,
+    investedOpenDollar: s?.investedOpenDollar ?? displayFallback.investedOpenDollar,
+    investedClosedDollar: s?.investedClosedDollar ?? displayFallback.investedClosedDollar,
+    investedByTradeDate:
+      s?.investedByTradeDate && Object.keys(s.investedByTradeDate).length > 0
+        ? s.investedByTradeDate
+        : displayFallback.investedByTradeDate,
+  };
+
+  const investedDayRows = Object.entries(display.investedByTradeDate ?? {})
+    .map(([date, invested]) => ({
+      date,
+      invested,
+      count: positions.filter((p) => String(p.tradeDate) === date).length,
+    }))
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  const schwabTotalInvested = brokerOrdersForLiveScope.reduce(
+    (s, o) => s + debitOneContract(o.fillPrice) * Math.max(0, o.quantity),
+    0,
+  );
 
   const byStrategy: Record<string, BacktestPosition[]> = {};
   for (const p of closed) {
@@ -394,16 +446,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   }
 
   /** Per-symbol closed stats — worst contributors to overall win rate first (losses, then low WR, then volume). */
-  type SymClosed = { symbol: string; trades: number; wins: number; losses: number; flat: number; winRate: number };
+  type SymClosed = { symbol: string; trades: number; wins: number; losses: number; flat: number; winRate: number; invested: number };
   const symClosedMap: Record<string, SymClosed> = {};
   for (const p of closed) {
     const sym = String(p.symbol ?? "").trim();
     if (!sym) continue;
     if (!symClosedMap[sym]) {
-      symClosedMap[sym] = { symbol: sym, trades: 0, wins: 0, losses: 0, flat: 0, winRate: 0 };
+      symClosedMap[sym] = { symbol: sym, trades: 0, wins: 0, losses: 0, flat: 0, winRate: 0, invested: 0 };
     }
     const e = symClosedMap[sym];
     e.trades++;
+    e.invested += debitOneContract(p.entryPrice);
     const pnl = parseFloat(p.pnlPct as string ?? "0");
     if (pnl > 0) e.wins++;
     else if (pnl < 0) e.losses++;
@@ -563,7 +616,42 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   { label: "Avg Win", value: display.wins ? `+${display.avgWin.toFixed(1)}%` : "—", sub: "per genuine winner", color: "text-emerald-400" },
                   { label: "Avg Loss", value: display.losses ? `${display.avgLoss.toFixed(1)}%` : "—", sub: "per losing close", color: "text-red-400" },
                   { label: "Profit Factor", value: display.profitFactor === Infinity ? "∞" : display.profitFactor > 0 ? `${display.profitFactor.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: display.profitFactor >= 1 ? "text-emerald-400" : display.profitFactor > 0 ? "text-red-400" : "text-muted-foreground" },
+                  { label: "Total invested", value: formatInvested(display.totalInvestedDollar), sub: "sum of entry debits · 1 contract each", color: "text-sky-400" },
+                  { label: "Open · at entry", value: formatInvested(display.investedOpenDollar), sub: "capital still in open positions", color: "text-amber-400" },
                 ]} />
+
+                {investedDayRows.length > 0 && (
+                  <div className="rounded-xl border border-border overflow-hidden">
+                    <div className="px-4 py-2 bg-muted/30 border-b border-border/50">
+                      <h3 className="font-display text-xs font-semibold text-foreground uppercase tracking-wide">
+                        Capital by session date (ET)
+                      </h3>
+                      <p className="text-[10px] text-muted-foreground mt-0.5">
+                        Total option debit per day (premium × 100 × 1 contract per alert). Use max column to size Schwab buying power for auto-trades.
+                      </p>
+                    </div>
+                    <div className="overflow-x-auto max-h-40 overflow-y-auto">
+                      <table className="w-full text-[11px]">
+                        <thead className="text-muted-foreground bg-card/60 sticky top-0">
+                          <tr>
+                            <th className="text-left px-3 py-1.5 font-medium">Trade date</th>
+                            <th className="text-right px-3 py-1.5 font-medium">Alerts</th>
+                            <th className="text-right px-3 py-1.5 font-medium">Total invested</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {investedDayRows.map((row) => (
+                            <tr key={row.date} className="border-t border-border/30 hover:bg-muted/20">
+                              <td className="px-3 py-1.5 font-mono">{row.date}</td>
+                              <td className="px-3 py-1.5 text-right text-muted-foreground">{row.count}</td>
+                              <td className="px-3 py-1.5 text-right font-mono font-bold text-sky-400">{formatInvested(row.invested)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
                 {perSymbolClosed.length > 0 && (
                   <div className="rounded-xl border border-border overflow-hidden">
@@ -581,6 +669,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           <tr>
                             <th className="text-left px-3 py-1.5 font-medium">Symbol</th>
                             <th className="text-right px-3 py-1.5 font-medium">Closed</th>
+                            <th className="text-right px-3 py-1.5 font-medium">Invested</th>
                             <th className="text-right px-3 py-1.5 font-medium">W</th>
                             <th className="text-right px-3 py-1.5 font-medium">L</th>
                             <th className="text-right px-3 py-1.5 font-medium">Win%</th>
@@ -591,6 +680,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <tr key={r.symbol} className="border-t border-border/30 hover:bg-muted/20">
                               <td className="px-3 py-1.5 font-mono font-bold">{r.symbol}</td>
                               <td className="px-3 py-1.5 text-right text-muted-foreground">{r.trades}</td>
+                              <td className="px-3 py-1.5 text-right font-mono text-sky-400/90">{formatInvested(r.invested)}</td>
                               <td className="px-3 py-1.5 text-right text-emerald-400">{r.wins}</td>
                               <td className="px-3 py-1.5 text-right text-red-400">{r.losses}</td>
                               <td className={`px-3 py-1.5 text-right font-bold ${r.winRate >= 50 ? "text-emerald-400" : r.losses > 0 ? "text-orange-400" : "text-muted-foreground"}`}>
@@ -629,7 +719,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       </div>
                     </div>
                     <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[760px] text-xs">
+                      <table className="w-full min-w-[840px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
                             <th className="text-left px-3 py-2">Symbol</th>
@@ -638,6 +728,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <th className="text-right px-3 py-2">Strike</th>
                             <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                             <th className="text-right px-3 py-2">Entry</th>
+                            <th className="text-right px-3 py-2" title="Debit at entry: premium × 100 (1 contract)">Invested</th>
                             <th className="text-right px-3 py-2">Current</th>
                             <th className="text-right px-3 py-2">P&L%</th>
                             <th className="text-right px-3 py-2">Status</th>
@@ -647,6 +738,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           {openPos.map(p => {
                             const pnl = parseFloat(p.pnlPct as string ?? "0");
                             const entry = parseFloat(p.entryPrice as string ?? "0");
+                            const inv = debitOneContract(p.entryPrice);
                             const current = parseFloat(p.currentPrice as string ?? p.entryPrice as string ?? "0");
                             const isFlatFromEntry = entry > 0 && Math.abs(current - entry) < 0.005 && Math.abs(pnl) < 0.01;
                             const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
@@ -658,6 +750,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 <td className="px-3 py-2 text-right font-mono">{p.strikePrice ?? "—"}</td>
                                 <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                 <td className="px-3 py-2 text-right font-mono">${entry.toFixed(2)}</td>
+                                <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(inv)}</td>
                                 <td className="px-3 py-2 text-right font-mono">
                                   ${current.toFixed(2)}
                                   {isFlatFromEntry && (
@@ -698,7 +791,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         </div>
                       </div>
                       <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                        <table className="w-full min-w-[860px] text-xs">
+                        <table className="w-full min-w-[940px] text-xs">
                           <thead className="bg-card/80 text-muted-foreground">
                             <tr>
                               <th className="text-left px-3 py-2">Symbol</th>
@@ -706,6 +799,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               <th className="text-right px-3 py-2">Strike</th>
                               <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                               <th className="text-right px-3 py-2">Entry</th>
+                              <th className="text-right px-3 py-2" title="premium × 100">Invested</th>
                               <th className="text-right px-3 py-2">Exit</th>
                               <th className="text-right px-3 py-2">P&L%</th>
                               <th className="text-right px-3 py-2">Result</th>
@@ -722,6 +816,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                   <td className="px-3 py-2 text-right font-mono">{p.strikePrice ?? "—"}</td>
                                   <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
+                                  <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(p.entryPrice))}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.exitPrice as string ?? p.entryPrice as string).toFixed(2)}</td>
                                   <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
                                   <td className="px-3 py-2 text-right">{exitBadge(p.exitReason, pnl)}</td>
@@ -729,6 +824,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               );
                             })}
                           </tbody>
+                          <tfoot className="bg-muted/20 text-muted-foreground">
+                            <tr className="border-t border-border font-semibold">
+                              <td colSpan={5} className="px-3 py-2 text-right">
+                                {strategyLabel[strat] ?? strat} · subtotal
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-sky-400">
+                                {formatInvested(stratPos.reduce((s, p) => s + debitOneContract(p.entryPrice), 0))}
+                              </td>
+                              <td colSpan={3} className="px-3 py-2" />
+                            </tr>
+                          </tfoot>
                         </table>
                       </div>
                     </div>
@@ -753,6 +859,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               { label: "Avg Win", value: schwabWins ? `+${schwabAvgWin.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
               { label: "Avg Loss", value: schwabLosses ? `${schwabAvgLoss.toFixed(1)}%` : "—", sub: "per loser", color: "text-red-400" },
               { label: "Profit Factor", value: schwabProfitFactor === Infinity ? "∞" : schwabProfitFactor > 0 ? `${schwabProfitFactor.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: schwabProfitFactor >= 1 ? "text-emerald-400" : schwabProfitFactor > 0 ? "text-red-400" : "text-muted-foreground" },
+              { label: "Total invested", value: formatInvested(schwabTotalInvested), sub: "fill × qty × 100 per leg", color: "text-sky-400" },
             ]} />
             <div className="flex items-center justify-between mb-2">
               <h3 className="font-display font-semibold text-sm text-primary flex items-center gap-2">
@@ -763,7 +870,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               </span>
             </div>
             <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-              <table className="w-full min-w-[1540px] text-xs">
+              <table className="w-full min-w-[1620px] text-xs">
                 <thead className="bg-card/80 text-muted-foreground">
                   <tr>
                     <th className="text-left px-3 py-2">Time (ET)</th>
@@ -773,6 +880,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                     <th className="text-right px-3 py-2">Qty</th>
                     <th className="text-right px-3 py-2">Entry</th>
+                    <th className="text-right px-3 py-2" title="Debit: fill × qty × 100">Invested</th>
                     <th className="text-right px-3 py-2">Current</th>
                     <th className="text-right px-3 py-2">Exit</th>
                     <th className="text-right px-3 py-2">Type</th>
@@ -786,7 +894,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 <tbody>
                   {brokerOrdersForLiveScope.length === 0 ? (
                     <tr>
-                      <td colSpan={15} className="px-3 py-3 text-center text-muted-foreground">
+                      <td colSpan={16} className="px-3 py-3 text-center text-muted-foreground">
                         No simulated broker orders yet.
                       </td>
                     </tr>
@@ -803,6 +911,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       <td className="px-3 py-2 text-right font-mono">{formatExp(o.position?.expirationDate ?? o.alert?.expirationDate ?? null)}</td>
                       <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
                       <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right font-mono text-sky-400/90">
+                        {formatInvested(debitOneContract(o.fillPrice) * Math.max(0, o.quantity))}
+                      </td>
                       <td className="px-3 py-2 text-right font-mono">
                         {o.position?.status !== "CLOSED"
                           ? (o.position?.currentPrice != null ? `$${Number(o.position.currentPrice).toFixed(2)}` : "—")
@@ -838,6 +949,19 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     </tr>
                   ))}
                 </tbody>
+                {brokerOrdersForLiveScope.length > 0 && (
+                  <tfoot className="bg-muted/20 border-t border-border">
+                    <tr>
+                      <td colSpan={7} className="px-3 py-2 text-right text-xs font-semibold text-muted-foreground">
+                        Total invested (all legs)
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono font-bold text-sky-400">
+                        {formatInvested(schwabTotalInvested)}
+                      </td>
+                      <td colSpan={8} />
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           </div>
@@ -860,11 +984,14 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 {(() => {
                   let totalTrades = 0, wins = 0, losses = 0, flats = 0;
                   let grossGain = 0, grossLoss = 0;
+                  let totalInvestedPoly = 0;
                   for (const symbol of POLYGON_SYMBOLS) {
                     const r = polygonMatrix[symbol];
                     if (!r || !Array.isArray(r.trades)) continue;
                     totalTrades += r.totalTrades ?? r.trades.length;
                     for (const t of r.trades as any[]) {
+                      const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
+                      totalInvestedPoly += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
                       const pnl = typeof t.pnlPct === "number" ? t.pnlPct : Number(t.pnlPct ?? 0);
                       if (t.exitReason === "PROFIT_TARGET" && pnl > 0) {
                         wins++; grossGain += pnl;
@@ -890,6 +1017,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         { label: "Avg Win", value: wins ? `+${avgWinPoly.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
                         { label: "Avg Loss", value: losses ? `${avgLossPoly.toFixed(1)}%` : "—", sub: "per loser", color: "text-red-400" },
                         { label: "Profit Factor", value: pfPoly === Infinity ? "∞" : pfPoly > 0 ? `${pfPoly.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: pfPoly >= 1 ? "text-emerald-400" : pfPoly > 0 ? "text-red-400" : "text-muted-foreground" },
+                        { label: "Total invested", value: formatInvested(totalInvestedPoly), sub: "closed backtest rows · 1 contract", color: "text-sky-400" },
                       ]}
                     />
                   );
@@ -905,11 +1033,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 </div>
 
                 <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                  <table className="w-full min-w-[680px] text-xs">
+                  <table className="w-full min-w-[820px] text-xs">
                     <thead className="bg-card/80 text-muted-foreground">
                       <tr>
                         <th className="text-left px-3 py-2">Symbol</th>
                         <th className="text-right px-3 py-2">Trades</th>
+                        <th className="text-right px-3 py-2" title="Sum of entry × 100">Invested</th>
                         <th className="text-right px-3 py-2">Win Rate</th>
                         <th className="text-right px-3 py-2">Avg Win</th>
                         <th className="text-right px-3 py-2">Avg Loss</th>
@@ -923,14 +1052,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           return (
                             <tr key={symbol} className="border-t border-border/40">
                               <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
-                              <td className="px-3 py-2 text-right text-muted-foreground" colSpan={5}>
+                              <td className="px-3 py-2 text-right text-muted-foreground" colSpan={6}>
                                 no data
                               </td>
                             </tr>
                           );
                         }
                         let w = 0, l = 0, f = 0, gain = 0, loss = 0;
+                        let symInvest = 0;
                         for (const t of r.trades as any[]) {
+                          const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
+                          symInvest += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
                           const pnl = typeof t.pnlPct === "number" ? t.pnlPct : Number(t.pnlPct ?? 0);
                           if (t.exitReason === "PROFIT_TARGET" && pnl > 0) {
                             w++; gain += pnl;
@@ -949,6 +1081,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           <tr key={symbol} className="border-t border-border/40 hover:bg-card/40">
                             <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
                             <td className="px-3 py-2 text-right text-muted-foreground">{r.totalTrades}</td>
+                            <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(symInvest)}</td>
                             <td className={`px-3 py-2 text-right font-mono ${wr >= 60 ? "text-emerald-400" : wr >= 50 ? "text-emerald-300" : wr > 0 ? "text-orange-400" : "text-muted-foreground"}`}>
                               {dec ? `${wr.toFixed(0)}%` : "—"}
                             </td>
@@ -965,6 +1098,28 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         );
                       })}
                     </tbody>
+                    <tfoot className="bg-muted/20 border-t border-border">
+                      <tr>
+                        <td className="px-3 py-2 text-right text-xs font-semibold text-muted-foreground" colSpan={2}>
+                          All symbols
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-bold text-sky-400">
+                          {formatInvested(
+                            POLYGON_SYMBOLS.reduce((sum, sym) => {
+                              const r = polygonMatrix[sym];
+                              if (!r?.trades?.length) return sum;
+                              let s = 0;
+                              for (const t of r.trades as any[]) {
+                                const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
+                                s += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
+                              }
+                              return sum + s;
+                            }, 0),
+                          )}
+                        </td>
+                        <td colSpan={4} />
+                      </tr>
+                    </tfoot>
                   </table>
                 </div>
               </>

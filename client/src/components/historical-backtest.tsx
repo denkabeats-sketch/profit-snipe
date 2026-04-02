@@ -30,6 +30,8 @@ interface BacktestResult {
   avgLossPct: number;
   profitFactor: number;
   totalDollarPnl: number;
+  totalInvestedDollar?: number;
+  investedByDate?: Record<string, number>;
   symbolsProcessed: number;
   dateRange: { from: string; to: string };
   monthsBack: number;
@@ -38,6 +40,16 @@ interface BacktestResult {
 interface Props {
   open: boolean;
   onOpenChange: (o: boolean) => void;
+}
+
+const OPTION_MULTIPLIER = 100;
+
+function debitOneContract(entryPremium: number): number {
+  return Number.isFinite(entryPremium) && entryPremium > 0 ? entryPremium * OPTION_MULTIPLIER : 0;
+}
+
+function formatInvested(n: number): string {
+  return `$${Math.round(n).toLocaleString("en-US")}`;
 }
 
 function pnlColor(pnl: number) {
@@ -73,6 +85,27 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
 
   const pagedTrades = result ? result.trades.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE) : [];
   const totalPages = result ? Math.ceil(result.trades.length / PAGE_SIZE) : 0;
+
+  const investedTotalHist = result
+    ? (result.totalInvestedDollar != null && Number.isFinite(result.totalInvestedDollar)
+        ? result.totalInvestedDollar
+        : result.trades.reduce((s, t) => s + debitOneContract(t.entryPrice), 0))
+    : 0;
+  const investedByDateHist: Record<string, number> = result
+    ? (result.investedByDate && Object.keys(result.investedByDate).length > 0
+        ? result.investedByDate
+        : result.trades.reduce((acc, t) => {
+            acc[t.date] = (acc[t.date] ?? 0) + debitOneContract(t.entryPrice);
+            return acc;
+          }, {} as Record<string, number>))
+    : {};
+  const investedDayRowsHist = Object.entries(investedByDateHist)
+    .map(([date, invested]) => ({
+      date,
+      invested,
+      count: result?.trades.filter((t) => t.date === date).length ?? 0,
+    }))
+    .sort((a, b) => b.date.localeCompare(a.date));
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -175,6 +208,13 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                   icon: <BarChart2 className="w-4 h-4" />,
                   color: result.totalDollarPnl >= 0 ? "text-emerald-400" : "text-red-400",
                 },
+                {
+                  label: "Total invested",
+                  value: formatInvested(investedTotalHist),
+                  sub: "entry debit · 1 contract each",
+                  icon: <BarChart2 className="w-4 h-4" />,
+                  color: "text-sky-400",
+                },
               ].map(s => (
                 <div key={s.label} className="bg-card border border-border rounded-xl p-4 flex flex-col gap-1">
                   <div className={`flex items-center gap-1.5 ${s.color}`}>{s.icon}<span className="text-xs font-medium">{s.label}</span></div>
@@ -183,6 +223,34 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                 </div>
               ))}
             </div>
+
+            {investedDayRowsHist.length > 0 && (
+              <div className="rounded-xl border border-border overflow-hidden">
+                <div className="px-3 py-2 bg-muted/30 border-b border-border/50 text-xs font-semibold text-muted-foreground uppercase tracking-wide">
+                  Capital by session date · peak day for Schwab sizing
+                </div>
+                <div className="max-h-40 overflow-y-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-muted-foreground bg-card/60 sticky top-0">
+                      <tr>
+                        <th className="text-left px-3 py-1.5">Date</th>
+                        <th className="text-right px-3 py-1.5">Signals</th>
+                        <th className="text-right px-3 py-1.5">Invested</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {investedDayRowsHist.map((row) => (
+                        <tr key={row.date} className="border-t border-border/30">
+                          <td className="px-3 py-1.5 font-mono">{row.date}</td>
+                          <td className="px-3 py-1.5 text-right text-muted-foreground">{row.count}</td>
+                          <td className="px-3 py-1.5 text-right font-mono text-sky-400 font-bold">{formatInvested(row.invested)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {/* Trade table */}
             {result.trades.length > 0 && (
@@ -206,6 +274,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                         <th className="text-left px-3 py-2">Type</th>
                         <th className="text-right px-3 py-2">Break%</th>
                         <th className="text-right px-3 py-2">Entry</th>
+                        <th className="text-right px-3 py-2">Invested</th>
                         <th className="text-right px-3 py-2">Exit</th>
                         <th className="text-right px-3 py-2">P&L%</th>
                         <th className="text-right px-3 py-2">Result</th>
@@ -221,6 +290,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                           </td>
                           <td className="px-3 py-2 text-right font-mono text-muted-foreground">{(t.breakPct * 100).toFixed(2)}%</td>
                           <td className="px-3 py-2 text-right font-mono">${t.entryPrice.toFixed(2)}</td>
+                          <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(t.entryPrice))}</td>
                           <td className="px-3 py-2 text-right font-mono">${t.exitPrice.toFixed(2)}</td>
                           <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(t.pnlPct)}`}>
                             {t.pnlPct >= 0 ? "+" : ""}{t.pnlPct.toFixed(1)}%
