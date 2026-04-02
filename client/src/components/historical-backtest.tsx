@@ -113,7 +113,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
         <DialogHeader>
           <DialogTitle className="font-display text-xl flex items-center gap-2">
             <History className="w-5 h-5 text-primary" />
-            Historical Backtest — Real Polygon Data
+            Historical Backtest
           </DialogTitle>
         </DialogHeader>
 
@@ -146,7 +146,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
           <div className="flex flex-col items-center justify-center py-16 gap-4">
             <Loader2 className="w-10 h-10 animate-spin text-primary" />
             <p className="font-display text-lg text-muted-foreground">Fetching real market data…</p>
-            <p className="text-sm text-muted-foreground/60">Pulling {months} months of 15-min bars across all symbols from Polygon. This takes 1–2 minutes.</p>
+            <p className="text-sm text-muted-foreground/60">Pulling {months} months of 15-min bars across all symbols. This takes 1–2 minutes.</p>
           </div>
         )}
 
@@ -311,7 +311,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
             )}
 
             <p className="text-[10px] text-muted-foreground/50 text-center">
-              Real 15-min OHLC data from Polygon · options priced directly from historical quotes · 21-DTE options · 1% CALL / 0.8% PUT ORB break threshold · 15% profit target
+              Real 15-min OHLC · options from historical quotes · 21-DTE options · 1% CALL / 0.8% PUT ORB break threshold · 15% profit target
             </p>
           </div>
         )}

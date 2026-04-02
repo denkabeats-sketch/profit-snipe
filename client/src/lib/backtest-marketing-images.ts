@@ -16,7 +16,7 @@ export const BACKTEST_SECTIONS: {
   {
     id: "mar17",
     date: "Tuesday, Mar 17",
-    title: "3-Month Polygon (All)",
+    title: "3-Month Tracker (All)",
     description: "As shown in the screenshot: 292 trades · 38 symbols · 83% win rate · 2.11× profit factor.",
     imageSrc: "/marketing/backtest-mar17.png",
     highlights: [

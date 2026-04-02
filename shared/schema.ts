@@ -81,7 +81,7 @@ export const backtestPositions = pgTable("backtest_positions", {
   direction: text("direction").notNull(),        // LONG | SHORT
   strategy: text("strategy").notNull(),          // SINGLE | DEBIT_SPREAD | CREDIT_SPREAD
   // Option repricing fields — kept for compatibility with historical modules; live engine
-  // uses only live Polygon option quotes for repricing, no option pricing model.
+  // uses live Schwab option quotes for repricing where available, no internal pricing model.
   strikePrice: numeric("strike_price"),
   optionIV: numeric("option_iv"),
   expirationDate: text("expiration_date"),

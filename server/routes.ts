@@ -22,6 +22,7 @@ import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertT
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
+import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-options-book-snapshot";
 
 // Live alert symbol universe — mirrors historical-backtest.ts exactly.
 // Per-symbol direction filters and parameter tuning are in historical-backtest.ts.
@@ -4146,6 +4147,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     premium: number;
     notional: number;
     volOi: number;
+    /** Largest bid depth seen on OPTIONS_BOOK (contracts), if streamed. */
+    bookBidDepth?: number;
+    /** Largest ask depth seen on OPTIONS_BOOK (contracts), if streamed. */
+    bookAskDepth?: number;
   };
   type OptionsFlowRow = {
     callVol: number;
@@ -4167,7 +4172,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const { expGte, expLte } = getSnapshotExpirationRange();
     const symbolsToFetch = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "META", "TSLA", "AMD", "PLTR", "AMZN", "GOOGL", "COIN"];
     const flow: Record<string, OptionsFlowRow> = {};
-    const tape: Array<{ symbol: string } & LargeFlowOrder> = [];
+    type FlowAcc = {
+      symbol: string;
+      calls: OptionChainContract[];
+      puts: OptionChainContract[];
+      largeCalls: OptionChainContract[];
+      largePuts: OptionChainContract[];
+    };
+    const accs: FlowAcc[] = [];
+
     for (const symbol of symbolsToFetch) {
       try {
         const [calls, puts] = await Promise.all([
@@ -4196,38 +4209,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           })
           .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
           .slice(0, 8);
-
-        flow[symbol] = {
-          callVol: calls.reduce((s, c) => s + (c.volume ?? 0), 0),
-          putVol:  puts.reduce((s, p) => s + (p.volume ?? 0), 0),
-          largeCallCount: largeCalls.length,
-          largePutCount: largePuts.length,
-          topLargeCalls: largeCalls.map((c) => ({
-            ticker: c.ticker,
-            optionType: "call",
-            strikePrice: c.strikePrice,
-            expirationDate: c.expirationDate,
-            volume: c.volume,
-            openInterest: c.openInterest,
-            premium: c.premium,
-            notional: c.volume * c.premium * 100,
-            volOi: c.openInterest > 0 ? c.volume / c.openInterest : Infinity,
-          })),
-          topLargePuts: largePuts.map((p) => ({
-            ticker: p.ticker,
-            optionType: "put",
-            strikePrice: p.strikePrice,
-            expirationDate: p.expirationDate,
-            volume: p.volume,
-            openInterest: p.openInterest,
-            premium: p.premium,
-            notional: p.volume * p.premium * 100,
-            volOi: p.openInterest > 0 ? p.volume / p.openInterest : Infinity,
-          })),
-        };
-        for (const r of flow[symbol].topLargeCalls) tape.push({ symbol, ...r });
-        for (const r of flow[symbol].topLargePuts) tape.push({ symbol, ...r });
-        // no artificial delay between symbols — keep flow data fresh
+        accs.push({ symbol, calls, puts, largeCalls, largePuts });
       } catch {
         flow[symbol] = {
           callVol: 0,
@@ -4239,6 +4221,72 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         };
       }
     }
+
+    const normOpt = (t: string) => String(t ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+    const bookTicks: string[] = [];
+    for (const a of accs) {
+      for (const c of a.largeCalls) bookTicks.push(c.ticker);
+      for (const p of a.largePuts) bookTicks.push(p.ticker);
+    }
+    let bookMap = new Map<string, OptionsBookDepth>();
+    const bookToken = await getAnyValidSchwabAccessToken();
+    if (bookToken && bookTicks.length > 0) {
+      try {
+        bookMap = await snapshotSchwabOptionsBooks(bookToken, bookTicks, { waitDataMs: 3500, chunkSize: 16 });
+      } catch (e) {
+        console.warn("OPTIONS_BOOK snapshot failed:", String(e));
+      }
+    }
+
+    const rankScore = (contract: OptionChainContract): number => {
+      const d = bookMap.get(normOpt(contract.ticker));
+      const depth = d ? Math.max(d.maxBidContracts, d.maxAskContracts) : 0;
+      const prem = Number(contract.premium ?? 0);
+      const chainScore = Number(contract.volume ?? 0) * prem * 100;
+      const bookScore = depth * prem * 100;
+      return bookScore > 0 ? bookScore : chainScore;
+    };
+
+    const toLargeRow = (c: OptionChainContract, optionType: "call" | "put"): LargeFlowOrder => {
+      const d = bookMap.get(normOpt(c.ticker));
+      const bidD = d?.maxBidContracts ?? 0;
+      const askD = d?.maxAskContracts ?? 0;
+      const depth = Math.max(bidD, askD);
+      const prem = Number(c.premium ?? 0);
+      const chainNotional = Number(c.volume ?? 0) * prem * 100;
+      const bookNotional = depth * prem * 100;
+      const notional = bookNotional > 0 ? bookNotional : chainNotional;
+      return {
+        ticker: c.ticker,
+        optionType,
+        strikePrice: c.strikePrice,
+        expirationDate: c.expirationDate,
+        volume: c.volume,
+        openInterest: c.openInterest,
+        premium: prem,
+        notional,
+        volOi: c.openInterest > 0 ? c.volume / c.openInterest : Infinity,
+        bookBidDepth: bidD || undefined,
+        bookAskDepth: askD || undefined,
+      };
+    };
+
+    const tape: Array<{ symbol: string } & LargeFlowOrder> = [];
+    for (const a of accs) {
+      const sortedCalls = [...a.largeCalls].sort((x, y) => rankScore(y) - rankScore(x)).slice(0, 8);
+      const sortedPuts = [...a.largePuts].sort((x, y) => rankScore(y) - rankScore(x)).slice(0, 8);
+      flow[a.symbol] = {
+        callVol: a.calls.reduce((s, c) => s + (c.volume ?? 0), 0),
+        putVol: a.puts.reduce((s, p) => s + (p.volume ?? 0), 0),
+        largeCallCount: sortedCalls.length,
+        largePutCount: sortedPuts.length,
+        topLargeCalls: sortedCalls.map((c) => toLargeRow(c, "call")),
+        topLargePuts: sortedPuts.map((p) => toLargeRow(p, "put")),
+      };
+      for (const r of flow[a.symbol].topLargeCalls) tape.push({ symbol: a.symbol, ...r });
+      for (const r of flow[a.symbol].topLargePuts) tape.push({ symbol: a.symbol, ...r });
+    }
+
     largeFlowTapeCache.data = tape.sort((a, b) => b.notional - a.notional).slice(0, 100);
     largeFlowTapeCache.ts = Date.now();
     return flow;
@@ -4260,7 +4308,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // Large-contract tape proxy from live Schwab option-chain flow snapshots.
+  // Large orders: Schwab OPTIONS_BOOK depth when available; chain snapshot fallback.
   app.get("/api/options-flow/large-orders", async (_req, res) => {
     try {
       const now = Date.now();
@@ -4289,7 +4337,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }, 20_000);
 
   // 3-month symbol report sourced from tracker/backtest positions (Schwab-fed live engine).
-  app.get("/api/backtest/polygon", async (req, res) => {
+  const backtestTrackerReport = async (req: Request, res: Response) => {
     try {
       const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
       const rawMonths = Number(req.query.months);
@@ -4318,7 +4366,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("3-month symbol backtest error:", err);
       res.status(500).json({ message: "3-month backtest failed", error: String(err) });
     }
-  });
+  };
+  app.get("/api/backtest/tracker", backtestTrackerReport);
+  /** @deprecated Use /api/backtest/tracker */
+  app.get("/api/backtest/polygon", backtestTrackerReport);
 
   app.get("/api/ohlc", async (req, res) => {
     const symbol = sanitizeSymbol(req.query.symbol);

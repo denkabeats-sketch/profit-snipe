@@ -138,7 +138,7 @@ function formatExp(value: string | null | undefined): string {
 }
 
 function expTitle(): string {
-  return "Expiration from Polygon (OCC date). Includes weekly cycles — not only 3rd Friday monthlies.";
+  return "Expiration (OCC date). Includes weekly cycles — not only 3rd Friday monthlies.";
 }
 
 const OPTION_MULTIPLIER = 100;
@@ -153,7 +153,7 @@ function formatInvested(n: number): string {
   return `$${Math.round(n).toLocaleString("en-US")}`;
 }
 
-const POLYGON_SYMBOLS = [
+const TRACKER_MATRIX_SYMBOLS = [
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
   "MU", "QCOM", "TXN", "AMD", "AVGO",
@@ -185,7 +185,7 @@ function etDateOffset(daysOffset: number): string {
 }
 
 export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = false }: Props) {
-  const [tab, setTab] = useState<"live" | "schwab" | "polygon">("live");
+  const [tab, setTab] = useState<"live" | "schwab" | "tracker">("live");
   const [selectedDate, setSelectedDate] = useState<string>(etDateOffset(0));
   const { toast } = useToast();
   const [pollingHistorical, setPollingHistorical] = useState(false);
@@ -234,15 +234,15 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   // Load all-symbol 3-month backtest (3 months) when tab is opened
   useEffect(() => {
-    if (!open || tab !== "polygon") return;
+    if (!open || tab !== "tracker") return;
     let cancelled = false;
     (async () => {
       try {
         setPolygonMatrixError(null);
         setPolygonMatrixLoading(true);
-        const promises = POLYGON_SYMBOLS.map(async (symbol) => {
+        const promises = TRACKER_MATRIX_SYMBOLS.map(async (symbol) => {
           try {
-            const res = await apiRequest("GET", `/api/backtest/polygon?symbol=${symbol}&months=3`);
+            const res = await apiRequest("GET", `/api/backtest/tracker?symbol=${symbol}&months=3`);
             const data = await res.json();
             return [symbol, data] as [string, { trades: any[]; totalTrades: number }];
           } catch {
@@ -526,11 +526,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 Live
               </button>
               <button
-                data-testid="tab-polygon-backtest"
-                onClick={() => setTab("polygon")}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "polygon" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                data-testid="tab-tracker-matrix-backtest"
+                onClick={() => setTab("tracker")}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "tracker" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
               >
-                3-Month Polygon (All)
+                3-Month Tracker (All)
               </button>
               <button
                 data-testid="tab-schwab-trades"
@@ -968,7 +968,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         )}
 
         {/* ── 3-MONTH TAB (ALL SYMBOLS) ─────────────────────────────────────── */}
-        {tab === "polygon" && (
+        {tab === "tracker" && (
           <div className="mt-6 flex flex-col gap-4">
             {polygonMatrixLoading && (
               <div className="flex items-center justify-center py-8 text-xs text-muted-foreground gap-2">
@@ -985,7 +985,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   let totalTrades = 0, wins = 0, losses = 0, flats = 0;
                   let grossGain = 0, grossLoss = 0;
                   let totalInvestedPoly = 0;
-                  for (const symbol of POLYGON_SYMBOLS) {
+                  for (const symbol of TRACKER_MATRIX_SYMBOLS) {
                     const r = polygonMatrix[symbol];
                     if (!r || !Array.isArray(r.trades)) continue;
                     totalTrades += r.totalTrades ?? r.trades.length;
@@ -1011,7 +1011,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   return (
                     <StatCards
                       cards={[
-                        { label: "Total Trades", value: String(totalTrades), sub: `${POLYGON_SYMBOLS.length} symbols`, color: "text-primary" },
+                        { label: "Total Trades", value: String(totalTrades), sub: `${TRACKER_MATRIX_SYMBOLS.length} symbols`, color: "text-primary" },
                         { label: "Win Rate", value: decisive ? `${winRatePoly.toFixed(0)}%` : "—", sub: `${wins} wins`, color: winRatePoly >= 50 ? "text-emerald-400" : decisive > 0 ? "text-orange-400" : "text-muted-foreground" },
                         { label: "Loss Rate", value: decisive ? `${lossRatePoly.toFixed(0)}%` : "—", sub: `${losses} losses`, color: lossRatePoly > 50 ? "text-red-400" : lossRatePoly > 0 ? "text-orange-400" : "text-muted-foreground" },
                         { label: "Avg Win", value: wins ? `+${avgWinPoly.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
@@ -1028,7 +1028,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     3-Month Schwab Backtest — All Symbols
                   </span>
                   <span className="text-[11px] font-mono text-muted-foreground">
-                    {POLYGON_SYMBOLS.length} symbols
+                    {TRACKER_MATRIX_SYMBOLS.length} symbols
                   </span>
                 </div>
 
@@ -1046,7 +1046,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       </tr>
                     </thead>
                     <tbody>
-                      {POLYGON_SYMBOLS.map(symbol => {
+                      {TRACKER_MATRIX_SYMBOLS.map(symbol => {
                         const r = polygonMatrix[symbol];
                         if (!r || !Array.isArray(r.trades)) {
                           return (
@@ -1105,7 +1105,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         </td>
                         <td className="px-3 py-2 text-right font-mono font-bold text-sky-400">
                           {formatInvested(
-                            POLYGON_SYMBOLS.reduce((sum, sym) => {
+                            TRACKER_MATRIX_SYMBOLS.reduce((sum, sym) => {
                               const r = polygonMatrix[sym];
                               if (!r?.trades?.length) return sum;
                               let s = 0;

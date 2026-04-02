@@ -1,18 +1,10 @@
 import fs from "fs";
 import path from "path";
 
-const POLYGON_KEY = process.env.POLYGON_API_KEY ?? "";
+// Historical option-tape pricing from external vendors is disabled (Schwab-only app).
+const USE_POLYGON_OPTION_HISTORY = false;
 
-// Toggle: when true, the historical backtest will try to use real Polygon option
-// history for pricing each simulated trade. Live engine does NOT use any option pricing model;
-// this module is currently disabled (processSymbol returns false) and kept only as a stub.
-// when Polygon data is missing. Live paths are already Polygon-only.
-const USE_POLYGON_OPTION_HISTORY = true;
-
-// Historical module is retained for compatibility only.
-// Live trading/backtest paths are Polygon-only.
-
-// ── Polygon option history helpers — real historical option prices ─────────────
+// ── Option history stub (no third-party market data) ───────────────────────────
 interface OptionDailyAgg {
   t: number;   // timestamp in ms
   o: number;   // open
@@ -31,27 +23,8 @@ function buildOccTicker(symbol: string, strike: number, expiry: string, optionTy
   return `O:${symbol}${y}${m}${day}${cp}${strStrike}`;
 }
 
-async function fetchPolygonOptionDailyHistory(symbol: string, ticker: string, from: string, to: string): Promise<OptionDailyAgg[] | null> {
-  if (!POLYGON_KEY) return null;
-  const url = new URL(`https://api.polygon.io/v2/aggs/ticker/${ticker}/range/1/day/${from}/${to}`);
-  url.searchParams.set("adjusted", "true");
-  url.searchParams.set("sort", "asc");
-  url.searchParams.set("apiKey", POLYGON_KEY);
-  try {
-    const res = await fetch(url.toString(), { headers: { "User-Agent": "GammaScout/1.0" } as any });
-    if (!res.ok) return null;
-    const json = await res.json() as any;
-    if (!json.results || !Array.isArray(json.results)) return null;
-    return json.results.map((r: any) => ({
-      t: r.t,
-      o: r.o,
-      h: r.h,
-      l: r.l,
-      c: r.c,
-    }));
-  } catch {
-    return null;
-  }
+async function fetchPolygonOptionDailyHistory(_symbol: string, _ticker: string, _from: string, _to: string): Promise<OptionDailyAgg[] | null> {
+  return null;
 }
 
 // ── Symbol universe ───────────────────────────────────────────────────────────
@@ -285,7 +258,7 @@ async function fetchBars(symbol:string,from:string,to:string):Promise<any[]> {
   void symbol;
   void from;
   void to;
-  // Disabled: no non-Polygon historical fallback sources permitted.
+  // Disabled: external option-tape history not wired (Schwab-only stack).
   return [];
 }
 
@@ -361,7 +334,7 @@ export interface HistoricalTrade {
   exitReason:"PROFIT_TARGET"|"STOP_LOSS"|"MAX_HOLD";
 }
 
-// ── Exit simulation using real option prices from Polygon aggs ─────────────────
+// ── Exit simulation (optional option history; otherwise model stubs) ──────────
 function simulateDailyExit(
   optionSeries: OptionDailyAgg[],
   entryIdx: number,
