@@ -5,7 +5,7 @@ import path from "path";
 const USE_POLYGON_OPTION_HISTORY = false;
 
 // ── Option history stub (no third-party market data) ───────────────────────────
-interface OptionDailyAgg {
+export interface OptionDailyAgg {
   t: number;   // timestamp in ms
   o: number;   // open
   h: number;   // high
@@ -76,7 +76,7 @@ const PROFIT_TARGET_PCT = 0.15;    // base profit target floor (15%) — matches
 const HIGH_PROFIT_TRIGGER_PCT = 0.25; // high-profit regime trigger (25%+ peak)
 const TRAIL_DRAWDOWN_PCT = 0.05;  // trailing stop: exit after 5% drawdown from peak — matches Today's Live
 const STOP_LOSS_PCT     = -0.20;   // -20% stop — original setting, matches live engine
-const MAX_HOLD_DAYS     = 13;      // 13 days max hold — extra days to reach profit target
+export const MAX_HOLD_DAYS = 13;      // 13 days max hold — extra days to reach profit target
 const MAX_TRADES_SYM    = 160;     // allow more trades per symbol over 2 years
 const MIN_VOL_MULT      = 1.20;    // ≥ 120% — original 67.9% WR settings
 const MIN_TRADES_TARGET = 20;      // aim for at least 20 trades per symbol over 2 years
@@ -264,7 +264,7 @@ async function fetchBars(symbol:string,from:string,to:string):Promise<any[]> {
 
 
 // Returns raw annualised HV — NOT capped, so the IV_FILTER gate actually works.
-function calcHV(closes:number[]):number {
+export function calcHV(closes:number[]):number {
   if (closes.length<5) return 0.30;
   const returns=[];
   for (let i=1;i<closes.length;i++) returns.push(Math.log(closes[i]/closes[i-1]));
@@ -311,7 +311,7 @@ function calcBB(closes: number[], period = 20): { upper: number; middle: number;
   return { upper: middle + 2 * stdDev, middle, lower: middle - 2 * stdDev };
 }
 
-function roundStrike(price:number,isCall:boolean):number {
+export function roundStrike(price:number,isCall:boolean):number {
   const spacing=price<50?0.5:price<100?1:price<200?2.5:price<500?5:price<1000?10:25;
   const raw=isCall?price*1.005:price*0.995;
   return Math.round(raw/spacing)*spacing;
@@ -335,7 +335,7 @@ export interface HistoricalTrade {
 }
 
 // ── Exit simulation (optional option history; otherwise model stubs) ──────────
-function simulateDailyExit(
+export function simulateDailyExit(
   optionSeries: OptionDailyAgg[],
   entryIdx: number,
   entryPremium: number,

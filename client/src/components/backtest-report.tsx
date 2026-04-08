@@ -973,7 +973,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             {polygonMatrixLoading && (
               <div className="flex items-center justify-center py-8 text-xs text-muted-foreground gap-2">
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Running 3-month backtest for all symbols...
+                Loading Schwab replay + simulated fills (may take a minute)...
               </div>
             )}
             {polygonMatrixError && (
@@ -1017,15 +1017,21 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         { label: "Avg Win", value: wins ? `+${avgWinPoly.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
                         { label: "Avg Loss", value: losses ? `${avgLossPoly.toFixed(1)}%` : "—", sub: "per loser", color: "text-red-400" },
                         { label: "Profit Factor", value: pfPoly === Infinity ? "∞" : pfPoly > 0 ? `${pfPoly.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: pfPoly >= 1 ? "text-emerald-400" : pfPoly > 0 ? "text-red-400" : "text-muted-foreground" },
-                        { label: "Total invested", value: formatInvested(totalInvestedPoly), sub: "closed backtest rows · 1 contract", color: "text-sky-400" },
+                        { label: "Total invested", value: formatInvested(totalInvestedPoly), sub: "simulated · 1 contract / trade", color: "text-sky-400" },
                       ]}
                     />
                   );
                 })()}
 
+                <p className="text-[10px] text-muted-foreground leading-relaxed max-w-3xl">
+                  Schwab equity minutes for ORB and 5m breakout (same structure as live), live-style 5-factor alert
+                  scoring, and model option prices (historical option tape is unavailable; flow is scaled from equity
+                  volume). Targets at least 10 trades per symbol when data allows.
+                </p>
+
                 <div className="flex items-center justify-between mt-4">
                   <span className="text-[11px] text-muted-foreground uppercase tracking-widest">
-                    3-Month Schwab Backtest — All Symbols
+                    3-Month simulated tracker — All Symbols
                   </span>
                   <span className="text-[11px] font-mono text-muted-foreground">
                     {TRACKER_MATRIX_SYMBOLS.length} symbols

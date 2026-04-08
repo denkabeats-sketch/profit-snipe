@@ -21,6 +21,7 @@ import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
+import { getOrRunTrackerSimulation } from "./tracker-simulation";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
 import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-options-book-snapshot";
 
@@ -4400,6 +4401,40 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(60, Math.max(1, Math.round(rawMonths))) : 24;
+      const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
+
+      if (!fromDbOnly) {
+        try {
+          const sim = await getOrRunTrackerSimulation({
+            symbol: sym,
+            months,
+            minTrades: 10,
+            schwabFetch: fetchSchwabJsonAnyUser,
+          });
+          if (sim.trades.length > 0) {
+            const trades = sim.trades.map((t) => ({
+              symbol: t.symbol,
+              tradeDate: t.tradeDate,
+              entryPrice: t.entryPrice,
+              exitPrice: t.exitPrice,
+              pnlPct: t.pnlPct,
+              exitReason: t.exitReason,
+              optionType: t.optionType,
+              strikePrice: t.strikePrice,
+              expirationDate: t.expirationDate,
+            }));
+            return res.json({
+              trades,
+              totalTrades: trades.length,
+              source: sim.source === "cache" ? "simulation" : sim.source,
+              simulated: true,
+            });
+          }
+        } catch (simErr) {
+          console.warn(`Tracker simulation failed for ${sym}:`, String(simErr));
+        }
+      }
+
       const cutoffYmd = etDateMonthsAgo(months);
       const optionAlertsCutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
 
