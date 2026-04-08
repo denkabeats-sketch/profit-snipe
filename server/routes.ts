@@ -20,7 +20,7 @@ import { db } from "./db";
 import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
-import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
+import { startBacktestJob, backtestJob } from "./historical-backtest";
 import { getOrRunTrackerSimulation } from "./tracker-simulation";
 import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
@@ -4152,7 +4152,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (backtestJob.status === "running") {
         return res.json({ status: "running", progress: backtestJob.progress, symbolsDone: backtestJob.symbolsDone, symbolsTotal: backtestJob.symbolsTotal });
       }
-      startBacktestJob(months);
+      startBacktestJob(months, fetchSchwabJsonAnyUser);
       res.json({ status: "started", symbolsTotal: backtestJob.symbolsTotal, estimatedMinutes: 1 });
     } catch (err) {
       console.error("Historical backtest error:", err);
@@ -4988,8 +4988,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // every 24 hours so the report always reflects fresh market data.
   setTimeout(() => {
     if (backtestJob.status === "idle") {
-      console.log("🤖 Auto-starting 24-month historical backtest...");
-      startBacktestJob(24);
+      console.log("🤖 Auto-starting 24-month historical backtest (Schwab data)...");
+      startBacktestJob(24, fetchSchwabJsonAnyUser);
     }
   }, 45_000);
 
@@ -5001,7 +5001,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const msUntil = next.getTime() - now.getTime();
     setTimeout(() => {
       console.log("🔄 Daily 6 AM backtest refresh starting...");
-      if (backtestJob.status !== "running") startBacktestJob(24);
+      if (backtestJob.status !== "running") startBacktestJob(24, fetchSchwabJsonAnyUser);
       scheduleDailyBacktest();
     }, msUntil);
   };

@@ -484,18 +484,39 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
   };
 }
 
-// ── Daily-bar ORB processSymbol ───────────────────────────────────────────────
-// Disabled compatibility stub.
+/** Schwab market-data GET helper (same contract as `fetchSchwabJsonAnyUser` in routes). */
+export type BacktestSchwabFetch = (pathAndQuery: string) => Promise<any | null>;
+
+// ── ORB + gamma multi-symbol job (Schwab minute history + model option exits) ─
 async function processSymbol(
   symbol: string,
   fromStr: string,
   toStr: string,
-  allTrades: HistoricalTrade[]
-) {
-  // TEMP: disable 2-Year historical backtest so the app compiles.
-  return false;
+  allTrades: HistoricalTrade[],
+  schwabFetch: BacktestSchwabFetch | null,
+  monthsBack: number,
+): Promise<boolean> {
+  if (!schwabFetch) return false;
+  try {
+    const { runFullOrbHistoricalSymbol } = await import("./tracker-simulation");
+    const trades = await runFullOrbHistoricalSymbol({
+      symbol,
+      monthsBack,
+      schwabFetch,
+    });
+    const filtered = trades.filter((t) => t.date >= fromStr && t.date <= toStr);
+    allTrades.push(...filtered);
+    return true;
+  } catch (err) {
+    console.warn(`Historical backtest ${symbol}:`, err);
+    return false;
+  }
 }
-export async function startBacktestJob(monthsBack=24): Promise<void> {
+
+export async function startBacktestJob(
+  monthsBack = 24,
+  schwabFetch: BacktestSchwabFetch | null = null,
+): Promise<void> {
   if (backtestJob.status === "running") return;
 
   const toDate=new Date();
@@ -524,7 +545,7 @@ export async function startBacktestJob(monthsBack=24): Promise<void> {
 
       await Promise.all(SYMBOLS.map(async (symbol, i) => {
         const symTrades: HistoricalTrade[] = [];
-        const ok = await processSymbol(symbol, fromStr, toStr, symTrades);
+        const ok = await processSymbol(symbol, fromStr, toStr, symTrades, schwabFetch, monthsBack);
         if (ok) { symbolsProcessed++; symTradeLists[i] = symTrades; }
         done++;
         backtestJob.symbolsDone = done;
@@ -545,19 +566,21 @@ export async function startBacktestJob(monthsBack=24): Promise<void> {
   })();
 }
 
-// Legacy synchronous export kept for compatibility — now just an alias
-export async function runHistoricalBacktest(monthsBack=3):Promise<HistoricalBacktestResult> {
-  const toDate=new Date();
-  const fromDate=new Date();
-  fromDate.setMonth(fromDate.getMonth()-monthsBack);
-  const fromStr=fromDate.toISOString().slice(0,10);
-  const toStr=toDate.toISOString().slice(0,10);
-  const allTrades:HistoricalTrade[]=[];
-  let symbolsProcessed=0;
-  for (let i=0;i<SYMBOLS.length;i++) {
-    // Rate limiting handled globally inside fetchBars
-    const ok=await processSymbol(SYMBOLS[i],fromStr,toStr,allTrades);
+/** Synchronous-style run (one call waits for all symbols). Requires Schwab market-data access. */
+export async function runHistoricalBacktest(
+  monthsBack = 3,
+  schwabFetch: BacktestSchwabFetch | null = null,
+): Promise<HistoricalBacktestResult> {
+  const toDate = new Date();
+  const fromDate = new Date();
+  fromDate.setMonth(fromDate.getMonth() - monthsBack);
+  const fromStr = fromDate.toISOString().slice(0, 10);
+  const toStr = toDate.toISOString().slice(0, 10);
+  const allTrades: HistoricalTrade[] = [];
+  let symbolsProcessed = 0;
+  for (let i = 0; i < SYMBOLS.length; i++) {
+    const ok = await processSymbol(SYMBOLS[i], fromStr, toStr, allTrades, schwabFetch, monthsBack);
     if (ok) symbolsProcessed++;
   }
-  return buildResult(allTrades,symbolsProcessed,fromStr,toStr,monthsBack);
+  return buildResult(allTrades, symbolsProcessed, fromStr, toStr, monthsBack);
 }

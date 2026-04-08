@@ -16,7 +16,7 @@ interface HistoricalTrade {
   breakPct: number;
   iv: number;
   pnlPct: number;
-  exitReason: "PROFIT_TARGET" | "EOD";
+  exitReason: "PROFIT_TARGET" | "STOP_LOSS" | "MAX_HOLD";
 }
 
 interface BacktestResult {
@@ -74,8 +74,42 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
     setPage(0);
     try {
       const data = await apiRequest("POST", `/api/backtest/historical?months=${months}`);
-      const json = await data.json();
-      if (json.message) { setError(json.message); } else { setResult(json); }
+      const startJson = await data.json();
+      if (startJson.message && startJson.status === undefined) {
+        setError(startJson.message);
+        return;
+      }
+      if (startJson.status === "error" && startJson.error) {
+        setError(String(startJson.error));
+        return;
+      }
+
+      let polls = 0;
+      const maxPolls = 150;
+      const poll = async (): Promise<void> => {
+        if (++polls > maxPolls) {
+          setError("Backtest timed out — check server logs or try again.");
+          return;
+        }
+        const stRes = await fetch("/api/backtest/historical/status", { credentials: "include" });
+        if (!stRes.ok) {
+          const t = await stRes.text();
+          throw new Error(t || stRes.statusText);
+        }
+        const st = await stRes.json();
+        if (st.status === "done" && st.result) {
+          setResult(st.result);
+          return;
+        }
+        if (st.status === "error") {
+          setError(st.error ? String(st.error) : "Backtest failed");
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        return poll();
+      };
+
+      await poll();
     } catch (e: any) {
       setError(e.message ?? "Unknown error");
     } finally {
@@ -146,7 +180,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
           <div className="flex flex-col items-center justify-center py-16 gap-4">
             <Loader2 className="w-10 h-10 animate-spin text-primary" />
             <p className="font-display text-lg text-muted-foreground">Fetching real market data…</p>
-            <p className="text-sm text-muted-foreground/60">Pulling {months} months of 15-min bars across all symbols. This takes 1–2 minutes.</p>
+            <p className="text-sm text-muted-foreground/60">Pulling Schwab 1m equity history and simulating ORB + gamma-qualified options across all symbols. May take 1–3 minutes.</p>
           </div>
         )}
 
@@ -297,10 +331,14 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                           </td>
                           <td className="px-3 py-2 text-right">
                             {t.exitReason === "PROFIT_TARGET"
-                              ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">TARGET HIT</span>
-                              : t.pnlPct < -1
-                                ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/30">EOD DOWN</span>
-                                : <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-muted/30 text-muted-foreground border border-border/50">EOD FLAT</span>}
+                              ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">TARGET</span>
+                              : t.exitReason === "STOP_LOSS"
+                                ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/30">STOP</span>
+                                : t.exitReason === "MAX_HOLD"
+                                  ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-muted/30 text-muted-foreground border border-border/50">MAX HOLD</span>
+                                  : t.pnlPct < -1
+                                    ? <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/30">DOWN</span>
+                                    : <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-muted/30 text-muted-foreground border border-border/50">FLAT</span>}
                           </td>
                         </tr>
                       ))}
@@ -311,7 +349,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
             )}
 
             <p className="text-[10px] text-muted-foreground/50 text-center">
-              Real 15-min OHLC · options from historical quotes · 21-DTE options · 1% CALL / 0.8% PUT ORB break threshold · 15% profit target
+              Schwab 1m bars (9:30–9:45 ORB, post-open 5m buckets) · model option premiums (Black–Scholes + HV) with live-aligned gamma / flow filters · hybrid profit target / trail exits
             </p>
           </div>
         )}

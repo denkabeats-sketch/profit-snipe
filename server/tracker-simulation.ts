@@ -5,6 +5,7 @@
  */
 
 import {
+  type HistoricalTrade,
   type OptionDailyAgg,
   calcHV,
   MAX_HOLD_DAYS,
@@ -303,6 +304,8 @@ type Signal = {
   sigma: number;
   expiryYmd: string;
   breakPct: number;
+  orbHigh: number;
+  orbLow: number;
 };
 
 function tryDay(
@@ -479,28 +482,20 @@ function tryDay(
       sigma,
       expiryYmd,
       breakPct,
+      orbHigh: orbH,
+      orbLow: orbL,
     };
   }
   return null;
 }
 
-const simCache = new Map<string, { at: number; trades: TrackerSimTradeRow[] }>();
-
-export async function getOrRunTrackerSimulation(opts: {
-  symbol: string;
-  months: number;
-  minTrades?: number;
-  schwabFetch: SchwabFetch;
-}): Promise<{ trades: TrackerSimTradeRow[]; source: "simulation" | "cache" | "none" }> {
-  const { symbol, schwabFetch } = opts;
-  const months = Math.max(1, Math.min(60, Math.round(opts.months)));
-  const minTrades = Math.max(1, Math.min(40, opts.minTrades ?? 10));
-  const cacheKey = `${symbol.toUpperCase()}:${months}:v6`;
-  const hit = simCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS && hit.trades.length > 0) {
-    return { trades: hit.trades, source: "cache" };
-  }
-
+async function collectOrbSignals(
+  symbol: string,
+  months: number,
+  schwabFetch: SchwabFetch,
+  minTrades: number,
+  maxSignals: number,
+): Promise<{ signals: Signal[]; dailies: DailyBar[]; allMinLen: number }> {
   const now = Date.now();
   const startMs = now - Math.ceil(months * 30.437 * 86400000);
   const dailyStart = startMs - 120 * 86400000;
@@ -539,7 +534,7 @@ export async function getOrRunTrackerSimulation(opts: {
 
   const passes = [MIN_BREAK_STRICT, MIN_BREAK_RELAX, MIN_BREAK_FILL];
   for (let i = tradeDates.length - 1; i >= 0; i--) {
-    if (signals.length >= 80) break;
+    if (signals.length >= maxSignals) break;
     const ymd = tradeDates[i];
     if (used.has(ymd)) continue;
     let sig: Signal | null = null;
@@ -562,7 +557,7 @@ export async function getOrRunTrackerSimulation(opts: {
 
   if (signals.length < minTrades) {
     for (let i = tradeDates.length - 1; i >= 0; i--) {
-      if (signals.length >= minTrades || signals.length >= 80) break;
+      if (signals.length >= minTrades || signals.length >= maxSignals) break;
       const ymd = tradeDates[i];
       if (used.has(ymd)) continue;
       const sig = tryDay(
@@ -582,6 +577,90 @@ export async function getOrRunTrackerSimulation(opts: {
 
   signals.sort(
     (a, b) => new Date(b.tradeDate).getTime() - new Date(a.tradeDate).getTime(),
+  );
+
+  return { signals, dailies, allMinLen: allMin.length };
+}
+
+const simCache = new Map<string, { at: number; trades: TrackerSimTradeRow[] }>();
+
+/** Full ORB + gamma-filter simulation for multi-month historical reports (all fields for `HistoricalTrade`). */
+export async function runFullOrbHistoricalSymbol(opts: {
+  symbol: string;
+  monthsBack: number;
+  schwabFetch: SchwabFetch;
+}): Promise<HistoricalTrade[]> {
+  const sym = opts.symbol.toUpperCase();
+  const months = Math.max(1, Math.min(60, Math.round(opts.monthsBack)));
+  const { signals, dailies } = await collectOrbSignals(
+    sym,
+    months,
+    opts.schwabFetch,
+    1,
+    500,
+  );
+  const out: HistoricalTrade[] = [];
+  for (const s of signals) {
+    const idx = resolveDailyEntryIndex(dailies, s.tradeDate);
+    if (idx === undefined) continue;
+    const optSeries = buildOptionSeries(
+      dailies,
+      idx,
+      s.expiryYmd,
+      s.K,
+      s.isCall,
+      s.sigma,
+      RISK_FREE,
+    );
+    const exit = simulateDailyExit(
+      optSeries,
+      idx,
+      s.prem,
+      MAX_HOLD_DAYS,
+      sym,
+    );
+    const pnlPct = ((exit.exitPremium - s.prem) / s.prem) * 100;
+    out.push({
+      symbol: sym,
+      date: s.tradeDate,
+      direction: s.isCall ? "LONG" : "SHORT",
+      optionType: s.isCall ? "CALL" : "PUT",
+      strikePrice: s.K,
+      entryPrice: Number(s.prem.toFixed(4)),
+      exitPrice: Number(exit.exitPremium.toFixed(4)),
+      stockEntryPrice: s.S,
+      orbHigh: s.orbHigh,
+      orbLow: s.orbLow,
+      breakPct: s.breakPct,
+      iv: s.sigma,
+      pnlPct: Number(pnlPct.toFixed(2)),
+      exitReason: exit.exitReason,
+    });
+  }
+  return out;
+}
+
+export async function getOrRunTrackerSimulation(opts: {
+  symbol: string;
+  months: number;
+  minTrades?: number;
+  schwabFetch: SchwabFetch;
+}): Promise<{ trades: TrackerSimTradeRow[]; source: "simulation" | "cache" | "none" }> {
+  const { symbol, schwabFetch } = opts;
+  const months = Math.max(1, Math.min(60, Math.round(opts.months)));
+  const minTrades = Math.max(1, Math.min(40, opts.minTrades ?? 10));
+  const cacheKey = `${symbol.toUpperCase()}:${months}:v6`;
+  const hit = simCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS && hit.trades.length > 0) {
+    return { trades: hit.trades, source: "cache" };
+  }
+
+  const { signals, dailies, allMinLen } = await collectOrbSignals(
+    symbol,
+    months,
+    schwabFetch,
+    minTrades,
+    80,
   );
 
   const trades: TrackerSimTradeRow[] = [];
@@ -618,7 +697,7 @@ export async function getOrRunTrackerSimulation(opts: {
     });
   }
 
-  if (trades.length > 0 || allMin.length > 200) {
+  if (trades.length > 0 || allMinLen > 200) {
     simCache.set(cacheKey, { at: Date.now(), trades });
   }
   return { trades, source: trades.length ? "simulation" : "none" };
