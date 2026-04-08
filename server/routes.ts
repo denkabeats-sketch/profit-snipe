@@ -837,12 +837,12 @@ let cachedVix = 0.20;
 // Session-open prices — captured once at 9:30 AM ET and held fixed for the trading day.
 let sessionOpenPrices: Record<string, number> = {};
 
-// Real intraday prices — livePrices from Polygon used for ORB breakout detection.
+// Real intraday prices — Schwab quotes; used with ORB breakout detection.
 // realSessHigh/Low: session high/low from real price updates (for session-high/low gates).
 const realSessHigh:  Record<string, number> = {};
 const realSessLow:   Record<string, number> = {};
-const lockedOrbHigh: Record<string, number> = {};  // ORB high — from real Polygon bars (9:30–10:00)
-const lockedOrbLow:  Record<string, number> = {};  // ORB low  — from real Polygon bars (9:30–10:00)
+const lockedOrbHigh: Record<string, number> = {};  // ORB high — Schwab 1m bars (9:30–9:45 ET)
+const lockedOrbLow:  Record<string, number> = {};  // ORB low  — Schwab 1m bars (9:30–9:45 ET)
 let realOrbFetched = false; // only fetch ORB once per session
 
 // Consecutive-tick breakout counters — price must stay outside ORB for 2+ ticks
@@ -1039,7 +1039,7 @@ async function fetchPolygonContracts(symbol: string): Promise<ContractCache> {
 }
 
 async function buildContractCache() {
-  console.log("Fetching real options contracts from Polygon...");
+  console.log("Fetching options contract lists from Schwab...");
   for (const symbol of SYMBOLS) {
     try {
       contractCache[symbol] = await fetchPolygonContracts(symbol);
@@ -1081,7 +1081,7 @@ function toQuoteNum(v: unknown): number {
   return NaN;
 }
 
-/** Polygon option snapshot: prefer live quote mid, then last trade, then day OHLC (all from Polygon payload). */
+/** Legacy name: bid/ask shape used by some snapshot helpers (live chain uses Schwab fields directly). */
 function pickLiveOptionPremium(snapshotRow: any): number {
   const q = snapshotRow?.last_quote ?? {};
   const bid = toQuoteNum(q.bid ?? q.bid_price ?? q.bp);
@@ -1163,6 +1163,29 @@ function isIsoDate(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
+/** Schwab `/chains` strike cells are usually `[contract]` but may be a single contract object. */
+function schwabChainStrikeRow(cell: unknown): any | null {
+  if (Array.isArray(cell)) return cell[0] && typeof cell[0] === "object" ? cell[0] : null;
+  if (cell && typeof cell === "object") return cell as any;
+  return null;
+}
+
+function schwabOptionVolumeAndOi(row: any, quote: any): { vol: number; oi: number } {
+  const q = quote && typeof quote === "object" ? quote : {};
+  const vol = toQuoteNum(
+    row.totalVolume ?? row.TotalVolume ?? row.volume ?? row.tradeVolume ?? row.tradeVolumeInDouble
+      ?? row.dayVolume ?? row.dayTradingVolume ?? q.totalVolume ?? q.volume ?? q.tradeVolume,
+  );
+  const oi = toQuoteNum(
+    row.openInterest ?? row.OpenInterest ?? row.open_interest
+      ?? q.openInterest ?? q.OpenInterest,
+  );
+  return {
+    vol: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+    oi: Number.isFinite(oi) && oi >= 0 ? oi : 0,
+  };
+}
+
 async function fetchPolygonOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -1196,22 +1219,24 @@ async function fetchPolygonOptionChain(
       if (!Number.isFinite(strike) || strike <= 0) continue;
       if (strikePriceGte != null && strike < strikePriceGte) continue;
       if (strikePriceLte != null && strike > strikePriceLte) continue;
-      const row = Array.isArray(arr) ? arr[0] : null;
+      const row = schwabChainStrikeRow(arr);
       if (!row || typeof row !== "object") continue;
-      const bid = toQuoteNum(row.bid ?? row.bidPrice);
-      const ask = toQuoteNum(row.ask ?? row.askPrice);
+      const q = row.quote && typeof row.quote === "object" ? row.quote : {};
+      const bid = toQuoteNum(row.bid ?? row.bidPrice ?? q.bidPrice ?? q.bid);
+      const ask = toQuoteNum(row.ask ?? row.askPrice ?? q.askPrice ?? q.ask);
       const mid =
         Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
           ? (bid + ask) / 2
           : NaN;
       const premium = Number.isFinite(ask) && ask > 0 ? ask : (Number.isFinite(mid) && mid > 0 ? mid : NaN);
       if (!Number.isFinite(premium) || premium <= 0) continue;
-      const ivRaw = toQuoteNum(row.volatility ?? row.iv);
+      const ivRaw = toQuoteNum(row.volatility ?? row.iv ?? q.volatility);
       const iv = Number.isFinite(ivRaw) && ivRaw > 0 ? (ivRaw > 1 ? ivRaw / 100 : ivRaw) : 0.25;
-      const oi = Number(row.openInterest ?? 0);
-      const vol = Number(row.totalVolume ?? row.volume ?? 0);
-      const gamma = gammaFromSchwabChainRow(row);
-      const contractSym = String(row.symbol ?? row.optionDeliverablesList?.[0]?.symbol ?? "").trim();
+      const { vol, oi } = schwabOptionVolumeAndOi(row, q);
+      const gamma = gammaFromSchwabChainRow({ ...row, greeks: row.greeks ?? q.greeks });
+      const contractSym = String(
+        row.symbol ?? row.Symbol ?? row.optionSymbol ?? row.underlyingSymbol ?? row.optionDeliverablesList?.[0]?.symbol ?? "",
+      ).trim();
       if (!contractSym) continue;
       out.push({
         ticker: contractSym,
@@ -1234,7 +1259,7 @@ function gammaFromSchwabChainRow(row: any): number {
   if (!row || typeof row !== "object") return 0;
   const direct = toQuoteNum(row.gamma ?? row.Gamma);
   if (Number.isFinite(direct) && direct !== 0) return direct;
-  const nested = row.greeks ?? row.Greek ?? row.optionGreeks;
+  const nested = row.greeks ?? row.Greek ?? row.optionGreeks ?? row.quote?.greeks;
   if (nested && typeof nested === "object") {
     const g = toQuoteNum((nested as any).gamma ?? (nested as any).Gamma);
     if (Number.isFinite(g)) return g;
@@ -1557,6 +1582,12 @@ function etDateOffset(daysOffset: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
+/** ~calendar months back in ET (ISO date) for tracker windows. */
+function etDateMonthsAgo(months: number): string {
+  const safe = Math.max(1, Math.min(60, Math.round(months)));
+  return etDateOffset(-Math.ceil(safe * 30.437));
+}
+
 function selectedBacktestDate(raw: unknown): string {
   const v = String(raw ?? "").trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
@@ -1693,6 +1724,29 @@ function getEtHourMinute(ms: number): { hour: number; minute: number } {
   return { hour: h, minute: m };
 }
 
+/**
+ * Wall clock in America/New_York for a calendar date (YYYY-MM-DD) → UTC epoch ms.
+ * Avoids hardcoding -04:00 / -05:00 so ORB requests align with RTH in both EST and EDT.
+ */
+function etWallTimeToUtcMs(ymd: string, hour: number, minute: number): number {
+  const hh = String(hour).padStart(2, "0");
+  const mm = String(minute).padStart(2, "0");
+  const base = `${ymd}T${hh}:${mm}:00`;
+  for (const off of ["-05:00", "-04:00"] as const) {
+    const d = new Date(`${base}${off}`);
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(d);
+    const h = parseInt(parts.find((p) => p.type === "hour")?.value ?? "-1", 10);
+    const mi = parseInt(parts.find((p) => p.type === "minute")?.value ?? "-1", 10);
+    if (h === hour && mi === minute) return d.getTime();
+  }
+  return new Date(`${base}-05:00`).getTime();
+}
+
 // Last 5-minute intraday bar for a symbol (today, ET).
 // Used to confirm that a full 5-minute candle has CLOSED outside the ORB
 // before we fire an alert.
@@ -1751,8 +1805,8 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
 
 async function fetchAndLockRealOrb(): Promise<number> {
   const etDate = getOrbFetchDate();
-  const start = new Date(`${etDate}T09:30:00-04:00`).getTime();
-  const end = new Date(`${etDate}T10:30:00-04:00`).getTime();
+  const start = etWallTimeToUtcMs(etDate, 9, 25);
+  const end = etWallTimeToUtcMs(etDate, 10, 35);
   let locked = 0;
   for (const symbol of SYMBOLS) {
     if (lockedOrbHigh[symbol]) continue;
@@ -1772,7 +1826,9 @@ async function fetchAndLockRealOrb(): Promise<number> {
       if (!candles?.length) continue;
       // Opening range: first 15 min — 9:30–9:45 ET (bars 9:30, 9:31, … 9:44)
       const orbBars = candles.filter((b: any) => {
-        const { hour, minute } = getEtHourMinute(Number(b.datetime ?? b.t ?? 0));
+        const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
+        if (!Number.isFinite(tms)) return false;
+        const { hour, minute } = getEtHourMinute(tms);
         return hour === 9 && minute >= 30 && minute < 45;
       });
       if (orbBars.length > 0) {
@@ -1807,16 +1863,16 @@ async function updateRealPriceState(): Promise<void> {
     realSessLow[symbol]  = Math.min(realSessLow[symbol] ?? open, price);
   }
 
-  // Lock ORB from real Polygon bars (9:30–9:45 ET). Keep retrying for symbols
+  // Lock ORB from Schwab 1m history (9:30–9:45 ET). Keep retrying for symbols
   // that are not locked yet.
   if (minutesSinceOpen >= 15) {
     await fetchAndLockRealOrb();
     realOrbFetched = Object.keys(lockedOrbHigh).length >= SYMBOLS.length;
   }
 
-  // Safety fallback: if Polygon ORB is still unavailable for a symbol, use
+  // Safety fallback: if Schwab ORB is still unavailable for a symbol, use
   // session range from live prices for that symbol only so scanning does not stall.
-  // This never overrides already-locked Polygon ORB values.
+  // Never overrides already-locked ORB values.
   if (minutesSinceOpen >= 15) {
     for (const symbol of SYMBOLS) {
       if (lockedOrbHigh[symbol] && lockedOrbLow[symbol]) continue;
@@ -1998,13 +2054,8 @@ async function generateQualifiedTrade() {
     // Per-symbol cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
     if (symbolsInCooldown.has(symbol)) { blocked.cooldown++; continue; }
 
-    // ── PRICE GATE: require a fully CLOSED 5-minute candle outside the ORB ──
-    const lastClosedBar = await getLastFiveMinuteBar(symbol);
-    if (!lastClosedBar) { blocked.noBar++; continue; }
-    const close5m = lastClosedBar.close;
-    const high5m = lastClosedBar.high;
-    const low5m = lastClosedBar.low;
-    // Spot from batch cache or a fresh Polygon snapshot only (no candle/DB stand-ins).
+    // ── PRICE GATE: prefer last CLOSED 5m bar; if Schwab returns none but spot is valid, use spot as OHLC (ORB already locked).
+    let lastClosedBar = await getLastFiveMinuteBar(symbol);
     let S: number | undefined = livePrices[symbol];
     if (!Number.isFinite(S) || S == null || S <= 0) {
       const fetched = await fetchPriceForSymbol(symbol);
@@ -2013,10 +2064,17 @@ async function generateQualifiedTrade() {
         S = fetched;
       }
     }
+    if (!lastClosedBar && Number.isFinite(S) && S != null && S > 0) {
+      lastClosedBar = { close: S, high: S, low: S };
+    }
+    if (!lastClosedBar) { blocked.noBar++; continue; }
     if (!Number.isFinite(S) || S == null || S <= 0) {
       blocked.noBar++;
       continue;
     }
+    const close5m = lastClosedBar.close;
+    const high5m = lastClosedBar.high;
+    const low5m = lastClosedBar.low;
 
     let isCall: boolean;
     let breakPct: number;
@@ -2077,20 +2135,20 @@ async function generateQualifiedTrade() {
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
 
-    // ── LIVE OPTION FLOW: fetch real contracts from Polygon Option Chain Snapshot ──
+    // ── LIVE OPTION FLOW: Schwab option chains (includeQuotes=true) ──
     const { expGte, expLte } = getSnapshotExpirationRange();
 
     let contracts: OptionChainContract[] = [];
     try {
       contracts = await fetchPolygonOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
     } catch (e) {
-      if (Date.now() % 90000 < 5000) console.log(`⚠️ Polygon fetch failed ${symbol}:`, String(e));
+      if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       blocked.noContracts++;
       continue;
     }
 
     if (contracts.length === 0 && Date.now() % 90000 < 5000) {
-      console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Polygon snapshot)`);
+      console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Schwab chain)`);
     }
 
     // Basic filters: premium, ATM, IV — tied to quality thresholds above
@@ -4342,25 +4400,62 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(60, Math.max(1, Math.round(rawMonths))) : 24;
-      const cutoff = new Date();
-      cutoff.setMonth(cutoff.getMonth() - months);
+      const cutoffYmd = etDateMonthsAgo(months);
+      const optionAlertsCutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
+
       const rows = await db.select().from(backtestPositions).where(and(
         eq(backtestPositions.symbol, sym),
-        gte(backtestPositions.entryTime, cutoff),
-      )).orderBy(desc(backtestPositions.entryTime));
-      const trades = rows
-        .filter((r) => r.status === "CLOSED" || r.status === "EXPIRED")
-        .map((r) => ({
-          symbol: r.symbol,
-          tradeDate: r.tradeDate,
-          entryPrice: Number(r.entryPrice ?? 0),
-          exitPrice: r.exitPrice != null ? Number(r.exitPrice) : null,
-          pnlPct: Number(r.pnlPct ?? 0),
-          exitReason: r.exitReason ?? (r.status === "EXPIRED" ? "MAX_HOLD" : "CLOSED"),
-          optionType: r.optionType,
-          strikePrice: r.strikePrice != null ? Number(r.strikePrice) : null,
-          expirationDate: r.expirationDate,
+        gte(backtestPositions.tradeDate, cutoffYmd),
+      )).orderBy(desc(backtestPositions.entryTime), desc(backtestPositions.id));
+
+      let trades = rows
+        .filter((r) => {
+          const st = String(r.status ?? "").toUpperCase();
+          return st === "CLOSED" || st === "EXPIRED" || st === "OPEN";
+        })
+        .map((r) => {
+          const st = String(r.status ?? "").toUpperCase();
+          const isOpen = st === "OPEN";
+          return {
+            symbol: r.symbol,
+            tradeDate: r.tradeDate,
+            entryPrice: Number(r.entryPrice ?? 0),
+            exitPrice: isOpen ? null : (r.exitPrice != null ? Number(r.exitPrice) : null),
+            pnlPct: Number(r.pnlPct ?? 0),
+            exitReason: isOpen
+              ? "OPEN"
+              : (r.exitReason ?? (st === "EXPIRED" ? "MAX_HOLD" : "CLOSED")),
+            optionType: r.optionType,
+            strikePrice: r.strikePrice != null ? Number(r.strikePrice) : null,
+            expirationDate: r.expirationDate,
+          };
+        });
+
+      if (trades.length === 0) {
+        const alerts = await db.select().from(optionTrades).where(and(
+          eq(optionTrades.symbol, sym),
+          gte(optionTrades.timestamp, optionAlertsCutoff),
+        )).orderBy(desc(optionTrades.timestamp), desc(optionTrades.id));
+        trades = alerts.map((a) => ({
+          symbol: a.symbol,
+          tradeDate: new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/New_York",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          })
+            .format(new Date(a.timestamp))
+            .replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2"),
+          entryPrice: Number(a.premium ?? 0),
+          exitPrice: null as number | null,
+          pnlPct: 0,
+          exitReason: "OPEN",
+          optionType: a.optionType,
+          strikePrice: a.strikePrice != null ? Number(a.strikePrice) : null,
+          expirationDate: a.expirationDate,
         }));
+      }
+
       res.json({ trades, totalTrades: trades.length });
     } catch (err) {
       console.error("3-month symbol backtest error:", err);
