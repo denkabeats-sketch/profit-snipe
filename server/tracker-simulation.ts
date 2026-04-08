@@ -28,7 +28,6 @@ const MIN_BREAK_RELAX = 0.002;
 const MIN_BREAK_FILL = 0.001;
 const SCANNER_ORB_EPS = 0.0005;
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const CHUNK_MS = 5 * 86400000;
 
 export type TrackerSimTradeRow = {
   symbol: string;
@@ -172,24 +171,58 @@ function parseMinuteCandles(data: any): MinBar[] {
     .filter((x) => Number.isFinite(x.t) && x.t > 0 && Number.isFinite(x.c));
 }
 
-async function fetchMinuteRange(
+function dedupeMinuteBars(bars: MinBar[]): MinBar[] {
+  const m = new Map<number, MinBar>();
+  for (const b of bars) {
+    if (Number.isFinite(b.t)) m.set(b.t, b);
+  }
+  return Array.from(m.values()).sort((a, b) => a.t - b.t);
+}
+
+/** Schwab allows only short intraday windows — try one wide request, then 7d chunks. */
+async function fetchAllMinuteBars(
   schwabFetch: SchwabFetch,
   symbol: string,
   startMs: number,
   endMs: number,
+  months: number,
 ): Promise<MinBar[]> {
-  const params = new URLSearchParams({
-    symbol: symbol.toUpperCase(),
-    periodType: "day",
-    period: "1",
+  const sym = symbol.toUpperCase();
+  const periodMonths = String(Math.min(6, Math.max(1, Math.ceil(months) + 1)));
+  const wide = new URLSearchParams({
+    symbol: sym,
+    periodType: "month",
+    period: periodMonths,
     frequencyType: "minute",
     frequency: "1",
     needExtendedHoursData: "false",
     startDate: String(startMs),
     endDate: String(endMs),
   });
-  const data = await schwabFetch(`/marketdata/v1/pricehistory?${params.toString()}`);
-  return data ? parseMinuteCandles(data) : [];
+  let data = await schwabFetch(`/marketdata/v1/pricehistory?${wide.toString()}`);
+  let bars = dedupeMinuteBars(parseMinuteCandles(data));
+  if (bars.length > 400) return bars;
+
+  const out: MinBar[] = [...bars];
+  const DAY = 86400000;
+  for (let cur = startMs; cur < endMs; cur += 7 * DAY) {
+    const chunkEnd = Math.min(cur + 7 * DAY, endMs);
+    const days = Math.max(1, Math.min(10, Math.ceil((chunkEnd - cur) / DAY)));
+    const params = new URLSearchParams({
+      symbol: sym,
+      periodType: "day",
+      period: String(days),
+      frequencyType: "minute",
+      frequency: "1",
+      needExtendedHoursData: "false",
+      startDate: String(cur),
+      endDate: String(chunkEnd),
+    });
+    data = await schwabFetch(`/marketdata/v1/pricehistory?${params.toString()}`);
+    out.push(...parseMinuteCandles(data));
+    await sleep(40);
+  }
+  return dedupeMinuteBars(out);
 }
 
 type DailyBar = { date: string; o: number; h: number; l: number; c: number; v: number };
@@ -462,9 +495,9 @@ export async function getOrRunTrackerSimulation(opts: {
   const { symbol, schwabFetch } = opts;
   const months = Math.max(1, Math.min(60, Math.round(opts.months)));
   const minTrades = Math.max(1, Math.min(40, opts.minTrades ?? 10));
-  const cacheKey = `${symbol.toUpperCase()}:${months}:v2`;
+  const cacheKey = `${symbol.toUpperCase()}:${months}:v6`;
   const hit = simCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS && hit.trades.length > 0) {
     return { trades: hit.trades, source: "cache" };
   }
 
@@ -472,13 +505,7 @@ export async function getOrRunTrackerSimulation(opts: {
   const startMs = now - Math.ceil(months * 30.437 * 86400000);
   const dailyStart = startMs - 120 * 86400000;
 
-  let allMin: MinBar[] = [];
-  for (let cur = startMs; cur < now; cur += CHUNK_MS) {
-    const end = Math.min(cur + CHUNK_MS, now);
-    const chunk = await fetchMinuteRange(schwabFetch, symbol, cur, end);
-    allMin.push(...chunk);
-    await sleep(90);
-  }
+  const allMin = await fetchAllMinuteBars(schwabFetch, symbol, startMs, now, months);
 
   const byYmd: Record<string, MinBar[]> = {};
   const equityVolDay: Record<string, number> = {};
@@ -490,8 +517,6 @@ export async function getOrRunTrackerSimulation(opts: {
   }
 
   const dailies = await fetchDailyRangeSorted(schwabFetch, symbol, dailyStart, now);
-  const dateToIdx = new Map<string, number>();
-  dailies.forEach((d, i) => dateToIdx.set(d.date, i));
 
   const avgVol20ByDate: Record<string, number> = {};
   for (let i = 0; i < dailies.length; i++) {
@@ -561,8 +586,8 @@ export async function getOrRunTrackerSimulation(opts: {
 
   const trades: TrackerSimTradeRow[] = [];
   for (const s of signals) {
-    const idx = dateToIdx.get(s.tradeDate);
-    if (idx == null) continue;
+    const idx = resolveDailyEntryIndex(dailies, s.tradeDate);
+    if (idx === undefined) continue;
     const optSeries = buildOptionSeries(
       dailies,
       idx,
@@ -593,7 +618,9 @@ export async function getOrRunTrackerSimulation(opts: {
     });
   }
 
-  simCache.set(cacheKey, { at: Date.now(), trades });
+  if (trades.length > 0 || allMin.length > 200) {
+    simCache.set(cacheKey, { at: Date.now(), trades });
+  }
   return { trades, source: trades.length ? "simulation" : "none" };
 }
 
@@ -605,4 +632,14 @@ async function fetchDailyRangeSorted(
 ): Promise<DailyBar[]> {
   const raw = await fetchDailyBars(schwabFetch, symbol, startMs, endMs);
   return [...raw].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function resolveDailyEntryIndex(dailies: DailyBar[], ymd: string): number | undefined {
+  const exact = dailies.findIndex((d) => d.date === ymd);
+  if (exact >= 0) return exact;
+  const next = dailies.findIndex((d) => d.date > ymd);
+  if (next >= 0) return next;
+  if (dailies.length === 0) return undefined;
+  const last = dailies.length - 1;
+  return dailies[last].date <= ymd ? last : undefined;
 }

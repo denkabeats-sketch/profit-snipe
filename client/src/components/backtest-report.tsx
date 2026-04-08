@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { TrendingUp, TrendingDown, Clock, CheckCircle, BarChart2, Play, Loader2, History, Trash2 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
 import type { BacktestPosition } from "@shared/schema";
+import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
 import { useToast } from "@/hooks/use-toast";
 
 interface Props {
@@ -153,19 +154,6 @@ function formatInvested(n: number): string {
   return `$${Math.round(n).toLocaleString("en-US")}`;
 }
 
-const TRACKER_MATRIX_SYMBOLS = [
-  "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
-  "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
-  "MU", "QCOM", "TXN", "AMD", "AVGO",
-  "COST", "NKE",
-  "HON", "JNJ", "UNH",
-  "SPY", "QQQ",
-  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB",
-  "NFLX",
-  "CRWD",
-  "ARM", "PYPL",
-];
-
 function etDateOffset(daysOffset: number): string {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
@@ -240,18 +228,14 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       try {
         setPolygonMatrixError(null);
         setPolygonMatrixLoading(true);
-        const promises = TRACKER_MATRIX_SYMBOLS.map(async (symbol) => {
-          try {
-            const res = await apiRequest("GET", `/api/backtest/tracker?symbol=${symbol}&months=3`);
-            const data = await res.json();
-            return [symbol, data] as [string, { trades: any[]; totalTrades: number }];
-          } catch {
-            return [symbol, { trades: [], totalTrades: 0 }] as [string, { trades: any[]; totalTrades: number }];
-          }
-        });
-        const entries = await Promise.all(promises);
+        const res = await apiRequest("GET", "/api/backtest/tracker-matrix?months=3");
+        const data = (await res.json()) as Record<string, { trades: any[]; totalTrades: number }>;
         if (!cancelled) {
-          setPolygonMatrix(Object.fromEntries(entries));
+          const merged: Record<string, { trades: any[]; totalTrades: number }> = {};
+          for (const symbol of TRACKER_MATRIX_SYMBOLS) {
+            merged[symbol] = data[symbol] ?? { trades: [], totalTrades: 0 };
+          }
+          setPolygonMatrix(merged);
         }
       } catch (e: any) {
         if (!cancelled) {

@@ -22,6 +22,7 @@ import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertT
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { runHistoricalBacktest, startBacktestJob, backtestJob } from "./historical-backtest";
 import { getOrRunTrackerSimulation } from "./tracker-simulation";
+import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
 import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-options-book-snapshot";
 
@@ -4395,7 +4396,63 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }, 20_000);
 
-  // 3-month symbol report sourced from tracker/backtest positions (Schwab-fed live engine).
+  // 3-month symbol report: Schwab simulation first, then DB positions / alerts.
+  async function loadTrackerTradesFromDb(sym: string, months: number) {
+    const cutoffYmd = etDateMonthsAgo(months);
+    const optionAlertsCutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
+    const rows = await db.select().from(backtestPositions).where(and(
+      eq(backtestPositions.symbol, sym),
+      gte(backtestPositions.tradeDate, cutoffYmd),
+    )).orderBy(desc(backtestPositions.entryTime), desc(backtestPositions.id));
+    let trades = rows
+      .filter((r) => {
+        const st = String(r.status ?? "").toUpperCase();
+        return st === "CLOSED" || st === "EXPIRED" || st === "OPEN";
+      })
+      .map((r) => {
+        const st = String(r.status ?? "").toUpperCase();
+        const isOpen = st === "OPEN";
+        return {
+          symbol: r.symbol,
+          tradeDate: r.tradeDate,
+          entryPrice: Number(r.entryPrice ?? 0),
+          exitPrice: isOpen ? null : (r.exitPrice != null ? Number(r.exitPrice) : null),
+          pnlPct: Number(r.pnlPct ?? 0),
+          exitReason: isOpen
+            ? "OPEN"
+            : (r.exitReason ?? (st === "EXPIRED" ? "MAX_HOLD" : "CLOSED")),
+          optionType: r.optionType,
+          strikePrice: r.strikePrice != null ? Number(r.strikePrice) : null,
+          expirationDate: r.expirationDate,
+        };
+      });
+    if (trades.length === 0) {
+      const alerts = await db.select().from(optionTrades).where(and(
+        eq(optionTrades.symbol, sym),
+        gte(optionTrades.timestamp, optionAlertsCutoff),
+      )).orderBy(desc(optionTrades.timestamp), desc(optionTrades.id));
+      trades = alerts.map((a) => ({
+        symbol: a.symbol,
+        tradeDate: new Intl.DateTimeFormat("en-US", {
+          timeZone: "America/New_York",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        })
+          .format(new Date(a.timestamp))
+          .replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2"),
+        entryPrice: Number(a.premium ?? 0),
+        exitPrice: null as number | null,
+        pnlPct: 0,
+        exitReason: "OPEN",
+        optionType: a.optionType,
+        strikePrice: a.strikePrice != null ? Number(a.strikePrice) : null,
+        expirationDate: a.expirationDate,
+      }));
+    }
+    return trades;
+  }
+
   const backtestTrackerReport = async (req: Request, res: Response) => {
     try {
       const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
@@ -4435,69 +4492,70 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       }
 
-      const cutoffYmd = etDateMonthsAgo(months);
-      const optionAlertsCutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
-
-      const rows = await db.select().from(backtestPositions).where(and(
-        eq(backtestPositions.symbol, sym),
-        gte(backtestPositions.tradeDate, cutoffYmd),
-      )).orderBy(desc(backtestPositions.entryTime), desc(backtestPositions.id));
-
-      let trades = rows
-        .filter((r) => {
-          const st = String(r.status ?? "").toUpperCase();
-          return st === "CLOSED" || st === "EXPIRED" || st === "OPEN";
-        })
-        .map((r) => {
-          const st = String(r.status ?? "").toUpperCase();
-          const isOpen = st === "OPEN";
-          return {
-            symbol: r.symbol,
-            tradeDate: r.tradeDate,
-            entryPrice: Number(r.entryPrice ?? 0),
-            exitPrice: isOpen ? null : (r.exitPrice != null ? Number(r.exitPrice) : null),
-            pnlPct: Number(r.pnlPct ?? 0),
-            exitReason: isOpen
-              ? "OPEN"
-              : (r.exitReason ?? (st === "EXPIRED" ? "MAX_HOLD" : "CLOSED")),
-            optionType: r.optionType,
-            strikePrice: r.strikePrice != null ? Number(r.strikePrice) : null,
-            expirationDate: r.expirationDate,
-          };
-        });
-
-      if (trades.length === 0) {
-        const alerts = await db.select().from(optionTrades).where(and(
-          eq(optionTrades.symbol, sym),
-          gte(optionTrades.timestamp, optionAlertsCutoff),
-        )).orderBy(desc(optionTrades.timestamp), desc(optionTrades.id));
-        trades = alerts.map((a) => ({
-          symbol: a.symbol,
-          tradeDate: new Intl.DateTimeFormat("en-US", {
-            timeZone: "America/New_York",
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-          })
-            .format(new Date(a.timestamp))
-            .replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2"),
-          entryPrice: Number(a.premium ?? 0),
-          exitPrice: null as number | null,
-          pnlPct: 0,
-          exitReason: "OPEN",
-          optionType: a.optionType,
-          strikePrice: a.strikePrice != null ? Number(a.strikePrice) : null,
-          expirationDate: a.expirationDate,
-        }));
-      }
-
+      const trades = await loadTrackerTradesFromDb(sym, months);
       res.json({ trades, totalTrades: trades.length });
     } catch (err) {
       console.error("3-month symbol backtest error:", err);
       res.status(500).json({ message: "3-month backtest failed", error: String(err) });
     }
   };
+
+  const backtestTrackerMatrix = async (req: Request, res: Response) => {
+    try {
+      const rawMonths = Number(req.query.months);
+      const months = Number.isFinite(rawMonths) ? Math.min(12, Math.max(1, Math.round(rawMonths))) : 3;
+      const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
+      const out: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }> = {};
+      const batch = 3;
+      for (let i = 0; i < TRACKER_MATRIX_SYMBOLS.length; i += batch) {
+        const slice = TRACKER_MATRIX_SYMBOLS.slice(i, i + batch);
+        await Promise.all(
+          slice.map(async (rawSym) => {
+            const sym = sanitizeSymbol(String(rawSym)) ?? String(rawSym);
+            if (!fromDbOnly) {
+              try {
+                const sim = await getOrRunTrackerSimulation({
+                  symbol: sym,
+                  months,
+                  minTrades: 10,
+                  schwabFetch: fetchSchwabJsonAnyUser,
+                });
+                if (sim.trades.length > 0) {
+                  out[sym] = {
+                    trades: sim.trades.map((t) => ({
+                      symbol: t.symbol,
+                      tradeDate: t.tradeDate,
+                      entryPrice: t.entryPrice,
+                      exitPrice: t.exitPrice,
+                      pnlPct: t.pnlPct,
+                      exitReason: t.exitReason,
+                      optionType: t.optionType,
+                      strikePrice: t.strikePrice,
+                      expirationDate: t.expirationDate,
+                    })),
+                    totalTrades: sim.trades.length,
+                    simulated: true,
+                  };
+                  return;
+                }
+              } catch (e) {
+                console.warn(`tracker-matrix ${sym}:`, String(e));
+              }
+            }
+            const dbTrades = await loadTrackerTradesFromDb(sym, months);
+            out[sym] = { trades: dbTrades, totalTrades: dbTrades.length };
+          }),
+        );
+      }
+      res.json(out);
+    } catch (err) {
+      console.error("tracker-matrix error:", err);
+      res.status(500).json({ message: "tracker-matrix failed", error: String(err) });
+    }
+  };
+
   app.get("/api/backtest/tracker", backtestTrackerReport);
+  app.get("/api/backtest/tracker-matrix", backtestTrackerMatrix);
   /** @deprecated Use /api/backtest/tracker */
   app.get("/api/backtest/polygon", backtestTrackerReport);
 
