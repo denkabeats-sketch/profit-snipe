@@ -510,17 +510,21 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
 }
 
 function getSchwabOAuthEnv(app: SchwabAppKind): SchwabOAuthEnv {
+  const defaultRedirect = String(process.env.SCHWAB_REDIRECT_URI ?? "").trim();
+
   if (app === "paper") {
+    const paperRedirect = String(process.env.SCHWAB_PAPER_REDIRECT_URI ?? "").trim();
     return {
       clientId: String(process.env.SCHWAB_PAPER_CLIENT_ID ?? "").trim(),
       clientSecret: String(process.env.SCHWAB_PAPER_CLIENT_SECRET ?? "").trim(),
-      redirectUri: String(process.env.SCHWAB_PAPER_REDIRECT_URI ?? "").trim(),
+      // Respect the exact paper callback URI registered in Schwab developer app.
+      redirectUri: paperRedirect || defaultRedirect,
     };
   }
   return {
     clientId: String(process.env.SCHWAB_CLIENT_ID ?? "").trim(),
     clientSecret: String(process.env.SCHWAB_CLIENT_SECRET ?? "").trim(),
-    redirectUri: String(process.env.SCHWAB_REDIRECT_URI ?? "").trim(),
+    redirectUri: defaultRedirect,
   };
 }
 
@@ -2641,6 +2645,36 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({ user: { id: u.id, email: u.email, plan, isAdmin: isAdminEmail(u.email) } });
   });
 
+  // Safe OAuth env diagnostics (no secrets) for production troubleshooting.
+  app.get("/api/auth/schwab/env-check", (req, res) => {
+    if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+
+    const mk = getSchwabOAuthEnv("default");
+    const pp = getSchwabOAuthEnv("paper");
+    const maskId = (v: string) =>
+      v ? `${v.slice(0, 6)}...${v.slice(-4)} (len=${v.length})` : "";
+    const hasSecret = (v: string) => Boolean(v && v.trim().length >= 8);
+
+    res.json({
+      marketData: {
+        clientId: maskId(mk.clientId),
+        hasClientSecret: hasSecret(mk.clientSecret),
+        redirectUri: mk.redirectUri,
+      },
+      paper: {
+        clientId: maskId(pp.clientId),
+        hasClientSecret: hasSecret(pp.clientSecret),
+        redirectUri: pp.redirectUri,
+      },
+      callbackRoutes: {
+        api: "/api/auth/schwab/callback",
+        alias: "/auth/schwab/callback",
+      },
+    });
+  });
+
   async function exchangeSchwabCodeForTokens(code: string, app: SchwabAppKind = "default"): Promise<SchwabTokenSet> {
     const { clientId, clientSecret, redirectUri } = getSchwabOAuthEnv(app);
     if (!clientId || !clientSecret || !redirectUri) {
@@ -2666,6 +2700,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         body: body.toString(),
       },
       {
+        name: "basic-raw-plus-client-id",
+        headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: `${body.toString()}&client_id=${enc(clientId)}`,
+      },
+      {
         name: "basic-urlencoded-creds",
         headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" },
         body: body.toString(),
@@ -2678,7 +2717,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     ];
 
     let json: any = null;
-    let lastErr = "";
+    const errors: string[] = [];
     for (const a of attempts) {
       const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
       if (resp.ok) {
@@ -2686,11 +2725,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         break;
       }
       const text = await resp.text().catch(() => "");
-      lastErr = `${a.name}:${resp.status}:${text.slice(0, 220)}`;
+      errors.push(`${a.name}:${resp.status}:${text.slice(0, 180)}`);
+      // Stop early on explicit invalid_client to avoid tripping edge firewalls with extra retries.
+      if (/invalid_client/i.test(text)) break;
     }
     if (!json) {
       throw new Error(
-        `Schwab token exchange failed (${lastErr}) | redirect_uri=${redirectUri} | client_id_len=${clientId.length}`,
+        `Schwab token exchange failed (${errors.join(" | ")}) | redirect_uri=${redirectUri} | client_id_len=${clientId.length}`,
       );
     }
     const accessToken = String(json?.access_token ?? "");
@@ -2722,6 +2763,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         body: body.toString(),
       },
       {
+        name: "basic-raw-plus-client-id",
+        headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: `${body.toString()}&client_id=${enc(clientId)}`,
+      },
+      {
         name: "basic-urlencoded-creds",
         headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" },
         body: body.toString(),
@@ -2733,7 +2779,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       },
     ];
     let json: any = null;
-    let lastErr = "";
+    const errors: string[] = [];
     for (const a of attempts) {
       const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
       if (resp.ok) {
@@ -2741,9 +2787,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         break;
       }
       const text = await resp.text().catch(() => "");
-      lastErr = `${a.name}:${resp.status}:${text.slice(0, 220)}`;
+      errors.push(`${a.name}:${resp.status}:${text.slice(0, 180)}`);
+      if (/invalid_client/i.test(text)) break;
     }
-    if (!json) throw new Error(`Schwab token refresh failed (${lastErr})`);
+    if (!json) throw new Error(`Schwab token refresh failed (${errors.join(" | ")})`);
     const accessToken = String(json?.access_token ?? "");
     const refreshToken = String(json?.refresh_token ?? old.refreshToken);
     const expiresInSec = Number(json?.expires_in ?? 1800);
