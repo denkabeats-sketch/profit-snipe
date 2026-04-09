@@ -4792,17 +4792,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                 let sim = await withTimeout(getOrRunTrackerSimulation({
                   symbol: sym,
                   months,
-                  minTrades: 10,
+                  minTrades: 1,
                   schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
                 }), MAX_SIM_MS_PER_SYMBOL);
                 // If 3-month run is too sparse, retry with wider lookback.
-                if (sim.trades.length < 10) {
+                if (sim.trades.length < 1) {
                   const widerMonths = Math.min(12, Math.max(6, months * 2));
                   if (widerMonths > months) {
                     const simWide = await withTimeout(getOrRunTrackerSimulation({
                       symbol: sym,
                       months: widerMonths,
-                      minTrades: 10,
+                      minTrades: 1,
                       schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
                     }), MAX_SIM_MS_PER_SYMBOL);
                     if (simWide.trades.length > sim.trades.length) sim = simWide;
