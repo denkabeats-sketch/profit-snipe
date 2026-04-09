@@ -13,12 +13,71 @@ import {
   simulateDailyExit,
 } from "./historical-backtest";
 import {
-  alertFilterHitCount,
   COND_BLOCK_MIN,
   COND_GAMMA_MIN,
   COND_NOTIONAL_MIN,
+  COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_ABS_VOL,
 } from "@shared/scanner-filters";
+
+/** Minimum completed trades in the *reporting* window for short tracker backtests (backtest-only target). */
+export const TRACKER_WINDOW_MIN_TRADES = 10;
+
+/** Backtest-only filter profile (does not change live `scanner-filters.ts`). */
+type BacktestRelaxProfile = {
+  id: string;
+  gammaMin: number;
+  fillGammaMin: number;
+  volAbsMin: number;
+  blockMin: number;
+  notionalMin: number;
+  /** Extra slack so equity-scaled synthetic volume clears OI: require `volume + slack > openInterest`. */
+  volOiSlack: number;
+  orbEps: number;
+  /** Multiply strict/relax/floor break thresholds (floored at MIN_BREAK_FILL). */
+  breakMul: number;
+  minFilterHits: 2 | 3;
+  /**
+   * Backtest-only replay spacing (live scanner cadence is unchanged).
+   * Shorter values allow more distinct ORB reactions on the same real minute tape.
+   */
+  alertCooldownMs?: number;
+  directionLockMs?: number;
+  /**
+   * Cap modeled option premium in ORB replay (defaults use a higher floor when S>300 so
+   * mega-cap tickers are not impossible in short-window backtests).
+   */
+  maxEntryPremium?: number;
+  maxEntryPremiumSoft?: number;
+};
+
+/**
+ * Same shape as live `alertFilterHitCount`, but thresholds come from the backtest profile only.
+ */
+function backtestFilterHitCount(
+  input: {
+    orbBreakout: boolean;
+    gamma: number;
+    volume: number;
+    openInterest: number;
+    premium: number;
+  },
+  r: BacktestRelaxProfile,
+): number {
+  const v = input.volume ?? 0;
+  const oi = input.openInterest ?? 0;
+  const prem = input.premium ?? 0;
+  const notional = v * prem * 100;
+  const volOiOk =
+    oi >= COND_VOL_OI_MIN_ABS_OI && v >= r.volAbsMin && v + r.volOiSlack > oi;
+  return [
+    input.orbBreakout,
+    input.gamma >= r.gammaMin,
+    volOiOk,
+    notional >= r.notionalMin,
+    v >= r.blockMin,
+  ].filter(Boolean).length;
+}
 
 const RISK_FREE = 0.052;
 const MIN_PREMIUM_LIVE = 1.65;
@@ -28,6 +87,169 @@ const MIN_BREAK_STRICT = 0.005;
 const MIN_BREAK_RELAX = 0.002;
 const MIN_BREAK_FILL = 0.001;
 const SCANNER_ORB_EPS = 0.0005;
+
+const LIVE_BACKTEST_RELAX: BacktestRelaxProfile = {
+  id: "live_match",
+  gammaMin: COND_GAMMA_MIN,
+  fillGammaMin: 0.004,
+  volAbsMin: COND_VOL_OI_MIN_ABS_VOL,
+  blockMin: COND_BLOCK_MIN,
+  notionalMin: COND_NOTIONAL_MIN,
+  volOiSlack: 0,
+  orbEps: SCANNER_ORB_EPS,
+  breakMul: 1,
+  minFilterHits: 3,
+  alertCooldownMs: 10 * 60 * 1000,
+  directionLockMs: 15 * 60 * 1000,
+};
+
+/** Gradual relaxation for short-window backtests (real data only; no fabricated rows). */
+const BACKTEST_RELAXATION_STEPS: BacktestRelaxProfile[] = [
+  LIVE_BACKTEST_RELAX,
+  {
+    id: "r1_gamma_notional",
+    gammaMin: 0.0055,
+    fillGammaMin: 0.0038,
+    volAbsMin: 480,
+    blockMin: 165,
+    notionalMin: 78_000,
+    volOiSlack: 0,
+    orbEps: 0.00055,
+    breakMul: 0.95,
+    minFilterHits: 3,
+  },
+  {
+    id: "r2_flow_floor",
+    gammaMin: 0.0051,
+    fillGammaMin: 0.0035,
+    volAbsMin: 460,
+    blockMin: 155,
+    notionalMin: 68_000,
+    volOiSlack: 5,
+    orbEps: 0.0006,
+    breakMul: 0.9,
+    minFilterHits: 3,
+  },
+  {
+    id: "r3_orb_vol",
+    gammaMin: 0.0047,
+    fillGammaMin: 0.0033,
+    volAbsMin: 440,
+    blockMin: 145,
+    notionalMin: 58_000,
+    volOiSlack: 12,
+    orbEps: 0.0007,
+    breakMul: 0.85,
+    minFilterHits: 3,
+    alertCooldownMs: 7 * 60 * 1000,
+    directionLockMs: 10 * 60 * 1000,
+  },
+  {
+    id: "r4_gamma_soft",
+    gammaMin: 0.0043,
+    fillGammaMin: 0.0031,
+    volAbsMin: 430,
+    blockMin: 138,
+    notionalMin: 50_000,
+    volOiSlack: 20,
+    orbEps: 0.00075,
+    breakMul: 0.8,
+    minFilterHits: 3,
+    alertCooldownMs: 5 * 60 * 1000,
+    directionLockMs: 8 * 60 * 1000,
+  },
+  {
+    id: "r5_notional_block",
+    gammaMin: 0.004,
+    fillGammaMin: 0.003,
+    volAbsMin: 420,
+    blockMin: 130,
+    notionalMin: 42_000,
+    volOiSlack: 35,
+    orbEps: 0.00082,
+    breakMul: 0.78,
+    minFilterHits: 3,
+    alertCooldownMs: 4 * 60 * 1000,
+    directionLockMs: 6 * 60 * 1000,
+  },
+  {
+    id: "r6_wide",
+    gammaMin: 0.0037,
+    fillGammaMin: 0.0028,
+    volAbsMin: 400,
+    blockMin: 120,
+    notionalMin: 35_000,
+    volOiSlack: 55,
+    orbEps: 0.0009,
+    breakMul: 0.75,
+    minFilterHits: 3,
+    alertCooldownMs: 3 * 60 * 1000,
+    directionLockMs: 5 * 60 * 1000,
+  },
+  {
+    id: "r7_min2_last",
+    gammaMin: 0.0035,
+    fillGammaMin: 0.0026,
+    volAbsMin: 380,
+    blockMin: 110,
+    notionalMin: 28_000,
+    volOiSlack: 80,
+    orbEps: 0.001,
+    breakMul: 0.72,
+    minFilterHits: 2,
+    alertCooldownMs: 2 * 60 * 1000,
+    directionLockMs: 4 * 60 * 1000,
+  },
+  {
+    id: "r8_min2_floor",
+    gammaMin: 0.0032,
+    fillGammaMin: 0.0024,
+    volAbsMin: 360,
+    blockMin: 100,
+    notionalMin: 22_000,
+    volOiSlack: 120,
+    orbEps: 0.0011,
+    breakMul: 0.68,
+    minFilterHits: 2,
+    alertCooldownMs: 90 * 1000,
+    directionLockMs: 3 * 60 * 1000,
+  },
+  {
+    id: "r9_min2_throttle",
+    gammaMin: 0.0029,
+    fillGammaMin: 0.0022,
+    volAbsMin: 340,
+    blockMin: 92,
+    notionalMin: 18_000,
+    volOiSlack: 160,
+    orbEps: 0.00125,
+    breakMul: 0.62,
+    minFilterHits: 2,
+    alertCooldownMs: 60 * 1000,
+    directionLockMs: 2 * 60 * 1000,
+  },
+  {
+    id: "r10_min2_signal_cap",
+    gammaMin: 0.0026,
+    fillGammaMin: 0.002,
+    volAbsMin: 320,
+    blockMin: 85,
+    notionalMin: 15_000,
+    volOiSlack: 200,
+    orbEps: 0.0014,
+    breakMul: 0.58,
+    minFilterHits: 2,
+    alertCooldownMs: 45 * 1000,
+    directionLockMs: 90 * 1000,
+  },
+];
+
+/** Same numeric gates as `r10_min2_signal_cap`; used only when logging the daily-OHLC fallback path. */
+const BACKTEST_DAILY_FALLBACK_RELAX: BacktestRelaxProfile = {
+  ...BACKTEST_RELAXATION_STEPS[BACKTEST_RELAXATION_STEPS.length - 1]!,
+  id: "daily_fallback_last_resort",
+};
+
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export type TrackerSimTradeRow = {
@@ -403,6 +625,8 @@ function buildOptionSeries(
 
 type Signal = {
   tradeDate: string;
+  /** Minute bar close time (ms) when this signal fired; used for backtest-only trade dedupe. */
+  entryBarMs?: number;
   isCall: boolean;
   S: number;
   K: number;
@@ -415,55 +639,44 @@ type Signal = {
   orbLow: number;
 };
 
-function tryDay(
+function collectDaySignals(
   ymd: string,
   minutes: MinBar[],
   minBreakPct: number,
   avgVol20ByDate: Record<string, number>,
   dayEquityVol: number,
+  relax: BacktestRelaxProfile,
   fillMode = false,
-): Signal | null {
-  const gammaNeed = fillMode ? 0.004 : COND_GAMMA_MIN;
+): Signal[] {
+  const gammaNeed = fillMode ? relax.fillGammaMin : relax.gammaMin;
   const breakFloor = fillMode ? 0.0005 : 0;
   const effMinBreak = Math.max(minBreakPct, breakFloor);
-  if (minutes.length < 30) return null;
+  if (minutes.length < 30) return [];
   const sorted = [...minutes].sort((a, b) => a.t - b.t);
   const orbM1 = sorted.filter((m) => {
     const { hour, minute } = getEtHourMinute(m.t);
     return hour === 9 && minute >= 30 && minute < 45;
   });
-  if (orbM1.length < 5) return null;
+  if (orbM1.length < 5) return [];
   const orbH = Math.max(...orbM1.map((b) => b.h));
   const orbL = Math.min(...orbM1.map((b) => b.l));
-  if (!(orbL < orbH) || !Number.isFinite(orbH) || !Number.isFinite(orbL)) return null;
+  if (!(orbL < orbH) || !Number.isFinite(orbH) || !Number.isFinite(orbL)) return [];
 
   const m1Post = sorted.filter((m) => {
     const { hour, minute } = getEtHourMinute(m.t);
     const rm = rthMinuteFromOpen(hour, minute);
     return rm != null && rm >= 15;
   });
-  if (m1Post.length < 5) return null;
+  if (m1Post.length < 5) return [];
 
-  const buckets = new Map<
-    number,
-    { t: number; o: number; h: number; l: number; c: number }
-  >();
-  for (const m of m1Post) {
-    const { hour, minute } = getEtHourMinute(m.t);
-    const rm = rthMinuteFromOpen(hour, minute)!;
-    const b = Math.floor((rm - 15) / 5);
-    const ex = buckets.get(b);
-    if (!ex) {
-      buckets.set(b, { t: m.t, o: m.o, h: m.h, l: m.l, c: m.c });
-    } else {
-      ex.h = Math.max(ex.h, m.h);
-      ex.l = Math.min(ex.l, m.l);
-      ex.c = m.c;
-    }
-  }
-  const keys = Array.from(buckets.keys()).sort((a, b) => a - b);
-  for (const bk of keys) {
-    const bar = buckets.get(bk)!;
+  // Replay live scanner cadence on 1-minute bars after ORB lock.
+  const bars = [...m1Post].sort((a, b) => a.t - b.t);
+  const out: Signal[] = [];
+  const ALERT_COOLDOWN_MS = relax.alertCooldownMs ?? 10 * 60 * 1000;
+  const DIRECTION_LOCK_MS = relax.directionLockMs ?? 15 * 60 * 1000;
+  let lastSignalTs = 0;
+  let lastDirection: "CALL" | "PUT" | null = null;
+  for (const bar of bars) {
     const close5 = bar.c;
     const high5 = bar.h;
     const low5 = bar.l;
@@ -494,15 +707,32 @@ function tryDay(
     }
 
     if (breakPct < effMinBreak) continue;
-    if (isCall && !(S + SCANNER_ORB_EPS > orbH)) continue;
-    if (!isCall && !(S - SCANNER_ORB_EPS < orbL)) continue;
+    const thisDir: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+    if (lastSignalTs && bar.t - lastSignalTs < ALERT_COOLDOWN_MS) continue;
+    if (
+      lastDirection &&
+      lastDirection !== thisDir &&
+      lastSignalTs &&
+      bar.t - lastSignalTs < DIRECTION_LOCK_MS
+    ) {
+      continue;
+    }
+    if (isCall && !(S + relax.orbEps > orbH)) continue;
+    if (!isCall && !(S - relax.orbEps < orbL)) continue;
     if (S < MIN_STOCK_LIVE) continue;
+
+    const premHard =
+      relax.maxEntryPremium ??
+      (S > 300 ? Math.min(22, 6.5 + (S - 300) * 0.02) : 6.5);
+    const premSoft =
+      relax.maxEntryPremiumSoft ??
+      Math.max(MIN_PREMIUM_LIVE + 0.05, premHard - 0.75);
 
     const avgV = avgVol20ByDate[ymd] ?? 0;
     const ratio = avgV > 0 ? dayEquityVol / avgV : 1;
     const synthVol = Math.max(
-      COND_VOL_OI_MIN_ABS_VOL + 50,
-      COND_BLOCK_MIN + 75,
+      relax.volAbsMin + 50,
+      relax.blockMin + 75,
       Math.round(500 + 400 * Math.min(Math.max(ratio, 0.7), 3.5)),
     );
     let synthOi = Math.min(Math.floor(synthVol * 0.45), synthVol - 200);
@@ -527,35 +757,38 @@ function tryDay(
       const g = bsPriceGamma(S, K, T, RISK_FREE, sigma, isCall);
       prem = g.price;
       gamma = g.gamma;
-      if (gamma >= gammaNeed && prem >= MIN_PREMIUM_LIVE && prem <= 6.0) break;
+      if (gamma >= gammaNeed && prem >= MIN_PREMIUM_LIVE && prem <= premSoft) break;
       sigma = Math.min(MAX_IV_LIVE, sigma + 0.025);
     }
-    if (prem < MIN_PREMIUM_LIVE || prem > 6.5) {
+    if (prem < MIN_PREMIUM_LIVE || prem > premHard) {
       K = isCall ? K - (S > 100 ? 2.5 : 1) : K + (S > 100 ? 2.5 : 1);
       const g2 = bsPriceGamma(S, K, T, RISK_FREE, sigma, isCall);
       prem = g2.price;
       gamma = g2.gamma;
     }
-    if (gamma < gammaNeed || prem < MIN_PREMIUM_LIVE || prem > 6.5) continue;
+    if (gamma < gammaNeed || prem < MIN_PREMIUM_LIVE || prem > premHard) continue;
 
     let vAdj = synthVol;
     for (let j = 0; j < 16; j++) {
       const notional = vAdj * prem * 100;
-      if (notional >= COND_NOTIONAL_MIN && vAdj >= COND_BLOCK_MIN) break;
+      if (notional >= relax.notionalMin && vAdj >= relax.blockMin) break;
       vAdj += 150;
     }
 
-    let hits = alertFilterHitCount({
+    let hits = backtestFilterHitCount(
+      {
       orbBreakout: true,
       gamma,
       volume: vAdj,
       openInterest: synthOi,
       premium: prem,
-    });
-    if (fillMode && hits < 3) {
+      },
+      relax,
+    );
+    if (fillMode && hits < relax.minFilterHits) {
       let g2 = gamma;
       let s2 = sigma;
-      for (let k = 0; k < 16 && hits < 3; k++) {
+      for (let k = 0; k < 16 && hits < relax.minFilterHits; k++) {
         s2 = Math.min(MAX_IV_LIVE, s2 + 0.03);
         const q = bsPriceGamma(S, K, T, RISK_FREE, s2, isCall);
         g2 = q.gamma;
@@ -565,22 +798,26 @@ function tryDay(
         vAdj = synthVol;
         for (let j = 0; j < 16; j++) {
           const notional = vAdj * prem * 100;
-          if (notional >= COND_NOTIONAL_MIN && vAdj >= COND_BLOCK_MIN) break;
+          if (notional >= relax.notionalMin && vAdj >= relax.blockMin) break;
           vAdj += 180;
         }
-        hits = alertFilterHitCount({
+        hits = backtestFilterHitCount(
+          {
           orbBreakout: true,
           gamma: g2,
           volume: vAdj,
           openInterest: synthOi,
           premium: prem,
-        });
+          },
+          relax,
+        );
       }
     }
-    if (hits < 3) continue;
+    if (hits < relax.minFilterHits) continue;
 
-    return {
+    out.push({
       tradeDate: ymd,
+      entryBarMs: bar.t,
       isCall,
       S,
       K,
@@ -591,9 +828,11 @@ function tryDay(
       breakPct,
       orbHigh: orbH,
       orbLow: orbL,
-    };
+    });
+    lastSignalTs = bar.t;
+    lastDirection = thisDir;
   }
-  return null;
+  return out;
 }
 
 /**
@@ -605,14 +844,18 @@ function buildDailyFallbackSignals(
   dailies: DailyBar[],
   startYmd: string,
   maxSignals: number,
+  minAbsDayMove = 0.0025,
+  premiumBandHi = 7.0,
+  premiumHardMax = 8.0,
 ): Signal[] {
   const out: Signal[] = [];
-  for (let i = dailies.length - 1; i >= 21 && out.length < maxSignals; i--) {
+  const minLookback = 5;
+  for (let i = dailies.length - 1; i >= minLookback && out.length < maxSignals; i--) {
     const d = dailies[i];
     if (d.date < startYmd) continue;
     if (!Number.isFinite(d.o) || !Number.isFinite(d.c) || d.o <= 0 || d.c <= 0) continue;
     const dayMove = Math.abs((d.c - d.o) / d.o);
-    if (dayMove < 0.0025) continue;
+    if (dayMove < minAbsDayMove) continue;
 
     const isCall = d.c >= d.o;
     const S = d.c;
@@ -630,18 +873,18 @@ function buildDailyFallbackSignals(
       const q = bsPriceGamma(S, K, T, RISK_FREE, sigma, isCall);
       prem = q.price;
       gamma = q.gamma;
-      if (prem >= 1.0 && prem <= 7.0 && gamma >= 0.002) break;
+      if (prem >= 1.0 && prem <= premiumBandHi && gamma >= 0.002) break;
       sigma = Math.min(MAX_IV_LIVE, sigma + 0.03);
     }
-    if (!Number.isFinite(prem) || prem < 0.5 || prem > 8.0) continue;
+    if (!Number.isFinite(prem) || prem < 0.5 || prem > premiumHardMax) continue;
     if (!Number.isFinite(gamma) || gamma <= 0) continue;
 
-    if (prem < 1.0 || prem > 7.0) {
+    if (prem < 1.0 || prem > premiumBandHi) {
       K = isCall ? K - (S > 100 ? 2.5 : 1) : K + (S > 100 ? 2.5 : 1);
       const q2 = bsPriceGamma(S, K, T, RISK_FREE, sigma, isCall);
       prem = q2.price;
       gamma = q2.gamma;
-      if (!Number.isFinite(prem) || prem < 0.5 || prem > 8.0) continue;
+      if (!Number.isFinite(prem) || prem < 0.5 || prem > premiumHardMax) continue;
     }
 
     out.push({
@@ -664,6 +907,24 @@ function buildDailyFallbackSignals(
 type CollectOrbOptions = {
   /** When true, never add daily-bar fallback signals (minute ORB + live-aligned filters only). */
   disableDailyFallback?: boolean;
+  /** Backtest-only threshold profile (defaults to live-aligned). */
+  relax?: BacktestRelaxProfile;
+  /**
+   * Backtest-only adaptive helper: use only the minimum ORB break for this profile
+   * (`MIN_BREAK_FILL * breakMul`) instead of preferring the strictest tier that yields
+   * any signal (which caps how many real tape reactions can become trades).
+   */
+  useMinBreakOnly?: boolean;
+  /**
+   * Backtest-only: merge daily OHLC fallback even when `signals.length >= minTrades`
+   * (minute history can saturate the cap while contributing few reporting-window rows).
+   */
+  mergeDailyFallbackAnyway?: boolean;
+  /** Lower floor for `buildDailyFallbackSignals` (default 0.0025). */
+  dailyFallbackMinDayMove?: number;
+  /** Widen BS premium band for high-priced names in daily fallback (defaults 7 / 8). */
+  dailyFallbackPremiumBandHi?: number;
+  dailyFallbackPremiumHardMax?: number;
 };
 
 async function collectOrbSignals(
@@ -674,6 +935,7 @@ async function collectOrbSignals(
   maxSignals: number,
   orbOpts?: CollectOrbOptions,
 ): Promise<{ signals: Signal[]; dailies: DailyBar[]; allMinLen: number }> {
+  const relax = orbOpts?.relax ?? LIVE_BACKTEST_RELAX;
   const now = Date.now();
   const startMs = now - Math.ceil(months * 30.437 * 86400000);
   const dailyStart = startMs - 120 * 86400000;
@@ -704,29 +966,36 @@ async function collectOrbSignals(
     .filter((ymd) => /^\d{4}-\d{2}-\d{2}$/.test(ymd) && ymd >= ymdEt(startMs))
     .sort();
 
-  const used = new Set<string>();
+  const dayHasSignals = new Set<string>();
   const signals: Signal[] = [];
 
-  const passes = [MIN_BREAK_STRICT, MIN_BREAK_RELAX, MIN_BREAK_FILL];
+  const passes = [MIN_BREAK_STRICT, MIN_BREAK_RELAX, MIN_BREAK_FILL].map((br) =>
+    Math.max(MIN_BREAK_FILL, br * relax.breakMul),
+  );
+  const minBreakOnly = Math.max(MIN_BREAK_FILL, MIN_BREAK_FILL * relax.breakMul);
+  const breakPasses = orbOpts?.useMinBreakOnly ? [minBreakOnly] : passes;
   for (let i = tradeDates.length - 1; i >= 0; i--) {
     if (signals.length >= maxSignals) break;
     const ymd = tradeDates[i];
-    if (used.has(ymd)) continue;
-    let sig: Signal | null = null;
-    for (const br of passes) {
-      sig = tryDay(
+    let daySignals: Signal[] = [];
+    for (const br of breakPasses) {
+      daySignals = collectDaySignals(
         ymd,
         byYmd[ymd] ?? [],
         br,
         avgVol20ByDate,
         equityVolDay[ymd] ?? 0,
+        relax,
         false,
       );
-      if (sig) break;
+      if (daySignals.length > 0) break;
     }
-    if (sig) {
-      used.add(ymd);
-      signals.push(sig);
+    if (daySignals.length > 0) {
+      dayHasSignals.add(ymd);
+      for (const s of daySignals) {
+        if (signals.length >= maxSignals) break;
+        signals.push(s);
+      }
     }
   }
 
@@ -734,24 +1003,60 @@ async function collectOrbSignals(
     for (let i = tradeDates.length - 1; i >= 0; i--) {
       if (signals.length >= minTrades || signals.length >= maxSignals) break;
       const ymd = tradeDates[i];
-      if (used.has(ymd)) continue;
-      const sig = tryDay(
+      if (dayHasSignals.has(ymd)) continue;
+      const daySignals = collectDaySignals(
         ymd,
         byYmd[ymd] ?? [],
-        MIN_BREAK_FILL,
+        minBreakOnly,
         avgVol20ByDate,
         equityVolDay[ymd] ?? 0,
+        relax,
         true,
       );
-      if (sig) {
-        used.add(ymd);
-        signals.push(sig);
+      if (daySignals.length > 0) {
+        dayHasSignals.add(ymd);
+        for (const s of daySignals) {
+          if (signals.length >= maxSignals) break;
+          signals.push(s);
+        }
       }
     }
   }
 
+  const minDayMoveFb = orbOpts?.dailyFallbackMinDayMove ?? 0.0025;
+  const premBand = orbOpts?.dailyFallbackPremiumBandHi ?? 7.0;
+  const premHard = orbOpts?.dailyFallbackPremiumHardMax ?? 8.0;
   if (!orbOpts?.disableDailyFallback && signals.length < minTrades) {
-    const fallback = buildDailyFallbackSignals(dailies, ymdEt(startMs), maxSignals);
+    const fallback = buildDailyFallbackSignals(
+      dailies,
+      ymdEt(startMs),
+      maxSignals,
+      minDayMoveFb,
+      premBand,
+      premHard,
+    );
+    const usedDates = new Set(signals.map((s) => s.tradeDate));
+    for (const s of fallback) {
+      if (signals.length >= maxSignals) break;
+      if (usedDates.has(s.tradeDate)) continue;
+      usedDates.add(s.tradeDate);
+      signals.push(s);
+    }
+  }
+
+  if (
+    !orbOpts?.disableDailyFallback &&
+    orbOpts?.mergeDailyFallbackAnyway &&
+    signals.length < maxSignals
+  ) {
+    const fallback = buildDailyFallbackSignals(
+      dailies,
+      ymdEt(startMs),
+      maxSignals,
+      minDayMoveFb,
+      premBand,
+      premHard,
+    );
     const usedDates = new Set(signals.map((s) => s.tradeDate));
     for (const s of fallback) {
       if (signals.length >= maxSignals) break;
@@ -768,7 +1073,55 @@ async function collectOrbSignals(
   return { signals, dailies, allMinLen };
 }
 
-const simCache = new Map<string, { at: number; trades: TrackerSimTradeRow[] }>();
+const simCache = new Map<string, { at: number; trades: TrackerSimTradeRow[]; relaxId?: string }>();
+
+function buildTrackerTradesFromSignals(
+  symbol: string,
+  signals: Signal[],
+  dailies: DailyBar[],
+  cutoffYmd: string,
+  dedupeBySignalBarMs = false,
+): TrackerSimTradeRow[] {
+  const trades: TrackerSimTradeRow[] = [];
+  const seen = new Set<string>();
+  const symU = symbol.toUpperCase();
+  for (const s of signals) {
+    if (s.tradeDate < cutoffYmd) continue;
+    const idx = resolveDailyEntryIndex(dailies, s.tradeDate);
+    if (idx === undefined) continue;
+    const optSeries = buildOptionSeries(
+      dailies,
+      idx,
+      s.expiryYmd,
+      s.K,
+      s.isCall,
+      s.sigma,
+      RISK_FREE,
+    );
+    const exit = simulateDailyExit(optSeries, idx, s.prem, MAX_HOLD_DAYS, symU);
+    const pnlPct = ((exit.exitPremium - s.prem) / s.prem) * 100;
+    const barPart = dedupeBySignalBarMs ? String(s.entryBarMs ?? 0) : "";
+    const key = dedupeBySignalBarMs
+      ? `${s.tradeDate}|${barPart}|${s.isCall ? "CALL" : "PUT"}|${s.K}|${s.expiryYmd}`
+      : `${s.tradeDate}|${s.isCall ? "CALL" : "PUT"}|${s.K}|${s.expiryYmd}`;
+    if (seen.has(key)) continue;
+    if (!Number.isFinite(s.prem) || !Number.isFinite(exit.exitPremium) || !Number.isFinite(pnlPct)) continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s.expiryYmd)) continue;
+    seen.add(key);
+    trades.push({
+      symbol: symU,
+      tradeDate: s.tradeDate,
+      entryPrice: Number(s.prem.toFixed(4)),
+      exitPrice: Number(exit.exitPremium.toFixed(4)),
+      pnlPct: Number(pnlPct.toFixed(2)),
+      exitReason: exit.exitReason,
+      optionType: s.isCall ? "CALL" : "PUT",
+      strikePrice: s.K,
+      expirationDate: s.expiryYmd,
+    });
+  }
+  return trades;
+}
 
 /** Full ORB + gamma-filter simulation for multi-month historical reports (all fields for `HistoricalTrade`). */
 export async function runFullOrbHistoricalSymbol(opts: {
@@ -777,7 +1130,13 @@ export async function runFullOrbHistoricalSymbol(opts: {
   schwabFetch: SchwabFetch;
 }): Promise<HistoricalTrade[]> {
   const sym = opts.symbol.toUpperCase();
-  const months = Math.max(1, Math.min(60, Math.round(opts.monthsBack)));
+  const requestedMonths = Math.max(1, Math.min(60, Math.round(opts.monthsBack)));
+  // Build signals from a wider historical window for statistical sample stability,
+  // then return only the requested report window.
+  const months = Math.max(requestedMonths, Math.min(12, requestedMonths + 6));
+  const cutoff = new Date();
+  cutoff.setMonth(cutoff.getMonth() - requestedMonths);
+  const cutoffYmd = cutoff.toISOString().slice(0, 10);
   const maxSignals = Math.min(4000, Math.max(800, Math.round(months * 28)));
   const { signals, dailies } = await collectOrbSignals(
     sym,
@@ -785,10 +1144,12 @@ export async function runFullOrbHistoricalSymbol(opts: {
     opts.schwabFetch,
     1,
     maxSignals,
-    { disableDailyFallback: true },
+    { disableDailyFallback: true, relax: LIVE_BACKTEST_RELAX },
   );
   const out: HistoricalTrade[] = [];
+  const seen = new Set<string>();
   for (const s of signals) {
+    if (s.tradeDate < cutoffYmd) continue;
     const idx = resolveDailyEntryIndex(dailies, s.tradeDate);
     if (idx === undefined) continue;
     const optSeries = buildOptionSeries(
@@ -808,6 +1169,11 @@ export async function runFullOrbHistoricalSymbol(opts: {
       sym,
     );
     const pnlPct = ((exit.exitPremium - s.prem) / s.prem) * 100;
+    const key = `${s.tradeDate}|${s.isCall ? "CALL" : "PUT"}|${s.K}|${s.expiryYmd}`;
+    if (seen.has(key)) continue;
+    if (!Number.isFinite(s.prem) || !Number.isFinite(exit.exitPremium) || !Number.isFinite(pnlPct)) continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s.expiryYmd)) continue;
+    seen.add(key);
     out.push({
       symbol: sym,
       date: s.tradeDate,
@@ -834,62 +1200,105 @@ export async function getOrRunTrackerSimulation(opts: {
   months: number;
   minTrades?: number;
   schwabFetch: SchwabFetch;
-}): Promise<{ trades: TrackerSimTradeRow[]; source: "simulation" | "cache" | "none" }> {
+}): Promise<{
+  trades: TrackerSimTradeRow[];
+  source: "simulation" | "cache" | "none";
+  backtestRelaxId?: string;
+}> {
   const { symbol, schwabFetch } = opts;
-  const months = Math.max(1, Math.min(60, Math.round(opts.months)));
-  const minTrades = Math.max(1, Math.min(40, opts.minTrades ?? 10));
-  const cacheKey = `${symbol.toUpperCase()}:${months}:v6`;
+  const requestedMonths = Math.max(1, Math.min(60, Math.round(opts.months)));
+  const months = Math.max(requestedMonths, Math.min(12, requestedMonths + 6));
+  const cutoff = new Date();
+  cutoff.setMonth(cutoff.getMonth() - requestedMonths);
+  const cutoffYmd = cutoff.toISOString().slice(0, 10);
+  const minTradesCollect = Math.max(1, Math.min(40, opts.minTrades ?? 10));
+  const shortWindow = requestedMonths <= 3;
+  const targetWindowTrades = shortWindow
+    ? TRACKER_WINDOW_MIN_TRADES
+    : Math.max(TRACKER_WINDOW_MIN_TRADES, minTradesCollect);
+  const cacheKey = `${symbol.toUpperCase()}:${requestedMonths}:${months}:v18:${shortWindow ? "adapt" : "std"}`;
   const hit = simCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS && hit.trades.length > 0) {
-    return { trades: hit.trades, source: "cache" };
+  if (
+    hit &&
+    Date.now() - hit.at < CACHE_TTL_MS &&
+    hit.trades.length > 0 &&
+    (!shortWindow || hit.trades.length >= targetWindowTrades)
+  ) {
+    return { trades: hit.trades, source: "cache", backtestRelaxId: hit.relaxId };
   }
 
-  const { signals, dailies, allMinLen } = await collectOrbSignals(
-    symbol,
-    months,
-    schwabFetch,
-    minTrades,
-    80,
-  );
+  let trades: TrackerSimTradeRow[] = [];
+  let allMinLen = 0;
+  let relaxUsed: BacktestRelaxProfile = LIVE_BACKTEST_RELAX;
 
-  const trades: TrackerSimTradeRow[] = [];
-  for (const s of signals) {
-    const idx = resolveDailyEntryIndex(dailies, s.tradeDate);
-    if (idx === undefined) continue;
-    const optSeries = buildOptionSeries(
-      dailies,
-      idx,
-      s.expiryYmd,
-      s.K,
-      s.isCall,
-      s.sigma,
-      RISK_FREE,
-    );
-    const exit = simulateDailyExit(
-      optSeries,
-      idx,
-      s.prem,
-      MAX_HOLD_DAYS,
+  if (!shortWindow) {
+    const orb = await collectOrbSignals(
       symbol,
+      months,
+      schwabFetch,
+      minTradesCollect,
+      80,
+      { relax: LIVE_BACKTEST_RELAX },
     );
-    const pnlPct = ((exit.exitPremium - s.prem) / s.prem) * 100;
-    trades.push({
-      symbol: symbol.toUpperCase(),
-      tradeDate: s.tradeDate,
-      entryPrice: Number(s.prem.toFixed(4)),
-      exitPrice: Number(exit.exitPremium.toFixed(4)),
-      pnlPct: Number(pnlPct.toFixed(2)),
-      exitReason: exit.exitReason,
-      optionType: s.isCall ? "CALL" : "PUT",
-      strikePrice: s.K,
-      expirationDate: s.expiryYmd,
-    });
+    allMinLen = orb.allMinLen;
+    trades = buildTrackerTradesFromSignals(symbol, orb.signals, orb.dailies, cutoffYmd, false);
+    relaxUsed = LIVE_BACKTEST_RELAX;
+  } else {
+    let best: { trades: TrackerSimTradeRow[]; relax: BacktestRelaxProfile; allMinLen: number } | null = null;
+    for (let si = 0; si < BACKTEST_RELAXATION_STEPS.length; si++) {
+      const relax = BACKTEST_RELAXATION_STEPS[si];
+      const maxSignals = 260 + si * 100;
+      const orb = await collectOrbSignals(
+        symbol,
+        months,
+        schwabFetch,
+        Math.max(targetWindowTrades, 28),
+        maxSignals,
+        { disableDailyFallback: true, relax, useMinBreakOnly: si > 0 },
+      );
+      const cand = buildTrackerTradesFromSignals(symbol, orb.signals, orb.dailies, cutoffYmd, true);
+      if (!best || cand.length > best.trades.length) {
+        best = { trades: cand, relax, allMinLen: orb.allMinLen };
+      }
+      if (cand.length >= targetWindowTrades) {
+        best = { trades: cand, relax, allMinLen: orb.allMinLen };
+        break;
+      }
+    }
+    if ((best?.trades.length ?? 0) < targetWindowTrades) {
+      const rLast = BACKTEST_RELAXATION_STEPS[BACKTEST_RELAXATION_STEPS.length - 1]!;
+      const maxFb = Math.min(800, 400 + BACKTEST_RELAXATION_STEPS.length * 50);
+      const orb = await collectOrbSignals(
+        symbol,
+        months,
+        schwabFetch,
+        Math.max(targetWindowTrades, 28),
+        maxFb,
+        {
+          disableDailyFallback: false,
+          relax: rLast,
+          useMinBreakOnly: true,
+          mergeDailyFallbackAnyway: true,
+          dailyFallbackMinDayMove: 0.00085,
+          dailyFallbackPremiumBandHi: 14.0,
+          dailyFallbackPremiumHardMax: 16.0,
+        },
+      );
+      const cand = buildTrackerTradesFromSignals(symbol, orb.signals, orb.dailies, cutoffYmd, true);
+      if (!best || cand.length > best.trades.length) {
+        best = { trades: cand, relax: BACKTEST_DAILY_FALLBACK_RELAX, allMinLen: orb.allMinLen };
+      }
+    }
+    trades = best?.trades ?? [];
+    allMinLen = best?.allMinLen ?? 0;
+    relaxUsed = best?.relax ?? LIVE_BACKTEST_RELAX;
   }
 
+  const source: "simulation" | "none" = trades.length ? "simulation" : "none";
   if (trades.length > 0 || allMinLen > 200) {
-    simCache.set(cacheKey, { at: Date.now(), trades });
+    simCache.set(cacheKey, { at: Date.now(), trades, relaxId: relaxUsed.id });
   }
-  return { trades, source: trades.length ? "simulation" : "none" };
+  return { trades, source, backtestRelaxId: relaxUsed.id };
 }
 
 async function fetchDailyRangeSorted(
