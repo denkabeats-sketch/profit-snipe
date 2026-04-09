@@ -210,13 +210,49 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", "/api/broker/orders?scope=all&limit=5000");
       return res.json();
     },
-    refetchInterval: open && (tab === "live" || tab === "schwab") ? 3000 : false,
-    enabled: open && (tab === "live" || tab === "schwab"),
+    refetchInterval: open && (tab === "live" || tab === "schwab" || tab === "tracker") ? 5000 : false,
+    enabled: open,
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
   const liveAlertIdSet = new Set(positions.map((p) => Number(p.alertId)).filter((n) => Number.isFinite(n) && n > 0));
   const brokerOrdersForLiveScope = brokerOrders.filter((o) => liveAlertIdSet.has(Number(o.sourceAlertId)));
   const brokerUniqueTrades = new Set(brokerOrdersForLiveScope.map((o) => o.sourceAlertId)).size;
+
+  const buildMatrixFromBrokerOrders = (): Record<string, { trades: any[]; totalTrades: number }> => {
+    const out: Record<string, { trades: any[]; totalTrades: number }> = {};
+    for (const symbol of TRACKER_MATRIX_SYMBOLS) out[symbol] = { trades: [], totalTrades: 0 };
+
+    const bySymbol = new Map<string, Map<number, any>>();
+    for (const o of brokerOrders) {
+      const sym = String(o.symbol ?? "").toUpperCase();
+      if (!TRACKER_MATRIX_SYMBOLS.includes(sym as any)) continue;
+      const alertId = Number(o.sourceAlertId ?? 0);
+      if (!Number.isFinite(alertId) || alertId <= 0) continue;
+      if (!bySymbol.has(sym)) bySymbol.set(sym, new Map<number, any>());
+      if (bySymbol.get(sym)!.has(alertId)) continue;
+      const isClosed = String(o.position?.status ?? "").toUpperCase() === "CLOSED";
+      const tradeDate = String(o.createdAt ?? "").slice(0, 10);
+      bySymbol.get(sym)!.set(alertId, {
+        symbol: sym,
+        tradeDate,
+        entryPrice: Number(o.fillPrice ?? o.alert?.premium ?? 0),
+        exitPrice: isClosed ? Number(o.position?.exitPrice ?? o.position?.currentPrice ?? 0) : null,
+        pnlPct: Number(o.position?.pnlPct ?? 0),
+        exitReason: isClosed ? String(o.position?.exitReason ?? "CLOSED") : "OPEN",
+        optionType: String(o.alert?.optionType ?? "CALL"),
+        strikePrice: o.alert?.strikePrice != null ? Number(o.alert.strikePrice) : (o.position?.strikePrice != null ? Number(o.position.strikePrice) : null),
+        expirationDate: String(o.alert?.expirationDate ?? o.position?.expirationDate ?? ""),
+      });
+    }
+
+    for (const symbol of TRACKER_MATRIX_SYMBOLS) {
+      const rows = Array.from(bySymbol.get(symbol)?.values() ?? [])
+        .sort((a, b) => String(b.tradeDate).localeCompare(String(a.tradeDate)))
+        .slice(0, 20);
+      out[symbol] = { trades: rows, totalTrades: rows.length };
+    }
+    return out;
+  };
 
   // Legacy historical status no longer used (2-year engine disabled)
 
@@ -265,8 +301,18 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
           for (const symbol of TRACKER_MATRIX_SYMBOLS) {
             merged[symbol] = data[symbol] ?? { trades: [], totalTrades: 0 };
           }
-          setPolygonMatrix(merged);
-          if (sumTrades(merged) === 0) {
+          if (sumTrades(merged) === 0 && brokerOrders.length > 0) {
+            const brokerMatrix = buildMatrixFromBrokerOrders();
+            setPolygonMatrix(brokerMatrix);
+            if (sumTrades(brokerMatrix) === 0) {
+              setPolygonMatrixError("No tracker data found yet. Try Schwab Trades tab first, then reopen Tracker.");
+            } else {
+              setPolygonMatrixError(null);
+            }
+          } else {
+            setPolygonMatrix(merged);
+          }
+          if (sumTrades(merged) === 0 && brokerOrders.length === 0) {
             setPolygonMatrixError("No tracker data found. Reconnect Schwab, then reopen this tab to replay 3-6 months.");
           }
         }
@@ -280,9 +326,19 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             for (const symbol of TRACKER_MATRIX_SYMBOLS) {
               merged[symbol] = json?.[symbol] ?? { trades: [], totalTrades: 0 };
             }
-            setPolygonMatrix(merged);
-            if (sumTrades(merged) === 0) {
-              setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
+            if (sumTrades(merged) === 0 && brokerOrders.length > 0) {
+              const brokerMatrix = buildMatrixFromBrokerOrders();
+              setPolygonMatrix(brokerMatrix);
+              if (sumTrades(brokerMatrix) === 0) {
+                setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
+              } else {
+                setPolygonMatrixError(null);
+              }
+            } else {
+              setPolygonMatrix(merged);
+              if (sumTrades(merged) === 0) {
+                setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
+              }
             }
           } catch {
             setPolygonMatrix(null);
@@ -296,7 +352,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     return () => {
       cancelled = true;
     };
-  }, [open, tab]);
+  }, [open, tab, brokerOrders.length]);
 
   const qc = useQueryClient();
 
