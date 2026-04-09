@@ -228,8 +228,23 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       try {
         setPolygonMatrixError(null);
         setPolygonMatrixLoading(true);
-        const res = await apiRequest("GET", "/api/backtest/tracker-matrix?months=3");
-        const data = (await res.json()) as Record<string, { trades: any[]; totalTrades: number }>;
+        const readMatrix = async (url: string): Promise<Record<string, { trades: any[]; totalTrades: number }>> => {
+          const res = await apiRequest("GET", url);
+          const json = await res.json();
+          if (!json || typeof json !== "object" || Array.isArray(json)) {
+            throw new Error("Invalid matrix payload");
+          }
+          return json as Record<string, { trades: any[]; totalTrades: number }>;
+        };
+
+        const sumTrades = (m: Record<string, { trades: any[]; totalTrades: number }>): number =>
+          Object.values(m).reduce((s, r) => s + Number(r?.totalTrades ?? 0), 0);
+
+        let data = await readMatrix("/api/backtest/tracker-matrix?months=3");
+        // If 3-month simulation returns an empty grid, force DB fallback with a wider 6-month window.
+        if (sumTrades(data) === 0) {
+          data = await readMatrix("/api/backtest/tracker-matrix?months=6&source=db");
+        }
         if (!cancelled) {
           const merged: Record<string, { trades: any[]; totalTrades: number }> = {};
           for (const symbol of TRACKER_MATRIX_SYMBOLS) {
