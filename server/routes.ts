@@ -2118,9 +2118,17 @@ async function generateQualifiedTrade() {
       continue;
     }
 
-    // Live spot must still be on the breakout side (epsilon matches storage + GET /api/trades).
-    if (isCall && !(S + SCANNER_ORB_LIVE_EPS > orbHigh)) { blocked.insideOrb++; continue; }
-    if (!isCall && !(S - SCANNER_ORB_LIVE_EPS < orbLow)) { blocked.insideOrb++; continue; }
+    // Primary ORB signal is the last closed 5m breakout candle.
+    // Keep a loose live spot sanity check only to reject fully reversed moves,
+    // not tiny re-tests that were suppressing valid alerts.
+    const ORB_REVERSAL_TOL = 0.0025; // 0.25%
+    if (isCall) {
+      const reversed = S < orbHigh * (1 - ORB_REVERSAL_TOL);
+      if (reversed) { blocked.insideOrb++; continue; }
+    } else {
+      const reversed = S > orbLow * (1 + ORB_REVERSAL_TOL);
+      if (reversed) { blocked.insideOrb++; continue; }
+    }
 
     // DIRECTIONAL LOCK: if the last alert on this symbol was in the opposite direction
     // within the past 15 minutes, skip. Prevents CALL then PUT on same stock within
