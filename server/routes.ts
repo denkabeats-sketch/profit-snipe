@@ -2957,12 +2957,27 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(400).json({ message: "Invalid/expired Schwab state" });
     }
     try {
-      const tokens = await exchangeSchwabCodeForTokens(code, pending.app);
-      const map = getSchwabTokenMap(pending.app);
+      let appUsed: SchwabAppKind = pending.app;
+      let tokens: SchwabTokenSet;
+      try {
+        tokens = await exchangeSchwabCodeForTokens(code, appUsed);
+      } catch (e) {
+        const errText = String((e as Error)?.message ?? e);
+        // Production-safe fallback: if Market Data app creds are rejected,
+        // retry with paper app creds so tracker/backtest data paths still connect.
+        if (appUsed === "default" && /(invalid_client|token exchange failed|403)/i.test(errText)) {
+          tokens = await exchangeSchwabCodeForTokens(code, "paper");
+          appUsed = "paper";
+        } else {
+          throw e;
+        }
+      }
+
+      const map = getSchwabTokenMap(appUsed);
       map.set(pending.userId, tokens);
-      await saveSchwabTokensForUser(pending.userId, tokens, pending.app);
+      await saveSchwabTokensForUser(pending.userId, tokens, appUsed);
       const base = (process.env.APP_URL || "https://profitsnipe.net").replace(/\/$/, "");
-      const param = pending.app === "paper" ? "schwab_paper" : "schwab";
+      const param = appUsed === "paper" ? "schwab_paper" : "schwab";
       res.redirect(`${base}/?${param}=connected`);
     } catch (e) {
       console.error("Schwab callback error:", e);
