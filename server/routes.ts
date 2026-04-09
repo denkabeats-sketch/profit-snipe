@@ -4517,13 +4517,30 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(12, Math.max(1, Math.round(rawMonths))) : 3;
       const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
-      const cacheKey = `${months}:${fromDbOnly ? "db" : "mix"}`;
+      const cacheKey = `v2:${months}:${fromDbOnly ? "db" : "mix"}`;
       const cached = trackerMatrixCache.get(cacheKey);
       if (cached && Date.now() - cached.at < TRACKER_MATRIX_TTL_MS) {
         return res.json(cached.data);
       }
 
       const hasSchwabToken = fromDbOnly ? false : Boolean(await getAnyValidSchwabAccessToken());
+
+      const dedupeAndSortTrades = (rows: any[]): any[] => {
+        const m = new Map<string, any>();
+        for (const r of rows ?? []) {
+          const key = [
+            String(r.symbol ?? ""),
+            String(r.tradeDate ?? ""),
+            String(r.optionType ?? ""),
+            String(r.strikePrice ?? ""),
+            String(r.expirationDate ?? ""),
+          ].join("|");
+          if (!m.has(key)) m.set(key, r);
+        }
+        return Array.from(m.values()).sort((a, b) =>
+          String(b.tradeDate ?? "").localeCompare(String(a.tradeDate ?? "")),
+        );
+      };
 
       const run = async () => {
         const out: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }> = {};
@@ -4536,15 +4553,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               const sym = sanitizeSymbol(String(rawSym)) ?? String(rawSym);
               if (!fromDbOnly && hasSchwabToken) {
                 try {
-                  const sim = await getOrRunTrackerSimulation({
+                  let sim = await getOrRunTrackerSimulation({
                     symbol: sym,
                     months,
                     minTrades: 10,
                     schwabFetch: fetchSchwabJsonAnyUser,
                   });
+                  // If 3-month run is too sparse, retry with wider lookback to get analyzable sample size.
+                  if (sim.trades.length < 10) {
+                    const widerMonths = Math.min(12, Math.max(6, months * 2));
+                    if (widerMonths > months) {
+                      const simWide = await getOrRunTrackerSimulation({
+                        symbol: sym,
+                        months: widerMonths,
+                        minTrades: 10,
+                        schwabFetch: fetchSchwabJsonAnyUser,
+                      });
+                      if (simWide.trades.length > sim.trades.length) sim = simWide;
+                    }
+                  }
                   if (sim.trades.length > 0) {
-                    out[sym] = {
-                      trades: sim.trades.map((t) => ({
+                    const simRows = dedupeAndSortTrades(
+                      sim.trades.map((t) => ({
                         symbol: t.symbol,
                         tradeDate: t.tradeDate,
                         entryPrice: t.entryPrice,
@@ -4555,18 +4585,29 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                         strikePrice: t.strikePrice,
                         expirationDate: t.expirationDate,
                       })),
-                      totalTrades: sim.trades.length,
+                    );
+                    // Keep a focused 10-20 window for strategy diagnostics.
+                    const selected = simRows.slice(0, 20);
+                    out[sym] = {
+                      trades: selected,
+                      totalTrades: selected.length,
                       simulated: true,
                     };
                     simulatedSymbols++;
-                    return;
+                    if (selected.length >= 10) return;
                   }
                 } catch (e) {
                   console.warn(`tracker-matrix ${sym}:`, String(e));
                 }
               }
-              const dbTrades = await loadTrackerTradesFromDb(sym, months);
-              out[sym] = { trades: dbTrades, totalTrades: dbTrades.length };
+              // DB fallback (wider window) + merge with any sparse simulated rows.
+              const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
+              const merged = dedupeAndSortTrades([...(out[sym]?.trades ?? []), ...dbTrades]).slice(0, 20);
+              out[sym] = {
+                trades: merged,
+                totalTrades: merged.length,
+                simulated: out[sym]?.simulated ?? false,
+              };
             }),
           );
         }
@@ -4587,17 +4628,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         trackerMatrixInFlight.set(cacheKey, inFlight);
       }
       const out = await inFlight;
-      const totalTrades = Object.values(out).reduce((s, r) => s + (r.totalTrades ?? 0), 0);
-      if (!fromDbOnly && !hasSchwabToken && totalTrades === 0) {
-        return res.status(503).json({
-          message: "Schwab not connected for simulation and no DB fallback trades found for requested symbols.",
-        });
-      }
-      if (!fromDbOnly && hasSchwabToken && totalTrades === 0) {
-        return res.status(503).json({
-          message: "No simulated or DB fallback trades produced. Schwab simulation temporarily unavailable.",
-        });
-      }
       res.json(out);
     } catch (err) {
       console.error("tracker-matrix error:", err);
