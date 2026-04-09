@@ -4644,7 +4644,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         continue;
       }
     }
-    return null;
+    // Last-resort fallback: use any valid hydrated Schwab token. This prevents
+    // empty tracker simulations when session user id and token-owner id diverge.
+    return await fetchSchwabJsonAnyUser(pathAndQuery);
   };
 
   const backtestTrackerReport = async (req: Request, res: Response) => {
