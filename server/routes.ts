@@ -4756,15 +4756,23 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const MAX_SIM_MS_PER_SYMBOL = 9_000;
 
         // Always populate from DB/paper-ledger first so UI never waits on simulation.
-        for (const rawSym of TRACKER_MATRIX_SYMBOLS) {
-          const sym = sanitizeSymbol(String(rawSym)) ?? String(rawSym);
-          const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
-          const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
-          out[sym] = {
-            trades: merged,
-            totalTrades: merged.length,
-            simulated: false,
-          };
+        // Run in bounded parallel batches; sequential DB lookups across all symbols can
+        // exceed client timeout windows and make tracker appear broken.
+        const dbSymbols = TRACKER_MATRIX_SYMBOLS.map((rawSym) => sanitizeSymbol(String(rawSym)) ?? String(rawSym));
+        const DB_BATCH = 8;
+        for (let i = 0; i < dbSymbols.length; i += DB_BATCH) {
+          const slice = dbSymbols.slice(i, i + DB_BATCH);
+          await Promise.all(
+            slice.map(async (sym) => {
+              const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
+              const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
+              out[sym] = {
+                trades: merged,
+                totalTrades: merged.length,
+                simulated: false,
+              };
+            }),
+          );
         }
 
         // Optional enhancement pass: only simulate symbols still empty.
