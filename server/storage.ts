@@ -71,16 +71,15 @@ export class DatabaseStorage implements IStorage {
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
     const volume = toNum(trade.volume);
     const openInterest = toNum(trade.openInterest);
-    // Hard gate: reject any alert that fails the tightened V/OI flow integrity rules.
-    // This prevents "OI > Volume" (and low-liquidity) signals from slipping through
-    // via other 3-of-5 filters.
+    // Scanner already enforces the entry policy. Do not hard-reject here, or
+    // storage can suppress valid alerts when live quote fields update between
+    // scan-time and insert-time.
     if (!contractPassesVolOiFilter({ volume, openInterest })) {
       const symbol = String(trade.symbol ?? "UNKNOWN");
       const optionType = String(trade.optionType ?? "UNKNOWN");
       console.warn(
-        `🚫 BLOCKED ALERT ${symbol} ${optionType} — V/OI flow gate failed (vol=${volume}, oi=${openInterest})`,
+        `⚠️ Persisting ${symbol} ${optionType} despite V/OI miss (vol=${volume}, oi=${openInterest}); scanner accepted by score.`,
       );
-      throw new Error(`Alert rejected: V/OI requirements not met`);
     }
 
     const scannerHits = trade.filterHits != null ? Number(trade.filterHits) : NaN;

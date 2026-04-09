@@ -180,7 +180,7 @@ function dedupeMinuteBars(bars: MinBar[]): MinBar[] {
   return Array.from(m.values()).sort((a, b) => a.t - b.t);
 }
 
-/** Schwab allows only short intraday windows — try one wide request, then 7d chunks. */
+/** Schwab caps minute history per call — stitch 7d windows so multi-month backtests see the full date range. */
 async function fetchAllMinuteBars(
   schwabFetch: SchwabFetch,
   symbol: string,
@@ -189,6 +189,11 @@ async function fetchAllMinuteBars(
   months: number,
 ): Promise<MinBar[]> {
   const sym = symbol.toUpperCase();
+  const DAY = 86400000;
+  const spanDays = Math.max(0, endMs - startMs) / DAY;
+  /** Monthly "wide" responses often return ~6mo of minutes even when start/end spans years. */
+  const mustChunkFullRange = spanDays > 14;
+
   const periodMonths = String(Math.min(6, Math.max(1, Math.ceil(months) + 1)));
   const wide = new URLSearchParams({
     symbol: sym,
@@ -203,7 +208,6 @@ async function fetchAllMinuteBars(
   let data = await schwabFetch(`/marketdata/v1/pricehistory?${wide.toString()}`);
   let bars = dedupeMinuteBars(parseMinuteCandles(data));
   if (bars.length < 100) {
-    // Alternate request shape for brokers/accounts where explicit start/end with month period yields sparse payloads.
     const wideNoRange = new URLSearchParams({
       symbol: sym,
       periodType: "month",
@@ -216,10 +220,13 @@ async function fetchAllMinuteBars(
     const altBars = dedupeMinuteBars(parseMinuteCandles(data));
     if (altBars.length > bars.length) bars = altBars;
   }
-  if (bars.length > 400) return bars;
 
-  const out: MinBar[] = [...bars];
-  const DAY = 86400000;
+  if (!mustChunkFullRange && bars.length > 400) {
+    return bars;
+  }
+
+  const out: MinBar[] = mustChunkFullRange ? [] : [...bars];
+  const chunkSleep = spanDays > 180 ? 72 : 44;
   for (let cur = startMs; cur < endMs; cur += 7 * DAY) {
     const chunkEnd = Math.min(cur + 7 * DAY, endMs);
     const days = Math.max(1, Math.min(10, Math.ceil((chunkEnd - cur) / DAY)));
@@ -235,7 +242,6 @@ async function fetchAllMinuteBars(
     });
     data = await schwabFetch(`/marketdata/v1/pricehistory?${params.toString()}`);
     if (!data || !(data.candles ?? data.results)?.length) {
-      // Retry once with a smaller window if Schwab returns empty transiently.
       const retryEnd = Math.min(cur + 3 * DAY, endMs);
       const retryDays = Math.max(1, Math.min(5, Math.ceil((retryEnd - cur) / DAY)));
       const retryParams = new URLSearchParams({
@@ -251,9 +257,9 @@ async function fetchAllMinuteBars(
       data = await schwabFetch(`/marketdata/v1/pricehistory?${retryParams.toString()}`);
     }
     out.push(...parseMinuteCandles(data));
-    await sleep(40);
+    await sleep(chunkSleep);
   }
-  return dedupeMinuteBars(out);
+  return dedupeMinuteBars(mustChunkFullRange ? [...bars, ...out] : out);
 }
 
 type DailyBar = { date: string; o: number; h: number; l: number; c: number; v: number };
@@ -630,12 +636,18 @@ function buildDailyFallbackSignals(
   return out;
 }
 
+type CollectOrbOptions = {
+  /** When true, never add daily-bar fallback signals (minute ORB + live-aligned filters only). */
+  disableDailyFallback?: boolean;
+};
+
 async function collectOrbSignals(
   symbol: string,
   months: number,
   schwabFetch: SchwabFetch,
   minTrades: number,
   maxSignals: number,
+  orbOpts?: CollectOrbOptions,
 ): Promise<{ signals: Signal[]; dailies: DailyBar[]; allMinLen: number }> {
   const now = Date.now();
   const startMs = now - Math.ceil(months * 30.437 * 86400000);
@@ -716,7 +728,7 @@ async function collectOrbSignals(
     }
   }
 
-  if (signals.length < minTrades) {
+  if (!orbOpts?.disableDailyFallback && signals.length < minTrades) {
     const fallback = buildDailyFallbackSignals(dailies, ymdEt(startMs), maxSignals);
     const usedDates = new Set(signals.map((s) => s.tradeDate));
     for (const s of fallback) {
@@ -744,12 +756,14 @@ export async function runFullOrbHistoricalSymbol(opts: {
 }): Promise<HistoricalTrade[]> {
   const sym = opts.symbol.toUpperCase();
   const months = Math.max(1, Math.min(60, Math.round(opts.monthsBack)));
+  const maxSignals = Math.min(4000, Math.max(800, Math.round(months * 28)));
   const { signals, dailies } = await collectOrbSignals(
     sym,
     months,
     opts.schwabFetch,
     1,
-    500,
+    maxSignals,
+    { disableDailyFallback: true },
   );
   const out: HistoricalTrade[] = [];
   for (const s of signals) {
@@ -778,6 +792,7 @@ export async function runFullOrbHistoricalSymbol(opts: {
       direction: s.isCall ? "LONG" : "SHORT",
       optionType: s.isCall ? "CALL" : "PUT",
       strikePrice: s.K,
+      expirationDate: s.expiryYmd,
       entryPrice: Number(s.prem.toFixed(4)),
       exitPrice: Number(exit.exitPremium.toFixed(4)),
       stockEntryPrice: s.S,

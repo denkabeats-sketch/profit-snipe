@@ -497,16 +497,74 @@ async function getAnyValidSchwabAccessToken(): Promise<string | null> {
 }
 
 async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null> {
-  const token = await getAnyValidSchwabAccessToken();
-  if (!token) return null;
+  await ensureRuntimeStateTable();
   const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
-  try {
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    if (!resp.ok) return null;
-    return await resp.json();
-  } catch {
-    return null;
+  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
+  if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
+
+  const candidates: Array<{ userId: number; appKind: SchwabAppKind; tok: SchwabTokenSet }> = [];
+  for (const [userId, tok] of schwabTokensByUserId.entries()) {
+    candidates.push({ userId, appKind: "default", tok });
   }
+  for (const [userId, tok] of schwabPaperTokensByUserId.entries()) {
+    candidates.push({ userId, appKind: "paper", tok });
+  }
+
+  // Prefer default/live app tokens first for market-data calls; paper as fallback.
+  candidates.sort((a, b) => (a.appKind === b.appKind ? 0 : a.appKind === "default" ? -1 : 1));
+
+  let attempts = 0;
+  let oks = 0;
+  const isDebugPath =
+    pathAndQuery.includes("/marketdata/v1/quotes") ||
+    pathAndQuery.includes("/marketdata/v1/chains") ||
+    pathAndQuery.includes("/marketdata/v1/pricehistory");
+  for (const c of candidates) {
+    attempts++;
+    try {
+      let active = c.tok;
+      if (Date.now() >= active.expiresAt - 30_000) {
+        active = await refreshSchwabTokensTopLevel(active, c.appKind);
+        getSchwabTokenMap(c.appKind).set(c.userId, active);
+        await saveSchwabTokensForUser(c.userId, active, c.appKind);
+      }
+      let resp = await fetch(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
+      if (resp.status === 401) {
+        const refreshed = await refreshSchwabTokensTopLevel(active, c.appKind);
+        getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
+        await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
+        resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+      }
+      const text = await resp.text();
+      if (isDebugPath) {
+        schwabDebugSamples.push({
+          at: new Date().toISOString(),
+          path: pathAndQuery,
+          status: resp.status,
+          ok: resp.ok,
+          bodyPreview: text.slice(0, 500),
+        });
+        if (schwabDebugSamples.length > 120) schwabDebugSamples.splice(0, schwabDebugSamples.length - 120);
+      }
+      if (!resp.ok) continue;
+      let json: any = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
+      }
+      if (json != null) {
+        oks++;
+        return json;
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (isDebugPath) {
+    console.warn(`⚠️ Schwab fetch empty for ${pathAndQuery} (candidates=${candidates.length}, attempts=${attempts}, ok=${oks})`);
+  }
+  return null;
 }
 
 function getSchwabOAuthEnv(app: SchwabAppKind): SchwabOAuthEnv {
@@ -909,6 +967,13 @@ const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 // In-memory only: return fresh Polygon quotes, never reboot-stale disk values.
 let livePrices: Record<string, number> = {};
 let livePriceUpdatedAt: Record<string, number> = {};
+const schwabDebugSamples: Array<{
+  at: string;
+  path: string;
+  status: number;
+  ok: boolean;
+  bodyPreview: string;
+}> = [];
 
 let lastPriceFetch = 0;
 // ~15s so scanner + dashboard see fresh spots without hammering Polygon (full refresh ~5s).
@@ -918,14 +983,22 @@ let isFetchingPrices = false;
 
 // Schwab-only stock snapshot path.
 async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
-  const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(symbol)}`);
+  const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(symbol)}&fields=quote`);
   if (!js || typeof js !== "object") return null;
   const node = (js[symbol] ?? js[String(symbol).toUpperCase()] ?? Object.values(js)[0]) as any;
   if (!node || typeof node !== "object") return null;
   const q = node.quote ?? node.regular ?? node.extended ?? node;
   const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bestBidPrice);
   const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.bestAskPrice);
-  const last = toQuoteNum(q.lastPrice ?? q.last ?? q.mark ?? q.markPrice ?? q.closePrice);
+  const last = toQuoteNum(
+    q.lastPrice ??
+    q.last ??
+    q.mark ??
+    q.markPrice ??
+    q.regularMarketLastPrice ??
+    q.regularMarketTradePrice ??
+    q.closePrice,
+  );
   const mid =
     Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
       ? (bid + ask) / 2
@@ -935,6 +1008,42 @@ async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
   if (Number.isFinite(bid) && bid > 0) return bid;
   if (Number.isFinite(ask) && ask > 0) return ask;
   return null;
+}
+
+function priceFromSchwabQuoteNode(node: any): number | null {
+  if (!node || typeof node !== "object") return null;
+  const q = node.quote ?? node.regular ?? node.extended ?? node;
+  const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bestBidPrice);
+  const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.bestAskPrice);
+  const last = toQuoteNum(
+    q.lastPrice ??
+    q.last ??
+    q.mark ??
+    q.markPrice ??
+    q.regularMarketLastPrice ??
+    q.regularMarketTradePrice ??
+    q.closePrice,
+  );
+  const mid = Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0 ? (bid + ask) / 2 : NaN;
+  if (Number.isFinite(mid) && mid > 0) return mid;
+  if (Number.isFinite(last) && last > 0) return last;
+  if (Number.isFinite(bid) && bid > 0) return bid;
+  if (Number.isFinite(ask) && ask > 0) return ask;
+  return null;
+}
+
+async function fetchLivePricesBatch(symbols: string[]): Promise<Record<string, number>> {
+  if (!symbols.length) return {};
+  const joined = symbols.map((s) => s.toUpperCase()).join(",");
+  const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(joined)}&fields=quote`);
+  if (!js || typeof js !== "object") return {};
+  const out: Record<string, number> = {};
+  for (const sym of symbols) {
+    const node = (js[sym] ?? js[sym.toUpperCase()] ?? null) as any;
+    const px = priceFromSchwabQuoteNode(node);
+    if (px && Number.isFinite(px) && px > 0) out[sym] = px;
+  }
+  return out;
 }
 
 async function fetchLivePrices(): Promise<Record<string, number>> {
@@ -958,21 +1067,27 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
 
   try {
     let schwabHits = 0;
-    for (const sym of SYMBOLS) {
-      try {
-        // Schwab-only stock snapshot price
-        const price = await fetchPriceForSymbol(sym);
-        if (price) { schwabHits++; }
+    const batched = await fetchLivePricesBatch(SYMBOLS);
+    for (const [sym, px] of Object.entries(batched)) {
+      livePrices[sym] = px;
+      livePriceUpdatedAt[sym] = now;
+      schwabHits++;
+      console.log(`  ${sym}: $${px.toFixed(2)}`);
+    }
 
-        if (price) {
-          livePrices[sym] = price;
-          livePriceUpdatedAt[sym] = now;
-          console.log(`  ${sym}: $${price.toFixed(2)}`);
-        }
+    // Fallback fetch for any symbols missing from batch payload.
+    const missing = SYMBOLS.filter((s) => !(s in batched));
+    for (const sym of missing) {
+      try {
+        const price = await fetchPriceForSymbol(sym);
+        if (!price) continue;
+        livePrices[sym] = price;
+        livePriceUpdatedAt[sym] = now;
+        schwabHits++;
       } catch {
         // Keep last successful live value for this symbol.
       }
-      await sleep(250); // 250 ms spacing
+      await sleep(120);
     }
     const liveHits = schwabHits;
     console.log(`  ✓ Schwab: ${schwabHits}, SymbolsWithPrices: ${liveHits}`);
@@ -1339,13 +1454,10 @@ function extractGammaFromSchwabQuoteNode(node: any): number | null {
 async function fetchSchwabOptionGammaFromQuotes(occTicker: string): Promise<number | null> {
   const schwabSymbol = occToSchwabOptionSymbol(occTicker);
   if (!schwabSymbol) return null;
-  const token = await getAnyValidSchwabAccessToken();
-  if (!token) return null;
-  const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`;
+  const path = `/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}&fields=quote`;
   try {
-    const resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${token}` } });
-    if (!resp.ok) return null;
-    const json = await resp.json() as any;
+    const json = (await fetchSchwabJsonAnyUser(path)) as any;
+    if (!json) return null;
     const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
     return extractGammaFromSchwabQuoteNode(entry);
   } catch {
@@ -2605,6 +2717,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (!req.path.startsWith("/api")) return next();
     if (req.path.startsWith("/api/auth")) return next();
     if (req.path === "/api/stripe/webhook") return next();
+    if (process.env.NODE_ENV === "development" && req.path.startsWith("/api/debug/")) return next();
     if (req.isAuthenticated?.()) return next();
     res.status(401).json({ message: "Please log in" });
   });
@@ -3367,7 +3480,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const [p] = await Promise.all([
         fetchLivePrices(),
         fetchVix(),
-        buildContractCache(),
       ]);
       prices = p;
 
@@ -3391,6 +3503,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         updateRealPriceState().then(() =>
           console.log(`📐 ORB initialized from real bars for ${SYMBOLS.length} symbols (${Math.round(minsElapsed)} min into session)`));
       }
+      // Delay heavyweight options contract cache warmup so live scanner/ORB data
+      // gets first priority and avoids startup market-data throttling.
+      setTimeout(() => {
+        void buildContractCache().catch((e) =>
+          console.warn("Contract cache warmup failed:", String(e)),
+        );
+      }, 90_000);
     } catch (err) {
       console.error("Startup price init error:", err);
     }
@@ -4222,7 +4341,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.status(503).json({ message: "Schwab market data not connected. Reconnect Schwab and try again." });
       }
       startBacktestJob(months, (p) => fetchSchwabJsonForUser(userId, p));
-      res.json({ status: "started", symbolsTotal: backtestJob.symbolsTotal, estimatedMinutes: 1 });
+      res.json({ status: "started", symbolsTotal: backtestJob.symbolsTotal, estimatedMinutes: Math.min(45, 8 + Math.ceil(months / 3)) });
     } catch (err) {
       console.error("Historical backtest error:", err);
       res.status(500).json({ message: "Historical backtest failed" });
@@ -4263,6 +4382,83 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       });
     } catch (err) {
       res.status(500).json({ ok: false, message: "scanner health failed", error: String(err) });
+    }
+  });
+
+  app.get("/api/debug/system-proof", async (_req, res) => {
+    if (process.env.NODE_ENV !== "development") {
+      return res.status(403).json({ message: "Debug endpoint is development-only" });
+    }
+    try {
+      const latestTrades = await storage.getLatestTrades(10);
+      const latestPositions = await db
+        .select()
+        .from(backtestPositions)
+        .orderBy(desc(backtestPositions.entryTime))
+        .limit(10);
+      const orbSample = SYMBOLS.slice(0, 8).map((symbol) => {
+        const current = livePrices[symbol] ?? null;
+        const orbHigh = lockedOrbHigh[symbol] ?? null;
+        const orbLow = lockedOrbLow[symbol] ?? null;
+        const status =
+          current == null || orbHigh == null || orbLow == null
+            ? "UNKNOWN"
+            : current > orbHigh
+              ? "ABOVE"
+              : current < orbLow
+                ? "BELOW"
+                : "INSIDE";
+        return { symbol, current, orbHigh, orbLow, status };
+      });
+      const optionsFlowAgeMs = Date.now() - (optionsFlowCache.ts || 0);
+      const optionsFlowSample = Object.entries(optionsFlowCache.data)
+        .slice(0, 8)
+        .map(([symbol, row]) => ({
+          symbol,
+          callVol: row.callVol,
+          putVol: row.putVol,
+          largeCallCount: row.largeCallCount,
+          largePutCount: row.largePutCount,
+        }));
+      const flowTapeSample = largeFlowTapeCache.data.slice(0, 8);
+      const trackerSymbols = ["SPY", "QQQ", "NVDA"];
+      const trackerSample: Record<string, { totalTrades: number; trades: any[]; source: string }> = {};
+      for (const sym of trackerSymbols) {
+        try {
+          const sim = await getOrRunTrackerSimulation({
+            symbol: sym,
+            months: 3,
+            minTrades: 5,
+            schwabFetch: fetchSchwabJsonAnyUser,
+          });
+          const todayYmd = todayET();
+          const rows = sim.trades.filter((t) => String(t.tradeDate ?? "") < todayYmd).slice(0, 5);
+          trackerSample[sym] = {
+            totalTrades: rows.length,
+            trades: rows,
+            source: sim.source,
+          };
+        } catch (e) {
+          trackerSample[sym] = { totalTrades: 0, trades: [], source: `error:${String(e)}` };
+        }
+      }
+      return res.json({
+        phase1_raw_samples: schwabDebugSamples.slice(-12),
+        phase2_pipeline: {
+          parsed_live_prices_count: Object.keys(livePrices).length,
+          parsed_live_prices_sample: Object.entries(livePrices).slice(0, 8).map(([symbol, price]) => ({ symbol, price })),
+          cached_options_flow_age_ms: optionsFlowAgeMs,
+          cached_options_flow_sample: optionsFlowSample,
+          cached_flow_tape_sample: flowTapeSample,
+          ui_orb_payload_sample: orbSample,
+          ui_trades_payload_sample: latestTrades,
+          stored_backtest_positions_sample: latestPositions,
+          ui_backtest_tracker_payload_sample: trackerSample,
+          scanner_diagnostics: scannerDiagnostics,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ message: "debug proof failed", error: String(err) });
     }
   });
 
@@ -5283,29 +5479,33 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // ── Auto-run historical backtest ─────────────────────────────────────────────
-  // Fires 45 seconds after startup so prices are already loaded, then re-runs
-  // every 24 hours so the report always reflects fresh market data.
-  setTimeout(() => {
-    if (backtestJob.status === "idle") {
-      console.log("🤖 Auto-starting 24-month historical backtest (Schwab data)...");
-      startBacktestJob(24, fetchSchwabJsonAnyUser);
-    }
-  }, 45_000);
-
-  const scheduleDailyBacktest = () => {
-    const now  = new Date();
-    const next = new Date();
-    next.setHours(6, 5, 0, 0); // 6:05 AM ET daily
-    if (next <= now) next.setDate(next.getDate() + 1);
-    const msUntil = next.getTime() - now.getTime();
+  // Keep backtest isolated from live scanner by default.
+  // Enable auto-runs only when explicitly requested.
+  const enableAutoBacktest = String(process.env.ENABLE_AUTO_BACKTEST ?? "").toLowerCase() === "true";
+  if (enableAutoBacktest) {
     setTimeout(() => {
-      console.log("🔄 Daily 6 AM backtest refresh starting...");
-      if (backtestJob.status !== "running") startBacktestJob(24, fetchSchwabJsonAnyUser);
-      scheduleDailyBacktest();
-    }, msUntil);
-  };
-  scheduleDailyBacktest();
+      if (backtestJob.status === "idle") {
+        console.log("🤖 Auto-starting 24-month historical backtest (Schwab data)...");
+        startBacktestJob(24, fetchSchwabJsonAnyUser);
+      }
+    }, 45_000);
+
+    const scheduleDailyBacktest = () => {
+      const now  = new Date();
+      const next = new Date();
+      next.setHours(6, 5, 0, 0); // 6:05 AM ET daily
+      if (next <= now) next.setDate(next.getDate() + 1);
+      const msUntil = next.getTime() - now.getTime();
+      setTimeout(() => {
+        console.log("🔄 Daily 6 AM backtest refresh starting...");
+        if (backtestJob.status !== "running") startBacktestJob(24, fetchSchwabJsonAnyUser);
+        scheduleDailyBacktest();
+      }, msUntil);
+    };
+    scheduleDailyBacktest();
+  } else {
+    console.log("ℹ️ Auto historical backtest disabled (set ENABLE_AUTO_BACKTEST=true to enable).");
+  }
 
   return httpServer;
 }

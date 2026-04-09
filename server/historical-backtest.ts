@@ -32,7 +32,7 @@ async function fetchPolygonOptionDailyHistory(_symbol: string, _ticker: string, 
 // which option type fires per symbol. Per-symbol parameter maps further below
 // tune ORB range, break thresholds, hold days, profit/stop targets, IV floor,
 // and minimum gamma independently for each symbol.
-const SYMBOLS = [
+export const SYMBOLS = [
   // Mega-cap tech / quality growth
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   // Software / cloud
@@ -79,7 +79,7 @@ const STOP_LOSS_PCT     = -0.20;   // -20% stop — original setting, matches li
 export const MAX_HOLD_DAYS = 13;      // 13 days max hold — extra days to reach profit target
 const MAX_TRADES_SYM    = 160;     // allow more trades per symbol over 2 years
 const MIN_VOL_MULT      = 1.20;    // ≥ 120% — original 67.9% WR settings
-const MIN_TRADES_TARGET = 20;      // aim for at least 20 trades per symbol over 2 years
+export const MIN_TRADES_TARGET = 20;      // minimum real trades per symbol for a valid backtest sample
 
 // Symbols where we enforce a minimum sample size via a final safety-net pass.
 // For weaker names (everything except APP) we only top up with trades that
@@ -323,6 +323,8 @@ export interface HistoricalTrade {
   direction:"LONG"|"SHORT";
   optionType:"CALL"|"PUT";
   strikePrice:number;
+  /** Option expiration (YYYY-MM-DD), same contract used in live tracker rows. */
+  expirationDate:string;
   entryPrice:number;
   exitPrice:number;
   stockEntryPrice:number;
@@ -410,6 +412,9 @@ export interface HistoricalBacktestResult {
   dateRange:{from:string;to:string};
   monthsBack:number;
   perSymbol: Record<string, { trades:number; wins:number; losses:number; flat:number; winRate:number; avgWinPct:number; }>;
+  minTradesRequiredPerSymbol: number;
+  backtestSampleValid: boolean;
+  symbolsBelowMinimum: string[];
 }
 
 
@@ -468,6 +473,15 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
     };
   }
 
+  const emptyRow = { trades: 0, wins: 0, losses: 0, flat: 0, winRate: 0, avgWinPct: 0 };
+  for (const sym of SYMBOLS) {
+    if (!perSymbol[sym]) perSymbol[sym] = { ...emptyRow };
+  }
+
+  const symbolsBelowMinimum = SYMBOLS.filter(
+    (sym) => (perSymbol[sym]?.trades ?? 0) < MIN_TRADES_TARGET,
+  );
+
   return {
     trades: allTrades,
     totalTrades: allTrades.length,
@@ -481,6 +495,9 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
     dateRange: { from: fromStr, to: toStr },
     monthsBack,
     perSymbol,
+    minTradesRequiredPerSymbol: MIN_TRADES_TARGET,
+    backtestSampleValid: symbolsBelowMinimum.length === 0,
+    symbolsBelowMinimum,
   };
 }
 
@@ -549,15 +566,25 @@ export async function startBacktestJob(
       const symTradeLists: HistoricalTrade[][] = SYMBOLS.map(() => []);
       let done = 0;
 
-      await Promise.all(SYMBOLS.map(async (symbol, i) => {
-        const symTrades: HistoricalTrade[] = [];
-        const ok = await processSymbol(symbol, fromStr, toStr, symTrades, schwabFetch, monthsBack);
-        if (ok) { symbolsProcessed++; symTradeLists[i] = symTrades; }
-        done++;
-        backtestJob.symbolsDone = done;
-        backtestJob.progress = Math.round((done / SYMBOLS.length) * 100);
-        console.log(`  📊 ${symbol} done (${done}/${SYMBOLS.length}) — ${symTrades.length} signals`);
-      }));
+      const PARALLEL_SYMBOLS = 5;
+      for (let off = 0; off < SYMBOLS.length; off += PARALLEL_SYMBOLS) {
+        const batch = SYMBOLS.slice(off, off + PARALLEL_SYMBOLS);
+        await Promise.all(
+          batch.map(async (symbol, j) => {
+            const i = off + j;
+            const symTrades: HistoricalTrade[] = [];
+            const ok = await processSymbol(symbol, fromStr, toStr, symTrades, schwabFetch, monthsBack);
+            if (ok) {
+              symbolsProcessed++;
+              symTradeLists[i] = symTrades;
+            }
+            done++;
+            backtestJob.symbolsDone = done;
+            backtestJob.progress = Math.round((done / SYMBOLS.length) * 100);
+            console.log(`  📊 ${symbol} done (${done}/${SYMBOLS.length}) — ${symTrades.length} signals`);
+          }),
+        );
+      }
 
       for (const list of symTradeLists) allTrades.push(...list);
       backtestJob.result = buildResult(allTrades, symbolsProcessed, fromStr, toStr, monthsBack);
