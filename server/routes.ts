@@ -4521,17 +4521,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       candidates.push({ userId, appKind: "default" }, { userId, appKind: "paper" });
     }
 
-    // Fallback for sessions where req.user is absent: try any hydrated Schwab account
-    // so tracker simulations still work in local/dev and readonly dashboard views.
-    if (candidates.length === 0) {
-      await hydrateSchwabTokenMapFromState("default");
-      await hydrateSchwabTokenMapFromState("paper");
-      for (const [uid] of schwabTokensByUserId.entries()) {
-        candidates.push({ userId: uid, appKind: "default" });
-      }
-      for (const [uid] of schwabPaperTokensByUserId.entries()) {
-        candidates.push({ userId: uid, appKind: "paper" });
-      }
+    // Always include hydrated global fallback candidates. This prevents "connected
+    // but zero tracker data" when session user id and token owner diverge.
+    await hydrateSchwabTokenMapFromState("default");
+    await hydrateSchwabTokenMapFromState("paper");
+    for (const [uid] of schwabTokensByUserId.entries()) {
+      candidates.push({ userId: uid, appKind: "default" });
+    }
+    for (const [uid] of schwabPaperTokensByUserId.entries()) {
+      candidates.push({ userId: uid, appKind: "paper" });
     }
 
     const seen = new Set<string>();
