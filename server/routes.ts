@@ -4456,6 +4456,94 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }, 20_000);
 
   // 3-month symbol report: Schwab simulation first, then DB positions / alerts.
+  async function loadTrackerTradesFromPaperOrders(sym: string, months: number) {
+    const cutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
+    const orders = await db
+      .select()
+      .from(brokerPaperOrders)
+      .where(and(
+        eq(brokerPaperOrders.symbol, sym),
+        gte(brokerPaperOrders.createdAt, cutoff),
+      ))
+      .orderBy(desc(brokerPaperOrders.createdAt), desc(brokerPaperOrders.id))
+      .limit(500);
+
+    if (orders.length === 0) return [] as any[];
+
+    const orderByAlert = new Map<number, (typeof orders)[number]>();
+    for (const o of orders) {
+      const aid = Number((o as any).sourceAlertId ?? 0);
+      if (!Number.isFinite(aid) || aid <= 0) continue;
+      if (!orderByAlert.has(aid)) orderByAlert.set(aid, o);
+    }
+    const alertIds = Array.from(orderByAlert.keys());
+    if (alertIds.length === 0) return [] as any[];
+
+    const alerts = await db.select({
+      id: optionTrades.id,
+      symbol: optionTrades.symbol,
+      optionType: optionTrades.optionType,
+      strikePrice: optionTrades.strikePrice,
+      expirationDate: optionTrades.expirationDate,
+      premium: optionTrades.premium,
+    }).from(optionTrades).where(inArray(optionTrades.id, alertIds));
+
+    const positions = await db.select({
+      alertId: backtestPositions.alertId,
+      status: backtestPositions.status,
+      pnlPct: backtestPositions.pnlPct,
+      exitReason: backtestPositions.exitReason,
+      exitPrice: backtestPositions.exitPrice,
+      currentPrice: backtestPositions.currentPrice,
+      optionType: backtestPositions.optionType,
+      strikePrice: backtestPositions.strikePrice,
+      expirationDate: backtestPositions.expirationDate,
+      entryTime: backtestPositions.entryTime,
+    }).from(backtestPositions).where(inArray(backtestPositions.alertId, alertIds));
+
+    const alertById = new Map(alerts.map((a) => [Number(a.id), a]));
+    const posByAlertId = new Map<number, (typeof positions)[number]>();
+    for (const p of positions) {
+      const aid = Number((p as any).alertId ?? 0);
+      if (!Number.isFinite(aid) || aid <= 0) continue;
+      const prev = posByAlertId.get(aid);
+      if (!prev || new Date(String((p as any).entryTime ?? 0)).getTime() > new Date(String((prev as any).entryTime ?? 0)).getTime()) {
+        posByAlertId.set(aid, p);
+      }
+    }
+
+    const toYmdEt = (t: Date | string | null | undefined) => {
+      const d = t ? new Date(String(t)) : new Date();
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(d).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
+    };
+
+    const out: any[] = [];
+    for (const [aid, o] of orderByAlert.entries()) {
+      const a = alertById.get(aid);
+      const p = posByAlertId.get(aid);
+      const entry = Number((o as any).fillPrice ?? a?.premium ?? 0);
+      const isClosed = String((p as any)?.status ?? "").toUpperCase() === "CLOSED";
+      const exit = isClosed ? Number((p as any)?.exitPrice ?? (p as any)?.currentPrice ?? entry) : null;
+      out.push({
+        symbol: sym,
+        tradeDate: toYmdEt((o as any).createdAt),
+        entryPrice: entry,
+        exitPrice: exit,
+        pnlPct: Number((p as any)?.pnlPct ?? 0),
+        exitReason: isClosed ? String((p as any)?.exitReason ?? "CLOSED") : "OPEN",
+        optionType: String((a as any)?.optionType ?? (p as any)?.optionType ?? "CALL"),
+        strikePrice: (a as any)?.strikePrice != null ? Number((a as any).strikePrice) : ((p as any)?.strikePrice != null ? Number((p as any).strikePrice) : null),
+        expirationDate: String((a as any)?.expirationDate ?? (p as any)?.expirationDate ?? ""),
+      });
+    }
+    return out.sort((x, y) => String(y.tradeDate).localeCompare(String(x.tradeDate)));
+  }
+
   async function loadTrackerTradesFromDb(sym: string, months: number) {
     const cutoffYmd = etDateMonthsAgo(months);
     const optionAlertsCutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
@@ -4508,6 +4596,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         strikePrice: a.strikePrice != null ? Number(a.strikePrice) : null,
         expirationDate: a.expirationDate,
       }));
+    }
+    if (trades.length === 0) {
+      trades = await loadTrackerTradesFromPaperOrders(sym, months);
     }
     return trades;
   }
