@@ -202,6 +202,20 @@ async function fetchAllMinuteBars(
   });
   let data = await schwabFetch(`/marketdata/v1/pricehistory?${wide.toString()}`);
   let bars = dedupeMinuteBars(parseMinuteCandles(data));
+  if (bars.length < 100) {
+    // Alternate request shape for brokers/accounts where explicit start/end with month period yields sparse payloads.
+    const wideNoRange = new URLSearchParams({
+      symbol: sym,
+      periodType: "month",
+      period: periodMonths,
+      frequencyType: "minute",
+      frequency: "1",
+      needExtendedHoursData: "false",
+    });
+    data = await schwabFetch(`/marketdata/v1/pricehistory?${wideNoRange.toString()}`);
+    const altBars = dedupeMinuteBars(parseMinuteCandles(data));
+    if (altBars.length > bars.length) bars = altBars;
+  }
   if (bars.length > 400) return bars;
 
   const out: MinBar[] = [...bars];
@@ -220,6 +234,22 @@ async function fetchAllMinuteBars(
       endDate: String(chunkEnd),
     });
     data = await schwabFetch(`/marketdata/v1/pricehistory?${params.toString()}`);
+    if (!data || !(data.candles ?? data.results)?.length) {
+      // Retry once with a smaller window if Schwab returns empty transiently.
+      const retryEnd = Math.min(cur + 3 * DAY, endMs);
+      const retryDays = Math.max(1, Math.min(5, Math.ceil((retryEnd - cur) / DAY)));
+      const retryParams = new URLSearchParams({
+        symbol: sym,
+        periodType: "day",
+        period: String(retryDays),
+        frequencyType: "minute",
+        frequency: "1",
+        needExtendedHoursData: "false",
+        startDate: String(cur),
+        endDate: String(retryEnd),
+      });
+      data = await schwabFetch(`/marketdata/v1/pricehistory?${retryParams.toString()}`);
+    }
     out.push(...parseMinuteCandles(data));
     await sleep(40);
   }
@@ -233,6 +263,7 @@ async function fetchDailyBars(
   symbol: string,
   startMs: number,
   endMs: number,
+  monthsHint = 6,
 ): Promise<DailyBar[]> {
   const params = new URLSearchParams({
     symbol: symbol.toUpperCase(),
@@ -244,10 +275,10 @@ async function fetchDailyBars(
     startDate: String(startMs),
     endDate: String(endMs),
   });
-  const data = await schwabFetch(`/marketdata/v1/pricehistory?${params.toString()}`);
-  const candles = (data?.candles ?? data?.results) as any[] | undefined;
-  if (!candles?.length) return [];
-  return candles
+  const toDaily = (payload: any): DailyBar[] => {
+    const candles = (payload?.candles ?? payload?.results) as any[] | undefined;
+    if (!candles?.length) return [];
+    return candles
     .map((r) => {
       const t = normalizeSchwabCandleTimeMs(Number(r.datetime ?? r.t ?? 0));
       return {
@@ -260,6 +291,51 @@ async function fetchDailyBars(
       };
     })
     .filter((b) => /^\d{4}-\d{2}-\d{2}$/.test(b.date) && Number.isFinite(b.c));
+  };
+
+  let data = await schwabFetch(`/marketdata/v1/pricehistory?${params.toString()}`);
+  let out = toDaily(data);
+  if (out.length > 20) return out;
+
+  // Alternate daily request shape.
+  const altParams = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    periodType: "month",
+    period: String(Math.min(12, Math.max(3, Math.ceil(monthsHint) + 2))),
+    frequencyType: "daily",
+    frequency: "1",
+    needExtendedHoursData: "false",
+    startDate: String(startMs),
+    endDate: String(endMs),
+  });
+  data = await schwabFetch(`/marketdata/v1/pricehistory?${altParams.toString()}`);
+  const alt = toDaily(data);
+  if (alt.length > out.length) out = alt;
+
+  if (out.length > 20) return out;
+
+  // Chunk fallback for accounts/endpoints that throttle broader daily pulls.
+  const DAY = 86400000;
+  const chunked: DailyBar[] = [...out];
+  for (let cur = startMs; cur < endMs; cur += 60 * DAY) {
+    const chunkEnd = Math.min(cur + 60 * DAY, endMs);
+    const chunkParams = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      periodType: "day",
+      period: "10",
+      frequencyType: "daily",
+      frequency: "1",
+      needExtendedHoursData: "false",
+      startDate: String(cur),
+      endDate: String(chunkEnd),
+    });
+    const chunkData = await schwabFetch(`/marketdata/v1/pricehistory?${chunkParams.toString()}`);
+    chunked.push(...toDaily(chunkData));
+    await sleep(35);
+  }
+  const byDate = new Map<string, DailyBar>();
+  for (const r of chunked) byDate.set(r.date, r);
+  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
 }
 
 function buildOptionSeries(
@@ -576,7 +652,7 @@ async function collectOrbSignals(
     equityVolDay[y] = (equityVolDay[y] ?? 0) + (m.v || 0);
   }
 
-  const dailies = await fetchDailyRangeSorted(schwabFetch, symbol, dailyStart, now);
+  const dailies = await fetchDailyRangeSorted(schwabFetch, symbol, dailyStart, now, months);
 
   const avgVol20ByDate: Record<string, number> = {};
   for (let i = 0; i < dailies.length; i++) {
@@ -784,8 +860,9 @@ async function fetchDailyRangeSorted(
   symbol: string,
   startMs: number,
   endMs: number,
+  monthsHint = 6,
 ): Promise<DailyBar[]> {
-  const raw = await fetchDailyBars(schwabFetch, symbol, startMs, endMs);
+  const raw = await fetchDailyBars(schwabFetch, symbol, startMs, endMs, monthsHint);
   return [...raw].sort((a, b) => a.date.localeCompare(b.date));
 }
 
