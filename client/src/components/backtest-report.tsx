@@ -225,20 +225,30 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     if (!open || tab !== "tracker") return;
     let cancelled = false;
     (async () => {
+      const withTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`timeout_${ms}ms`)), ms);
+        });
+        try {
+          return await Promise.race([promise, timeout]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      const sumTrades = (m: Record<string, { trades: any[]; totalTrades: number }>): number =>
+        Object.values(m).reduce((s, r) => s + Number(r?.totalTrades ?? 0), 0);
       try {
         setPolygonMatrixError(null);
         setPolygonMatrixLoading(true);
         const readMatrix = async (url: string): Promise<Record<string, { trades: any[]; totalTrades: number }>> => {
-          const res = await apiRequest("GET", url);
+          const res = await withTimeout(apiRequest("GET", url), 25_000);
           const json = await res.json();
           if (!json || typeof json !== "object" || Array.isArray(json)) {
             throw new Error("Invalid matrix payload");
           }
           return json as Record<string, { trades: any[]; totalTrades: number }>;
         };
-
-        const sumTrades = (m: Record<string, { trades: any[]; totalTrades: number }>): number =>
-          Object.values(m).reduce((s, r) => s + Number(r?.totalTrades ?? 0), 0);
 
         let data = await readMatrix("/api/backtest/tracker-matrix?months=3");
         // Retry path:
@@ -262,8 +272,22 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         }
       } catch (e: any) {
         if (!cancelled) {
-          setPolygonMatrix(null);
-          setPolygonMatrixError("3-month backtest (all symbols) failed – see server logs.");
+          try {
+            // Last-chance fast fallback so we never leave the user on a spinner.
+            const res = await withTimeout(apiRequest("GET", "/api/backtest/tracker-matrix?months=6&source=db"), 15_000);
+            const json = await res.json();
+            const merged: Record<string, { trades: any[]; totalTrades: number }> = {};
+            for (const symbol of TRACKER_MATRIX_SYMBOLS) {
+              merged[symbol] = json?.[symbol] ?? { trades: [], totalTrades: 0 };
+            }
+            setPolygonMatrix(merged);
+            if (sumTrades(merged) === 0) {
+              setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
+            }
+          } catch {
+            setPolygonMatrix(null);
+            setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
+          }
         }
       } finally {
         if (!cancelled) setPolygonMatrixLoading(false);
