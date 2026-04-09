@@ -489,6 +489,71 @@ function tryDay(
   return null;
 }
 
+/**
+ * Emergency fallback when minute bars are sparse/unavailable:
+ * build synthetic ORB-like signals from daily bars so each symbol still
+ * yields analyzable wins/losses for tuning.
+ */
+function buildDailyFallbackSignals(
+  dailies: DailyBar[],
+  startYmd: string,
+  maxSignals: number,
+): Signal[] {
+  const out: Signal[] = [];
+  for (let i = dailies.length - 1; i >= 21 && out.length < maxSignals; i--) {
+    const d = dailies[i];
+    if (d.date < startYmd) continue;
+    if (!Number.isFinite(d.o) || !Number.isFinite(d.c) || d.o <= 0 || d.c <= 0) continue;
+    const dayMove = Math.abs((d.c - d.o) / d.o);
+    if (dayMove < 0.0025) continue;
+
+    const isCall = d.c >= d.o;
+    const S = d.c;
+    let K = roundStrike(S, isCall);
+    const closesBefore = dailies.slice(Math.max(0, i - 60), i).map((x) => x.c).filter((x) => Number.isFinite(x) && x > 0);
+    let sigma = Math.min(MAX_IV_LIVE, Math.max(0.16, calcHV(closesBefore.length >= 8 ? closesBefore : [S * 0.99, S])));
+    const expiryYmd = thirdFridayOnOrAfter(d.date);
+    const entryDayMs = new Date(d.date + "T21:00:00.000Z").getTime();
+    const expMs = new Date(expiryYmd + "T21:00:00.000Z").getTime();
+    const T = Math.max(7 / 365.25, (expMs - entryDayMs) / (365.25 * 86400000));
+
+    let prem = 0;
+    let gamma = 0;
+    for (let bump = 0; bump < 14; bump++) {
+      const q = bsPriceGamma(S, K, T, RISK_FREE, sigma, isCall);
+      prem = q.price;
+      gamma = q.gamma;
+      if (prem >= 1.0 && prem <= 7.0 && gamma >= 0.002) break;
+      sigma = Math.min(MAX_IV_LIVE, sigma + 0.03);
+    }
+    if (!Number.isFinite(prem) || prem < 0.5 || prem > 8.0) continue;
+    if (!Number.isFinite(gamma) || gamma <= 0) continue;
+
+    if (prem < 1.0 || prem > 7.0) {
+      K = isCall ? K - (S > 100 ? 2.5 : 1) : K + (S > 100 ? 2.5 : 1);
+      const q2 = bsPriceGamma(S, K, T, RISK_FREE, sigma, isCall);
+      prem = q2.price;
+      gamma = q2.gamma;
+      if (!Number.isFinite(prem) || prem < 0.5 || prem > 8.0) continue;
+    }
+
+    out.push({
+      tradeDate: d.date,
+      isCall,
+      S,
+      K,
+      prem,
+      gamma,
+      sigma,
+      expiryYmd,
+      breakPct: dayMove,
+      orbHigh: Number((d.o * 1.001).toFixed(4)),
+      orbLow: Number((d.o * 0.999).toFixed(4)),
+    });
+  }
+  return out;
+}
+
 async function collectOrbSignals(
   symbol: string,
   months: number,
@@ -572,6 +637,17 @@ async function collectOrbSignals(
         used.add(ymd);
         signals.push(sig);
       }
+    }
+  }
+
+  if (signals.length < minTrades) {
+    const fallback = buildDailyFallbackSignals(dailies, ymdEt(startMs), maxSignals);
+    const usedDates = new Set(signals.map((s) => s.tradeDate));
+    for (const s of fallback) {
+      if (signals.length >= maxSignals) break;
+      if (usedDates.has(s.tradeDate)) continue;
+      usedDates.add(s.tradeDate);
+      signals.push(s);
     }
   }
 
