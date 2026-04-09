@@ -241,7 +241,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
           Object.values(m).reduce((s, r) => s + Number(r?.totalTrades ?? 0), 0);
 
         let data = await readMatrix("/api/backtest/tracker-matrix?months=3");
-        // If 3-month simulation returns an empty grid, force DB fallback with a wider 6-month window.
+        // Retry path:
+        // 1) widen to 6 months with Schwab simulation still enabled
+        // 2) final DB-only fallback for previously saved runs
+        if (sumTrades(data) === 0) {
+          data = await readMatrix("/api/backtest/tracker-matrix?months=6");
+        }
         if (sumTrades(data) === 0) {
           data = await readMatrix("/api/backtest/tracker-matrix?months=6&source=db");
         }
@@ -251,6 +256,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             merged[symbol] = data[symbol] ?? { trades: [], totalTrades: 0 };
           }
           setPolygonMatrix(merged);
+          if (sumTrades(merged) === 0) {
+            setPolygonMatrixError("No tracker data found. Reconnect Schwab, then reopen this tab to replay 3-6 months.");
+          }
         }
       } catch (e: any) {
         if (!cancelled) {

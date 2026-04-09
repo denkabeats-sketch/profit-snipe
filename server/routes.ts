@@ -4149,15 +4149,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Historical backtest — starts background job, returns immediately
   app.post("/api/backtest/historical", async (req, res) => {
     try {
+      const userId = Number((req.user as any)?.id ?? 0);
       const months = Math.min(60, Math.max(1, parseInt((req.query.months as string) ?? "24") || 24));
       if (backtestJob.status === "running") {
         return res.json({ status: "running", progress: backtestJob.progress, symbolsDone: backtestJob.symbolsDone, symbolsTotal: backtestJob.symbolsTotal });
       }
-      const token = await getAnyValidSchwabAccessToken();
-      if (!token) {
+      const probe = await fetchSchwabJsonForUser(userId, `/marketdata/v1/quotes?symbols=${encodeURIComponent("SPY")}`);
+      if (!probe) {
         return res.status(503).json({ message: "Schwab market data not connected. Reconnect Schwab and try again." });
       }
-      startBacktestJob(months, fetchSchwabJsonAnyUser);
+      startBacktestJob(months, (p) => fetchSchwabJsonForUser(userId, p));
       res.json({ status: "started", symbolsTotal: backtestJob.symbolsTotal, estimatedMinutes: 1 });
     } catch (err) {
       console.error("Historical backtest error:", err);
@@ -4458,8 +4459,55 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return trades;
   }
 
+  const fetchSchwabJsonForUser = async (
+    userId: number,
+    pathAndQuery: string,
+  ): Promise<any | null> => {
+    const candidates: Array<{ userId: number; appKind: "default" | "paper" }> = [];
+    if (Number.isFinite(userId) && userId > 0) {
+      candidates.push({ userId, appKind: "default" }, { userId, appKind: "paper" });
+    }
+
+    // Fallback for sessions where req.user is absent: try any hydrated Schwab account
+    // so tracker simulations still work in local/dev and readonly dashboard views.
+    if (candidates.length === 0) {
+      await hydrateSchwabTokenMapFromState("default");
+      await hydrateSchwabTokenMapFromState("paper");
+      for (const [uid] of schwabTokensByUserId.entries()) {
+        candidates.push({ userId: uid, appKind: "default" });
+      }
+      for (const [uid] of schwabPaperTokensByUserId.entries()) {
+        candidates.push({ userId: uid, appKind: "paper" });
+      }
+    }
+
+    const seen = new Set<string>();
+    for (const c of candidates) {
+      const key = `${c.userId}:${c.appKind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const tokens = await getValidSchwabTokensForUser(c.userId, c.appKind);
+        const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
+        let resp = await fetch(url, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
+        if (resp.status === 401) {
+          const refreshed = await refreshSchwabTokens(tokens, c.appKind);
+          getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
+          await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
+          resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+        }
+        if (!resp.ok) continue;
+        return await resp.json();
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  };
+
   const backtestTrackerReport = async (req: Request, res: Response) => {
     try {
+      const userId = Number((req.user as any)?.id ?? 0);
       const sym = sanitizeSymbol(req.query.symbol) ?? "NVDA";
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(60, Math.max(1, Math.round(rawMonths))) : 24;
@@ -4471,7 +4519,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             symbol: sym,
             months,
             minTrades: 10,
-            schwabFetch: fetchSchwabJsonAnyUser,
+            schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
           });
           if (sim.trades.length > 0) {
             const trades = sim.trades.map((t) => ({
@@ -4514,16 +4562,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   const backtestTrackerMatrix = async (req: Request, res: Response) => {
     try {
+      const userId = Number((req.user as any)?.id ?? 0);
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(12, Math.max(1, Math.round(rawMonths))) : 3;
       const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
-      const cacheKey = `v2:${months}:${fromDbOnly ? "db" : "mix"}`;
+      const cacheKey = `v3:u${userId}:${months}:${fromDbOnly ? "db" : "mix"}`;
       const cached = trackerMatrixCache.get(cacheKey);
       if (cached && Date.now() - cached.at < TRACKER_MATRIX_TTL_MS) {
         return res.json(cached.data);
       }
 
-      const hasSchwabToken = fromDbOnly ? false : Boolean(await getAnyValidSchwabAccessToken());
+      const hasSchwabToken = fromDbOnly
+        ? false
+        : Boolean(await fetchSchwabJsonForUser(userId, `/marketdata/v1/quotes?symbols=${encodeURIComponent("SPY")}`));
 
       const dedupeAndSortTrades = (rows: any[]): any[] => {
         const m = new Map<string, any>();
@@ -4557,7 +4608,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                     symbol: sym,
                     months,
                     minTrades: 10,
-                    schwabFetch: fetchSchwabJsonAnyUser,
+                    schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
                   });
                   // If 3-month run is too sparse, retry with wider lookback to get analyzable sample size.
                   if (sim.trades.length < 10) {
@@ -4567,7 +4618,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                         symbol: sym,
                         months: widerMonths,
                         minTrades: 10,
-                        schwabFetch: fetchSchwabJsonAnyUser,
+                        schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
                       });
                       if (simWide.trades.length > sim.trades.length) sim = simWide;
                     }
