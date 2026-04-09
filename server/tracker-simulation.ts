@@ -172,26 +172,49 @@ function parseMinuteCandles(data: any): MinBar[] {
     .filter((x) => Number.isFinite(x.t) && x.t > 0 && Number.isFinite(x.c));
 }
 
-function dedupeMinuteBars(bars: MinBar[]): MinBar[] {
-  const m = new Map<number, MinBar>();
-  for (const b of bars) {
-    if (Number.isFinite(b.t)) m.set(b.t, b);
+/** Deduplicate by bar timestamp into a Map (one object per candle; avoids giant interim arrays). */
+function ingestMinuteCandlesIntoMap(byTs: Map<number, MinBar>, data: any): void {
+  for (const b of parseMinuteCandles(data)) {
+    if (Number.isFinite(b.t) && b.t > 0 && Number.isFinite(b.c)) byTs.set(b.t, b);
   }
-  return Array.from(m.values()).sort((a, b) => a.t - b.t);
 }
 
-/** Schwab caps minute history per call — stitch 7d windows so multi-month backtests see the full date range. */
-async function fetchAllMinuteBars(
+function mapToByYmd(byTs: Map<number, MinBar>): {
+  byYmd: Record<string, MinBar[]>;
+  equityVolDay: Record<string, number>;
+  allMinLen: number;
+} {
+  const sorted = Array.from(byTs.values()).sort((a, b) => a.t - b.t);
+  byTs.clear();
+  const byYmd: Record<string, MinBar[]> = {};
+  const equityVolDay: Record<string, number> = {};
+  for (const m of sorted) {
+    const y = ymdEt(m.t);
+    if (!byYmd[y]) byYmd[y] = [];
+    byYmd[y].push(m);
+    equityVolDay[y] = (equityVolDay[y] ?? 0) + (m.v || 0);
+  }
+  return { byYmd, equityVolDay, allMinLen: sorted.length };
+}
+
+/**
+ * Schwab caps minute history per call — stitch 7d windows for long ranges.
+ * Merges into a Map so we never allocate an extra full copy of all bars for deduping (critical on 512MB hosts).
+ */
+async function buildMinuteBarsByDayFromSchwab(
   schwabFetch: SchwabFetch,
   symbol: string,
   startMs: number,
   endMs: number,
   months: number,
-): Promise<MinBar[]> {
+): Promise<{
+  byYmd: Record<string, MinBar[]>;
+  equityVolDay: Record<string, number>;
+  allMinLen: number;
+}> {
   const sym = symbol.toUpperCase();
   const DAY = 86400000;
   const spanDays = Math.max(0, endMs - startMs) / DAY;
-  /** Monthly "wide" responses often return ~6mo of minutes even when start/end spans years. */
   const mustChunkFullRange = spanDays > 14;
 
   const periodMonths = String(Math.min(6, Math.max(1, Math.ceil(months) + 1)));
@@ -205,9 +228,12 @@ async function fetchAllMinuteBars(
     startDate: String(startMs),
     endDate: String(endMs),
   });
+
+  const byTs = new Map<number, MinBar>();
   let data = await schwabFetch(`/marketdata/v1/pricehistory?${wide.toString()}`);
-  let bars = dedupeMinuteBars(parseMinuteCandles(data));
-  if (bars.length < 100) {
+  ingestMinuteCandlesIntoMap(byTs, data);
+
+  if (byTs.size < 100) {
     const wideNoRange = new URLSearchParams({
       symbol: sym,
       periodType: "month",
@@ -217,15 +243,13 @@ async function fetchAllMinuteBars(
       needExtendedHoursData: "false",
     });
     data = await schwabFetch(`/marketdata/v1/pricehistory?${wideNoRange.toString()}`);
-    const altBars = dedupeMinuteBars(parseMinuteCandles(data));
-    if (altBars.length > bars.length) bars = altBars;
+    ingestMinuteCandlesIntoMap(byTs, data);
   }
 
-  if (!mustChunkFullRange && bars.length > 400) {
-    return bars;
+  if (!mustChunkFullRange && byTs.size > 400) {
+    return mapToByYmd(byTs);
   }
 
-  const out: MinBar[] = mustChunkFullRange ? [] : [...bars];
   const chunkSleep = spanDays > 180 ? 72 : 44;
   for (let cur = startMs; cur < endMs; cur += 7 * DAY) {
     const chunkEnd = Math.min(cur + 7 * DAY, endMs);
@@ -256,10 +280,11 @@ async function fetchAllMinuteBars(
       });
       data = await schwabFetch(`/marketdata/v1/pricehistory?${retryParams.toString()}`);
     }
-    out.push(...parseMinuteCandles(data));
+    ingestMinuteCandlesIntoMap(byTs, data);
     await sleep(chunkSleep);
   }
-  return dedupeMinuteBars(mustChunkFullRange ? [...bars, ...out] : out);
+
+  return mapToByYmd(byTs);
 }
 
 type DailyBar = { date: string; o: number; h: number; l: number; c: number; v: number };
@@ -653,16 +678,13 @@ async function collectOrbSignals(
   const startMs = now - Math.ceil(months * 30.437 * 86400000);
   const dailyStart = startMs - 120 * 86400000;
 
-  const allMin = await fetchAllMinuteBars(schwabFetch, symbol, startMs, now, months);
-
-  const byYmd: Record<string, MinBar[]> = {};
-  const equityVolDay: Record<string, number> = {};
-  for (const m of allMin) {
-    const y = ymdEt(m.t);
-    if (!byYmd[y]) byYmd[y] = [];
-    byYmd[y].push(m);
-    equityVolDay[y] = (equityVolDay[y] ?? 0) + (m.v || 0);
-  }
+  const { byYmd, equityVolDay, allMinLen } = await buildMinuteBarsByDayFromSchwab(
+    schwabFetch,
+    symbol,
+    startMs,
+    now,
+    months,
+  );
 
   const dailies = await fetchDailyRangeSorted(schwabFetch, symbol, dailyStart, now, months);
 
@@ -743,7 +765,7 @@ async function collectOrbSignals(
     (a, b) => new Date(b.tradeDate).getTime() - new Date(a.tradeDate).getTime(),
   );
 
-  return { signals, dailies, allMinLen: allMin.length };
+  return { signals, dailies, allMinLen };
 }
 
 const simCache = new Map<string, { at: number; trades: TrackerSimTradeRow[] }>();

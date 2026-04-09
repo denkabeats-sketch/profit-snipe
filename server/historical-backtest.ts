@@ -566,7 +566,9 @@ export async function startBacktestJob(
       const symTradeLists: HistoricalTrade[][] = SYMBOLS.map(() => []);
       let done = 0;
 
-      const PARALLEL_SYMBOLS = 5;
+      /** Default 1: full 1m history per symbol in memory — parallelism multiplies RSS. Cap 2 for larger instances. */
+      const rawPar = parseInt(String(process.env.HISTORICAL_BACKTEST_PARALLEL ?? "1"), 10);
+      const PARALLEL_SYMBOLS = Math.min(2, Math.max(1, Number.isFinite(rawPar) ? rawPar : 1));
       for (let off = 0; off < SYMBOLS.length; off += PARALLEL_SYMBOLS) {
         const batch = SYMBOLS.slice(off, off + PARALLEL_SYMBOLS);
         await Promise.all(
