@@ -1,6 +1,7 @@
 import dotenv from "dotenv";
 import { Client } from "pg";
 import { TRACKER_MATRIX_SYMBOLS } from "../shared/tracker-symbols";
+import { summarizeBacktestPnlRows } from "../shared/backtest-performance";
 import { getOrRunTrackerSimulation, TRACKER_WINDOW_MIN_TRADES } from "../server/tracker-simulation";
 
 dotenv.config();
@@ -127,6 +128,7 @@ async function main() {
   if (only && symbols.length === 0) throw new Error(`VALIDATE_ONLY=${only} not in tracker matrix`);
 
   const per: Array<{ symbol: string; count: number; relaxId?: string; sample: any[] }> = [];
+  const allRows: { pnlPct: number; entryPrice: number; tradeDate: string }[] = [];
   for (const symbol of symbols) {
     const sim = await getOrRunTrackerSimulation({
       symbol,
@@ -143,6 +145,13 @@ async function main() {
         Number.isFinite(t.pnlPct) &&
         (t.optionType === "CALL" || t.optionType === "PUT"),
     );
+    for (const t of rows) {
+      allRows.push({
+        pnlPct: t.pnlPct,
+        entryPrice: t.entryPrice,
+        tradeDate: String(t.tradeDate),
+      });
+    }
     per.push({
       symbol,
       count: rows.length,
@@ -151,6 +160,22 @@ async function main() {
     });
     console.log(`${symbol}: ${rows.length} (${sim.backtestRelaxId ?? "?"})`);
   }
+
+  const perf = summarizeBacktestPnlRows(allRows);
+  const pfDisplay = perf.profitFactor >= 99 ? "99 (no losing bucket)" : perf.profitFactor.toFixed(2);
+  console.log("");
+  console.log("── Performance (same rules as main historical backtest: win pnl>0, loss pnl<-5, flat −5≤pnl≤0) ──");
+  console.log(`Total Trades: ${perf.totalTrades}`);
+  console.log(`Wins: ${perf.wins}`);
+  console.log(`Losses: ${perf.losses}`);
+  console.log(`Flats: ${perf.flats}`);
+  console.log(`Win Rate: ${perf.winRate.toFixed(2)}%`);
+  console.log(`Loss Rate: ${perf.lossRate.toFixed(2)}%`);
+  console.log(`Profit Factor: ${pfDisplay}`);
+  console.log(`Avg Win: ${perf.avgWinPct.toFixed(2)}%`);
+  console.log(`Avg Loss: ${perf.avgLossPct.toFixed(2)}%`);
+  console.log(`Max Drawdown: $${Math.round(perf.maxDrawdownDollar).toLocaleString("en-US")} (1 contract / trade, chronological)`);
+  console.log("");
 
   const below = per
     .filter((r) => r.count < TRACKER_WINDOW_MIN_TRADES)

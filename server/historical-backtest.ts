@@ -1,5 +1,10 @@
 import fs from "fs";
 import path from "path";
+import {
+  summarizeBacktestPnlRows,
+  classifyBacktestPnlBucket,
+  BACKTEST_LOSS_THRESHOLD_PCT,
+} from "@shared/backtest-performance";
 
 // Historical option-tape pricing from external vendors is disabled (Schwab-only app).
 const USE_POLYGON_OPTION_HISTORY = false;
@@ -419,26 +424,22 @@ export interface HistoricalBacktestResult {
 
 
 function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromStr:string, toStr:string, monthsBack:number): HistoricalBacktestResult {
-  // Classification thresholds — treat small losers as "flat" to better reflect
-  // scratch trades that didn't materially lose money.
-  const LOSS_THRESHOLD_PCT = -5; // anything between 0% and -5% is considered flat
-
-  // Win = any trade that returned a profit (pnlPct > 0), regardless of exit reason
-  // Loss = any trade that actually lost money beyond the scratch zone (pnlPct < LOSS_THRESHOLD_PCT)
-  // Flat = small losers (between 0 and LOSS_THRESHOLD_PCT) plus tiny winners from MAX_HOLD.
-  const winTrades  = allTrades.filter(t => t.pnlPct > 0);
-  const lossTrades = allTrades.filter(t => t.pnlPct < LOSS_THRESHOLD_PCT);
-  const eodFlat    = allTrades.filter(t =>
-    (t.exitReason === "MAX_HOLD" && Math.abs(t.pnlPct) <= 1) ||
-    (t.pnlPct <= 0 && t.pnlPct >= LOSS_THRESHOLD_PCT)
+  const agg = summarizeBacktestPnlRows(
+    allTrades.map((t) => ({
+      pnlPct: t.pnlPct,
+      entryPrice: t.entryPrice,
+      tradeDate: t.date,
+    })),
   );
-  const decisive   = winTrades.length + lossTrades.length;
-  const winRate    = decisive > 0 ? (winTrades.length / decisive) * 100 : 0;
-  const avgWinPct  = winTrades.length > 0 ? winTrades.reduce((s,t) => s+t.pnlPct, 0) / winTrades.length : 0;
-  const avgLossPct = lossTrades.length > 0 ? lossTrades.reduce((s,t) => s+t.pnlPct, 0) / lossTrades.length : 0;
-  const grossGains  = winTrades.reduce((s,t)  => s + t.pnlPct, 0);
-  const grossLosses = Math.abs(lossTrades.reduce((s,t) => s + t.pnlPct, 0));
-  const profitFactor = grossLosses > 0 ? grossGains / grossLosses : winTrades.length > 0 ? 99 : 0;
+  const eodFlat = allTrades.filter(
+    (t) =>
+      (t.exitReason === "MAX_HOLD" && Math.abs(t.pnlPct) <= 1) ||
+      (t.pnlPct <= 0 && t.pnlPct >= BACKTEST_LOSS_THRESHOLD_PCT),
+  );
+  const winRate = agg.winRate;
+  const avgWinPct = agg.avgWinPct;
+  const avgLossPct = agg.avgLossPct;
+  const profitFactor = agg.profitFactor;
   const totalDollarPnl = allTrades.reduce((s,t) => s + (t.pnlPct/100) * t.entryPrice * 100, 0);
   const totalInvestedDollar = allTrades.reduce((s, t) => s + t.entryPrice * 100, 0);
   const investedByDate: Record<string, number> = {};
@@ -454,10 +455,11 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
     if (!symMap[t.symbol]) symMap[t.symbol] = { trades:0, wins:0, losses:0, flat:0, sumWin:0 };
     const e = symMap[t.symbol];
     e.trades++;
-    if (t.pnlPct > 0) {
+    const bucket = classifyBacktestPnlBucket(t.pnlPct);
+    if (bucket === "win") {
       e.wins++;
       e.sumWin += t.pnlPct;
-    } else if (t.pnlPct < LOSS_THRESHOLD_PCT) {
+    } else if (bucket === "loss") {
       e.losses++;
     } else {
       e.flat++;
@@ -485,8 +487,8 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
   return {
     trades: allTrades,
     totalTrades: allTrades.length,
-    wins: winTrades.length,
-    losses: lossTrades.length,
+    wins: agg.wins,
+    losses: agg.losses,
     eodFlat: eodFlat.length,
     winRate, avgWinPct, avgLossPct, profitFactor, totalDollarPnl,
     totalInvestedDollar,

@@ -23,6 +23,11 @@ import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { startBacktestJob, backtestJob } from "./historical-backtest";
 import { getOrRunTrackerSimulation } from "./tracker-simulation";
 import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
+import {
+  summarizeBacktestPnlRows,
+  type BacktestPnlRowInput,
+  type BacktestPerformanceSummary,
+} from "@shared/backtest-performance";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
 import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-options-book-snapshot";
 
@@ -4924,11 +4929,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   };
 
-  const trackerMatrixCache = new Map<string, {
-    at: number;
-    data: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }>;
-  }>();
-  const trackerMatrixInFlight = new Map<string, Promise<Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }>>>();
+  type TrackerMatrixSymbolRow = {
+    trades: any[];
+    totalTrades: number;
+    simulated?: boolean;
+    performance?: BacktestPerformanceSummary;
+  };
+  type TrackerMatrixPayload = Record<string, TrackerMatrixSymbolRow> & {
+    performanceSummary?: BacktestPerformanceSummary;
+  };
+
+  const trackerMatrixCache = new Map<string, { at: number; data: TrackerMatrixPayload }>();
+  const trackerMatrixInFlight = new Map<string, Promise<TrackerMatrixPayload>>();
   const TRACKER_MATRIX_TTL_MS = 5 * 60 * 1000;
 
   const backtestTrackerMatrix = async (req: Request, res: Response) => {
@@ -4937,7 +4949,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(12, Math.max(1, Math.round(rawMonths))) : 3;
       const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
-      const cacheKey = `v3:u${userId}:${months}:${fromDbOnly ? "db" : "mix"}`;
+      const cacheKey = `v4:u${userId}:${months}:${fromDbOnly ? "db" : "mix"}`;
       const cached = trackerMatrixCache.get(cacheKey);
       if (cached && Date.now() - cached.at < TRACKER_MATRIX_TTL_MS) {
         return res.json(cached.data);
@@ -4972,8 +4984,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       };
 
-      const run = async () => {
-        const out: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }> = {};
+      const run = async (): Promise<TrackerMatrixPayload> => {
+        const out = {} as TrackerMatrixPayload;
+        const perfBySym = new Map<string, BacktestPnlRowInput[]>();
+        const toPerfRows = (trades: any[]): BacktestPnlRowInput[] =>
+          (trades ?? [])
+            .map((t) => ({
+              pnlPct: Number(t.pnlPct),
+              entryPrice: Number(t.entryPrice),
+              tradeDate: String(t.tradeDate ?? t.date ?? ""),
+            }))
+            .filter((r) => Number.isFinite(r.pnlPct));
+
+        const dbSymbols = TRACKER_MATRIX_SYMBOLS.map((rawSym) => sanitizeSymbol(String(rawSym)) ?? String(rawSym));
+        const attachMatrixSummary = () => {
+          const flat = dbSymbols.flatMap((s) => perfBySym.get(s) ?? []);
+          out.performanceSummary = summarizeBacktestPnlRows(flat);
+        };
+
         const batch = 5;
         let simulatedSymbols = 0;
         const startedAt = Date.now();
@@ -4983,7 +5011,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         // Always populate from DB/paper-ledger first so UI never waits on simulation.
         // Run in bounded parallel batches; sequential DB lookups across all symbols can
         // exceed client timeout windows and make tracker appear broken.
-        const dbSymbols = TRACKER_MATRIX_SYMBOLS.map((rawSym) => sanitizeSymbol(String(rawSym)) ?? String(rawSym));
         const DB_BATCH = 8;
         for (let i = 0; i < dbSymbols.length; i += DB_BATCH) {
           const slice = dbSymbols.slice(i, i + DB_BATCH);
@@ -4991,10 +5018,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             slice.map(async (sym) => {
               const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
               const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
+              const perfRows = toPerfRows(merged);
+              perfBySym.set(sym, perfRows);
               out[sym] = {
                 trades: merged,
                 totalTrades: merged.length,
                 simulated: false,
+                performance: summarizeBacktestPnlRows(perfRows),
               };
             }),
           );
@@ -5008,7 +5038,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         // Always attempt simulation for empty symbols unless caller explicitly asks for DB-only.
         // Preflight token checks can be false-negatives and were preventing valid replay runs.
         if (fromDbOnly || needsSim.length === 0) {
-          const totalTrades = Object.values(out).reduce((s, r) => s + (r.totalTrades ?? 0), 0);
+          attachMatrixSummary();
+          const totalTrades = dbSymbols.reduce((s, sym) => s + (out[sym]?.totalTrades ?? 0), 0);
           if (totalTrades > 0) trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
           return out;
         }
@@ -5054,11 +5085,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                       expirationDate: t.expirationDate,
                     })),
                   );
+                  const perfRows = toPerfRows(simRows);
+                  perfBySym.set(sym, perfRows);
                   const selected = simRows.slice(0, 20);
                   out[sym] = {
                     trades: selected,
-                    totalTrades: selected.length,
+                    totalTrades: simRows.length,
                     simulated: true,
+                    performance: summarizeBacktestPnlRows(perfRows),
                   };
                   simulatedSymbols++;
                 }
@@ -5068,7 +5102,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             }),
           );
         }
-        const totalTrades = Object.values(out).reduce((s, r) => s + (r.totalTrades ?? 0), 0);
+        attachMatrixSummary();
+        const totalTrades = dbSymbols.reduce((s, sym) => s + (out[sym]?.totalTrades ?? 0), 0);
         // Do not cache empty matrix payloads; they are often transient (rate-limit/token hiccup)
         // and make the UI look permanently broken for the TTL window.
         if (totalTrades > 0 || simulatedSymbols > 0) {
