@@ -2957,22 +2957,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(400).json({ message: "Invalid/expired Schwab state" });
     }
     try {
-      let appUsed: SchwabAppKind = pending.app;
-      let tokens: SchwabTokenSet;
-      try {
-        tokens = await exchangeSchwabCodeForTokens(code, appUsed);
-      } catch (e) {
-        const errText = String((e as Error)?.message ?? e);
-        // Production-safe fallback: if Market Data app creds are rejected,
-        // retry with paper app creds so tracker/backtest data paths still connect.
-        if (appUsed === "default" && /(invalid_client|token exchange failed|403)/i.test(errText)) {
-          tokens = await exchangeSchwabCodeForTokens(code, "paper");
-          appUsed = "paper";
-        } else {
-          throw e;
-        }
-      }
-
+      // Keep Schwab apps strictly separated: authorization codes are app-specific
+      // and must be exchanged with the same app credentials that created them.
+      const appUsed: SchwabAppKind = pending.app;
+      const tokens = await exchangeSchwabCodeForTokens(code, appUsed);
       const map = getSchwabTokenMap(appUsed);
       map.set(pending.userId, tokens);
       await saveSchwabTokensForUser(pending.userId, tokens, appUsed);
@@ -2981,7 +2969,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       res.redirect(`${base}/?${param}=connected`);
     } catch (e) {
       console.error("Schwab callback error:", e);
-      res.status(500).json({ message: String((e as Error)?.message ?? e) });
+      res.status(500).json({
+        message: String((e as Error)?.message ?? e),
+        app: pending.app,
+      });
     }
   });
 
