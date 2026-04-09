@@ -518,6 +518,12 @@ export async function startBacktestJob(
   schwabFetch: BacktestSchwabFetch | null = null,
 ): Promise<void> {
   if (backtestJob.status === "running") return;
+  if (!schwabFetch) {
+    backtestJob.status = "error";
+    backtestJob.error = "Schwab fetch handler not configured for historical backtest.";
+    backtestJob.startedAt = Date.now();
+    return;
+  }
 
   const toDate=new Date();
   const fromDate=new Date();
@@ -571,6 +577,9 @@ export async function runHistoricalBacktest(
   monthsBack = 3,
   schwabFetch: BacktestSchwabFetch | null = null,
 ): Promise<HistoricalBacktestResult> {
+  if (!schwabFetch) {
+    throw new Error("Schwab fetch handler is required for runHistoricalBacktest");
+  }
   const toDate = new Date();
   const fromDate = new Date();
   fromDate.setMonth(fromDate.getMonth() - monthsBack);

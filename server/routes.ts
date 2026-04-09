@@ -3468,8 +3468,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         
         try {
           // Fetch 1-min bars from Schwab price history for ORB precision
-          const start = new Date(`${etDate}T09:30:00-04:00`).getTime();
-          const end = new Date(`${etDate}T10:30:00-04:00`).getTime();
+          // Use ET wall-time conversion so ORB status remains correct in both EST and EDT.
+          const start = etWallTimeToUtcMs(etDate, 9, 30);
+          const end = etWallTimeToUtcMs(etDate, 10, 30);
           const params = new URLSearchParams({
             symbol: symbol.toUpperCase(),
             periodType: "day",
@@ -4152,6 +4153,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (backtestJob.status === "running") {
         return res.json({ status: "running", progress: backtestJob.progress, symbolsDone: backtestJob.symbolsDone, symbolsTotal: backtestJob.symbolsTotal });
       }
+      const token = await getAnyValidSchwabAccessToken();
+      if (!token) {
+        return res.status(503).json({ message: "Schwab market data not connected. Reconnect Schwab and try again." });
+      }
       startBacktestJob(months, fetchSchwabJsonAnyUser);
       res.json({ status: "started", symbolsTotal: backtestJob.symbolsTotal, estimatedMinutes: 1 });
     } catch (err) {
@@ -4500,53 +4505,79 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   };
 
+  const trackerMatrixCache = new Map<string, {
+    at: number;
+    data: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }>;
+  }>();
+  const trackerMatrixInFlight = new Map<string, Promise<Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }>>>();
+  const TRACKER_MATRIX_TTL_MS = 5 * 60 * 1000;
+
   const backtestTrackerMatrix = async (req: Request, res: Response) => {
     try {
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(12, Math.max(1, Math.round(rawMonths))) : 3;
       const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
-      const out: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }> = {};
-      const batch = 3;
-      for (let i = 0; i < TRACKER_MATRIX_SYMBOLS.length; i += batch) {
-        const slice = TRACKER_MATRIX_SYMBOLS.slice(i, i + batch);
-        await Promise.all(
-          slice.map(async (rawSym) => {
-            const sym = sanitizeSymbol(String(rawSym)) ?? String(rawSym);
-            if (!fromDbOnly) {
-              try {
-                const sim = await getOrRunTrackerSimulation({
-                  symbol: sym,
-                  months,
-                  minTrades: 10,
-                  schwabFetch: fetchSchwabJsonAnyUser,
-                });
-                if (sim.trades.length > 0) {
-                  out[sym] = {
-                    trades: sim.trades.map((t) => ({
-                      symbol: t.symbol,
-                      tradeDate: t.tradeDate,
-                      entryPrice: t.entryPrice,
-                      exitPrice: t.exitPrice,
-                      pnlPct: t.pnlPct,
-                      exitReason: t.exitReason,
-                      optionType: t.optionType,
-                      strikePrice: t.strikePrice,
-                      expirationDate: t.expirationDate,
-                    })),
-                    totalTrades: sim.trades.length,
-                    simulated: true,
-                  };
-                  return;
-                }
-              } catch (e) {
-                console.warn(`tracker-matrix ${sym}:`, String(e));
-              }
-            }
-            const dbTrades = await loadTrackerTradesFromDb(sym, months);
-            out[sym] = { trades: dbTrades, totalTrades: dbTrades.length };
-          }),
-        );
+      const cacheKey = `${months}:${fromDbOnly ? "db" : "mix"}`;
+      const cached = trackerMatrixCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < TRACKER_MATRIX_TTL_MS) {
+        return res.json(cached.data);
       }
+
+      const run = async () => {
+        const out: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }> = {};
+        const batch = 4;
+        for (let i = 0; i < TRACKER_MATRIX_SYMBOLS.length; i += batch) {
+          const slice = TRACKER_MATRIX_SYMBOLS.slice(i, i + batch);
+          await Promise.all(
+            slice.map(async (rawSym) => {
+              const sym = sanitizeSymbol(String(rawSym)) ?? String(rawSym);
+              if (!fromDbOnly) {
+                try {
+                  const sim = await getOrRunTrackerSimulation({
+                    symbol: sym,
+                    months,
+                    minTrades: 10,
+                    schwabFetch: fetchSchwabJsonAnyUser,
+                  });
+                  if (sim.trades.length > 0) {
+                    out[sym] = {
+                      trades: sim.trades.map((t) => ({
+                        symbol: t.symbol,
+                        tradeDate: t.tradeDate,
+                        entryPrice: t.entryPrice,
+                        exitPrice: t.exitPrice,
+                        pnlPct: t.pnlPct,
+                        exitReason: t.exitReason,
+                        optionType: t.optionType,
+                        strikePrice: t.strikePrice,
+                        expirationDate: t.expirationDate,
+                      })),
+                      totalTrades: sim.trades.length,
+                      simulated: true,
+                    };
+                    return;
+                  }
+                } catch (e) {
+                  console.warn(`tracker-matrix ${sym}:`, String(e));
+                }
+              }
+              const dbTrades = await loadTrackerTradesFromDb(sym, months);
+              out[sym] = { trades: dbTrades, totalTrades: dbTrades.length };
+            }),
+          );
+        }
+        trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
+        return out;
+      };
+
+      let inFlight = trackerMatrixInFlight.get(cacheKey);
+      if (!inFlight) {
+        inFlight = run().finally(() => {
+          trackerMatrixInFlight.delete(cacheKey);
+        });
+        trackerMatrixInFlight.set(cacheKey, inFlight);
+      }
+      const out = await inFlight;
       res.json(out);
     } catch (err) {
       console.error("tracker-matrix error:", err);
