@@ -182,7 +182,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const [polygonMatrix, setPolygonMatrix] = useState<Record<string, { trades: any[]; totalTrades: number }> | null>(null);
   const [polygonMatrixLoading, setPolygonMatrixLoading] = useState(false);
   const [polygonMatrixError, setPolygonMatrixError] = useState<string | null>(null);
-  const [trackerSource, setTrackerSource] = useState<"none" | "api" | "db" | "broker" | "timeout">("none");
+  const [trackerSource, setTrackerSource] = useState<"none" | "api" | "db" | "timeout">("none");
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
@@ -205,55 +205,19 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     enabled: open && tab === "live",
   });
 
-  const { data: brokerOrdersResp, error: brokerOrdersQueryError } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
+  const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
     queryKey: ["/api/broker/orders"],
     queryFn: async () => {
       const res = await apiRequest("GET", "/api/broker/orders?scope=all&limit=5000");
       return res.json();
     },
-    refetchInterval: open && (tab === "live" || tab === "schwab" || tab === "tracker") ? 5000 : false,
-    enabled: open,
+    refetchInterval: open && (tab === "live" || tab === "schwab") ? 5000 : false,
+    enabled: open && (tab === "live" || tab === "schwab"),
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
   const liveAlertIdSet = new Set(positions.map((p) => Number(p.alertId)).filter((n) => Number.isFinite(n) && n > 0));
   const brokerOrdersForLiveScope = brokerOrders.filter((o) => liveAlertIdSet.has(Number(o.sourceAlertId)));
   const brokerUniqueTrades = new Set(brokerOrdersForLiveScope.map((o) => o.sourceAlertId)).size;
-
-  const buildMatrixFromBrokerOrders = (): Record<string, { trades: any[]; totalTrades: number }> => {
-    const out: Record<string, { trades: any[]; totalTrades: number }> = {};
-    for (const symbol of TRACKER_MATRIX_SYMBOLS) out[symbol] = { trades: [], totalTrades: 0 };
-
-    const bySymbol = new Map<string, Map<number, any>>();
-    for (const o of brokerOrders) {
-      const sym = String(o.symbol ?? "").toUpperCase();
-      if (!TRACKER_MATRIX_SYMBOLS.includes(sym as any)) continue;
-      const alertId = Number(o.sourceAlertId ?? 0);
-      if (!Number.isFinite(alertId) || alertId <= 0) continue;
-      if (!bySymbol.has(sym)) bySymbol.set(sym, new Map<number, any>());
-      if (bySymbol.get(sym)!.has(alertId)) continue;
-      const isClosed = String(o.position?.status ?? "").toUpperCase() === "CLOSED";
-      const tradeDate = String(o.createdAt ?? "").slice(0, 10);
-      bySymbol.get(sym)!.set(alertId, {
-        symbol: sym,
-        tradeDate,
-        entryPrice: Number(o.fillPrice ?? o.alert?.premium ?? 0),
-        exitPrice: isClosed ? Number(o.position?.exitPrice ?? o.position?.currentPrice ?? 0) : null,
-        pnlPct: Number(o.position?.pnlPct ?? 0),
-        exitReason: isClosed ? String(o.position?.exitReason ?? "CLOSED") : "OPEN",
-        optionType: String(o.alert?.optionType ?? "CALL"),
-        strikePrice: o.alert?.strikePrice != null ? Number(o.alert.strikePrice) : (o.position?.strikePrice != null ? Number(o.position.strikePrice) : null),
-        expirationDate: String(o.alert?.expirationDate ?? o.position?.expirationDate ?? ""),
-      });
-    }
-
-    for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-      const rows = Array.from(bySymbol.get(symbol)?.values() ?? [])
-        .sort((a, b) => String(b.tradeDate).localeCompare(String(a.tradeDate)))
-        .slice(0, 20);
-      out[symbol] = { trades: rows, totalTrades: rows.length };
-    }
-    return out;
-  };
 
   // Legacy historical status no longer used (2-year engine disabled)
 
@@ -279,15 +243,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         setPolygonMatrixError(null);
         setTrackerSource("none");
         setPolygonMatrixLoading(true);
-        // Show real broker-backed rows immediately while matrix API loads.
-        if (brokerOrders.length > 0) {
-          const brokerMatrix = buildMatrixFromBrokerOrders();
-          if (sumTrades(brokerMatrix) > 0) {
-            setPolygonMatrix(brokerMatrix);
-            setPolygonMatrixError(null);
-            setTrackerSource("broker");
-          }
-        }
         const readMatrix = async (url: string): Promise<Record<string, { trades: any[]; totalTrades: number }>> => {
           // Tracker simulation can legitimately take longer on cold starts/free tier.
           const res = await withTimeout(apiRequest("GET", url), 90_000);
@@ -313,20 +268,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
           for (const symbol of TRACKER_MATRIX_SYMBOLS) {
             merged[symbol] = data[symbol] ?? { trades: [], totalTrades: 0 };
           }
-          if (sumTrades(merged) === 0 && brokerOrders.length > 0) {
-            const brokerMatrix = buildMatrixFromBrokerOrders();
-            setPolygonMatrix(brokerMatrix);
-            if (sumTrades(brokerMatrix) === 0) {
-              setPolygonMatrixError("No tracker data found yet. Try Schwab Trades tab first, then reopen Tracker.");
-            } else {
-              setPolygonMatrixError(null);
-              setTrackerSource("broker");
-            }
-          } else {
-            setPolygonMatrix(merged);
-            setTrackerSource("api");
-          }
-          if (sumTrades(merged) === 0 && brokerOrders.length === 0) {
+          setPolygonMatrix(merged);
+          setTrackerSource("api");
+          if (sumTrades(merged) === 0) {
             setPolygonMatrixError("No tracker data found. Reconnect Schwab, then reopen this tab to replay 3-6 months.");
           }
         }
@@ -340,44 +284,15 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             for (const symbol of TRACKER_MATRIX_SYMBOLS) {
               merged[symbol] = json?.[symbol] ?? { trades: [], totalTrades: 0 };
             }
-            if (sumTrades(merged) === 0 && brokerOrders.length > 0) {
-              const brokerMatrix = buildMatrixFromBrokerOrders();
-              setPolygonMatrix(brokerMatrix);
-              if (sumTrades(brokerMatrix) === 0) {
-                setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
-              } else {
-                setPolygonMatrixError(null);
-                setTrackerSource("broker");
-              }
-            } else {
-              setPolygonMatrix(merged);
-              setTrackerSource("db");
-              if (sumTrades(merged) === 0) {
-                setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
-              }
+            setPolygonMatrix(merged);
+            setTrackerSource("db");
+            if (sumTrades(merged) === 0) {
+              setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
             }
           } catch {
-            if (brokerOrders.length > 0) {
-              const brokerMatrix = buildMatrixFromBrokerOrders();
-              if (sumTrades(brokerMatrix) > 0) {
-                setPolygonMatrix(brokerMatrix);
-                setPolygonMatrixError(null);
-                setTrackerSource("broker");
-              } else {
-                setPolygonMatrix(null);
-                setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
-                setTrackerSource("timeout");
-              }
-            } else {
-              setPolygonMatrix(null);
-              const brokerErr = String((brokerOrdersQueryError as any)?.message ?? "");
-              if (brokerErr.includes("401")) {
-                setPolygonMatrixError("Session expired (401). Log in again, then reopen Tracker.");
-              } else {
-                setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
-              }
-              setTrackerSource("timeout");
-            }
+            setPolygonMatrix(null);
+            setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
+            setTrackerSource("timeout");
           }
         }
       } finally {
@@ -387,7 +302,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     return () => {
       cancelled = true;
     };
-  }, [open, tab, brokerOrders.length, brokerOrdersQueryError]);
+  }, [open, tab]);
 
   const qc = useQueryClient();
 
@@ -1102,7 +1017,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               <div className="text-xs text-red-400">{polygonMatrixError}</div>
             )}
             <div className="text-[10px] text-muted-foreground">
-              source={trackerSource} | brokerOrders={brokerOrders.length} | brokerQuery={brokerOrdersQueryError ? "error" : "ok"}
+              source={trackerSource} | tracker_mode=historical_only
             </div>
             {polygonMatrix && !polygonMatrixLoading && (
               <>
