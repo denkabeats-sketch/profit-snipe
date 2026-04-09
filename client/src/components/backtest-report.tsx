@@ -182,6 +182,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const [polygonMatrix, setPolygonMatrix] = useState<Record<string, { trades: any[]; totalTrades: number }> | null>(null);
   const [polygonMatrixLoading, setPolygonMatrixLoading] = useState(false);
   const [polygonMatrixError, setPolygonMatrixError] = useState<string | null>(null);
+  const [trackerSource, setTrackerSource] = useState<"none" | "api" | "db" | "broker" | "timeout">("none");
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
@@ -204,7 +205,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     enabled: open && tab === "live",
   });
 
-  const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
+  const { data: brokerOrdersResp, error: brokerOrdersQueryError } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
     queryKey: ["/api/broker/orders"],
     queryFn: async () => {
       const res = await apiRequest("GET", "/api/broker/orders?scope=all&limit=5000");
@@ -276,7 +277,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         Object.values(m).reduce((s, r) => s + Number(r?.totalTrades ?? 0), 0);
       try {
         setPolygonMatrixError(null);
+        setTrackerSource("none");
         setPolygonMatrixLoading(true);
+        // Show real broker-backed rows immediately while matrix API loads.
+        if (brokerOrders.length > 0) {
+          const brokerMatrix = buildMatrixFromBrokerOrders();
+          if (sumTrades(brokerMatrix) > 0) {
+            setPolygonMatrix(brokerMatrix);
+            setPolygonMatrixError(null);
+            setTrackerSource("broker");
+          }
+        }
         const readMatrix = async (url: string): Promise<Record<string, { trades: any[]; totalTrades: number }>> => {
           const res = await withTimeout(apiRequest("GET", url), 25_000);
           const json = await res.json();
@@ -308,9 +319,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               setPolygonMatrixError("No tracker data found yet. Try Schwab Trades tab first, then reopen Tracker.");
             } else {
               setPolygonMatrixError(null);
+              setTrackerSource("broker");
             }
           } else {
             setPolygonMatrix(merged);
+            setTrackerSource("api");
           }
           if (sumTrades(merged) === 0 && brokerOrders.length === 0) {
             setPolygonMatrixError("No tracker data found. Reconnect Schwab, then reopen this tab to replay 3-6 months.");
@@ -333,16 +346,37 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
               } else {
                 setPolygonMatrixError(null);
+                setTrackerSource("broker");
               }
             } else {
               setPolygonMatrix(merged);
+              setTrackerSource("db");
               if (sumTrades(merged) === 0) {
                 setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
               }
             }
           } catch {
-            setPolygonMatrix(null);
-            setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
+            if (brokerOrders.length > 0) {
+              const brokerMatrix = buildMatrixFromBrokerOrders();
+              if (sumTrades(brokerMatrix) > 0) {
+                setPolygonMatrix(brokerMatrix);
+                setPolygonMatrixError(null);
+                setTrackerSource("broker");
+              } else {
+                setPolygonMatrix(null);
+                setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
+                setTrackerSource("timeout");
+              }
+            } else {
+              setPolygonMatrix(null);
+              const brokerErr = String((brokerOrdersQueryError as any)?.message ?? "");
+              if (brokerErr.includes("401")) {
+                setPolygonMatrixError("Session expired (401). Log in again, then reopen Tracker.");
+              } else {
+                setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
+              }
+              setTrackerSource("timeout");
+            }
           }
         }
       } finally {
@@ -352,7 +386,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     return () => {
       cancelled = true;
     };
-  }, [open, tab, brokerOrders.length]);
+  }, [open, tab, brokerOrders.length, brokerOrdersQueryError]);
 
   const qc = useQueryClient();
 
@@ -1066,6 +1100,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             {polygonMatrixError && (
               <div className="text-xs text-red-400">{polygonMatrixError}</div>
             )}
+            <div className="text-[10px] text-muted-foreground">
+              source={trackerSource} | brokerOrders={brokerOrders.length} | brokerQuery={brokerOrdersQueryError ? "error" : "ok"}
+            </div>
             {polygonMatrix && !polygonMatrixLoading && (
               <>
                 {(() => {
