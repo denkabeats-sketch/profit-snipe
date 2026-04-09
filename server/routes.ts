@@ -3547,7 +3547,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           if (candles?.length) {
             // Filter to first 15 min (9:30–9:45 ET) — bars 9:30, 9:31, … 9:44
             const orbBars = candles.filter((b: any) => {
-              const { hour, minute } = getEtHourMinute(Number(b.datetime ?? b.t ?? 0));
+              const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
+              if (!Number.isFinite(tms)) return false;
+              const { hour, minute } = getEtHourMinute(tms);
               return hour === 9 && minute >= 30 && minute < 45;
             });
             
@@ -4692,7 +4694,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
           });
           if (sim.trades.length > 0) {
-            const trades = sim.trades.map((t) => ({
+            const todayYmd = todayET();
+            const trades = sim.trades
+              .filter((t) => String(t.tradeDate ?? "") < todayYmd)
+              .map((t) => ({
               symbol: t.symbol,
               tradeDate: t.tradeDate,
               entryPrice: t.entryPrice,
@@ -4837,8 +4842,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                   }
                 }
                 if (sim.trades.length > 0) {
+                  const todayYmd = todayET();
                   const simRows = dedupeAndSortTrades(
-                    sim.trades.map((t) => ({
+                    sim.trades
+                      .filter((t) => String(t.tradeDate ?? "") < todayYmd)
+                      .map((t) => ({
                       symbol: t.symbol,
                       tradeDate: t.tradeDate,
                       entryPrice: t.entryPrice,
@@ -5048,31 +5056,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         : 3;
 
       const trades = await storage.getLatestTrades(300);
-      const passesDisplayGate = (t: any) => {
-        const gamma = Number(t.gamma);
-        const volume = Number(t.volume);
-        const oi = Number(t.openInterest);
-        const premium = Number(t.premium);
-        const spot = Number(t.stockPrice);
-        const orbHigh = Number(t.openingHigh);
-        const orbLow = Number(t.openingLow);
-        const isCall = String(t.optionType).toUpperCase() === "CALL";
-
-        const hasOrbBounds = spot > 0 && orbHigh > 0 && orbLow > 0;
-        const cOrb =
-          hasOrbBounds &&
-          (isCall ? spot + DISPLAY_ORB_EPS > orbHigh : spot - DISPLAY_ORB_EPS < orbLow);
-        const cGamma = gamma >= COND_GAMMA_MIN;
-        const cVolOI = contractPassesVolOiFilter({ volume, openInterest: oi });
-        const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
-        const cBlock = volume >= COND_BLOCK_MIN;
-        const totalHits = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
-        return totalHits >= 3;
-      };
-
       const seen: Record<string, boolean> = {};
       const unique = trades.filter((t) => {
-        if (!passesDisplayGate(t)) return false;
         const key = `${t.symbol}|${t.expirationDate}|${t.strikePrice}`;
         if (seen[key]) return false;
         seen[key] = true;
@@ -5087,26 +5072,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get(api.trades.latest.path, async (_req, res) => {
     try {
       const trades = await storage.getLatestTrades(100);
-      const latestValid = trades.find((t) => {
-        const gamma = Number(t.gamma);
-        const volume = Number(t.volume);
-        const oi = Number(t.openInterest);
-        const premium = Number(t.premium);
-        const spot = Number(t.stockPrice);
-        const orbHigh = Number(t.openingHigh);
-        const orbLow = Number(t.openingLow);
-        const isCall = String(t.optionType).toUpperCase() === "CALL";
-        const hasOrbBounds = spot > 0 && orbHigh > 0 && orbLow > 0;
-        const cOrb =
-          hasOrbBounds &&
-          (isCall ? spot + DISPLAY_ORB_EPS > orbHigh : spot - DISPLAY_ORB_EPS < orbLow);
-        const cGamma = gamma >= COND_GAMMA_MIN;
-        const cVolOI = contractPassesVolOiFilter({ volume, openInterest: oi });
-        const cNotional = (volume * premium * 100) >= COND_NOTIONAL_MIN;
-        const cBlock = volume >= COND_BLOCK_MIN;
-        const totalHits = [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length;
-        return totalHits >= 3;
-      });
+      const latestValid = trades[0];
       if (!latestValid) return res.status(404).json({ message: "No trades found" });
       res.json(latestValid);
     } catch { res.status(500).json({ message: "Failed to fetch latest trade" }); }
