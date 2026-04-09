@@ -4523,15 +4523,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.json(cached.data);
       }
 
+      const hasSchwabToken = fromDbOnly ? false : Boolean(await getAnyValidSchwabAccessToken());
+
       const run = async () => {
         const out: Record<string, { trades: any[]; totalTrades: number; simulated?: boolean }> = {};
-        const batch = 4;
+        const batch = 3;
+        let simulatedSymbols = 0;
         for (let i = 0; i < TRACKER_MATRIX_SYMBOLS.length; i += batch) {
           const slice = TRACKER_MATRIX_SYMBOLS.slice(i, i + batch);
           await Promise.all(
             slice.map(async (rawSym) => {
               const sym = sanitizeSymbol(String(rawSym)) ?? String(rawSym);
-              if (!fromDbOnly) {
+              if (!fromDbOnly && hasSchwabToken) {
                 try {
                   const sim = await getOrRunTrackerSimulation({
                     symbol: sym,
@@ -4555,6 +4558,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                       totalTrades: sim.trades.length,
                       simulated: true,
                     };
+                    simulatedSymbols++;
                     return;
                   }
                 } catch (e) {
@@ -4566,7 +4570,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             }),
           );
         }
-        trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
+        const totalTrades = Object.values(out).reduce((s, r) => s + (r.totalTrades ?? 0), 0);
+        // Do not cache empty matrix payloads; they are often transient (rate-limit/token hiccup)
+        // and make the UI look permanently broken for the TTL window.
+        if (totalTrades > 0 || simulatedSymbols > 0) {
+          trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
+        }
         return out;
       };
 
@@ -4578,6 +4587,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         trackerMatrixInFlight.set(cacheKey, inFlight);
       }
       const out = await inFlight;
+      const totalTrades = Object.values(out).reduce((s, r) => s + (r.totalTrades ?? 0), 0);
+      if (!fromDbOnly && !hasSchwabToken && totalTrades === 0) {
+        return res.status(503).json({
+          message: "Schwab not connected for simulation and no DB fallback trades found for requested symbols.",
+        });
+      }
+      if (!fromDbOnly && hasSchwabToken && totalTrades === 0) {
+        return res.status(503).json({
+          message: "No simulated or DB fallback trades produced. Schwab simulation temporarily unavailable.",
+        });
+      }
       res.json(out);
     } catch (err) {
       console.error("tracker-matrix error:", err);
