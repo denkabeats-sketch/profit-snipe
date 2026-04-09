@@ -289,7 +289,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
           }
         }
         const readMatrix = async (url: string): Promise<Record<string, { trades: any[]; totalTrades: number }>> => {
-          const res = await withTimeout(apiRequest("GET", url), 25_000);
+          // Tracker simulation can legitimately take longer on cold starts/free tier.
+          const res = await withTimeout(apiRequest("GET", url), 90_000);
           const json = await res.json();
           if (!json || typeof json !== "object" || Array.isArray(json)) {
             throw new Error("Invalid matrix payload");
@@ -333,7 +334,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         if (!cancelled) {
           try {
             // Last-chance fast fallback so we never leave the user on a spinner.
-            const res = await withTimeout(apiRequest("GET", "/api/backtest/tracker-matrix?months=6&source=db"), 15_000);
+            const res = await withTimeout(apiRequest("GET", "/api/backtest/tracker-matrix?months=6&source=db"), 30_000);
             const json = await res.json();
             const merged: Record<string, { trades: any[]; totalTrades: number }> = {};
             for (const symbol of TRACKER_MATRIX_SYMBOLS) {
