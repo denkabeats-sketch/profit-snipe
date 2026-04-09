@@ -4458,6 +4458,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // 3-month symbol report: Schwab simulation first, then DB positions / alerts.
   async function loadTrackerTradesFromPaperOrders(sym: string, months: number) {
     const cutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
+    const todayYmd = todayET();
     const orders = await db
       .select()
       .from(brokerPaperOrders)
@@ -4524,6 +4525,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     const out: any[] = [];
     for (const [aid, o] of orderByAlert.entries()) {
+      const createdYmd = toYmdEt((o as any).createdAt);
+      // Keep tracker historical-only: do not include today's incoming live rows.
+      if (createdYmd >= todayYmd) continue;
       const a = alertById.get(aid);
       const p = posByAlertId.get(aid);
       const entry = Number((o as any).fillPrice ?? a?.premium ?? 0);
@@ -4531,7 +4535,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const exit = isClosed ? Number((p as any)?.exitPrice ?? (p as any)?.currentPrice ?? entry) : null;
       out.push({
         symbol: sym,
-        tradeDate: toYmdEt((o as any).createdAt),
+        tradeDate: createdYmd,
         entryPrice: entry,
         exitPrice: exit,
         pnlPct: Number((p as any)?.pnlPct ?? 0),
@@ -4546,6 +4550,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   async function loadTrackerTradesFromDb(sym: string, months: number) {
     const cutoffYmd = etDateMonthsAgo(months);
+    const todayYmd = todayET();
     const optionAlertsCutoff = new Date(Date.now() - Math.ceil(months * 30.437 * 24 * 60 * 60 * 1000));
     const rows = await db.select().from(backtestPositions).where(and(
       eq(backtestPositions.symbol, sym),
@@ -4553,6 +4558,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     )).orderBy(desc(backtestPositions.entryTime), desc(backtestPositions.id));
     let trades = rows
       .filter((r) => {
+        if (String(r.tradeDate ?? "") >= todayYmd) return false;
         const st = String(r.status ?? "").toUpperCase();
         return st === "CLOSED" || st === "EXPIRED" || st === "OPEN";
       })
@@ -4578,7 +4584,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         eq(optionTrades.symbol, sym),
         gte(optionTrades.timestamp, optionAlertsCutoff),
       )).orderBy(desc(optionTrades.timestamp), desc(optionTrades.id));
-      trades = alerts.map((a) => ({
+      trades = alerts
+        .filter((a) => {
+          const ymd = new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/New_York",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          })
+            .format(new Date(a.timestamp))
+            .replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
+          return ymd < todayYmd;
+        })
+        .map((a) => ({
         symbol: a.symbol,
         tradeDate: new Intl.DateTimeFormat("en-US", {
           timeZone: "America/New_York",
