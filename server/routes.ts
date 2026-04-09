@@ -4714,10 +4714,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.json(cached.data);
       }
 
-      const hasSchwabToken = fromDbOnly
-        ? false
-        : Boolean(await fetchSchwabJsonForUser(userId, `/marketdata/v1/quotes?symbols=${encodeURIComponent("SPY")}`));
-
       const dedupeAndSortTrades = (rows: any[]): any[] => {
         const m = new Map<string, any>();
         for (const r of rows ?? []) {
@@ -4780,7 +4776,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           .map((s) => sanitizeSymbol(String(s)) ?? String(s))
           .filter((sym) => (out[sym]?.totalTrades ?? 0) === 0);
 
-        if (!hasSchwabToken || fromDbOnly || needsSim.length === 0) {
+        // Always attempt simulation for empty symbols unless caller explicitly asks for DB-only.
+        // Preflight token checks can be false-negatives and were preventing valid replay runs.
+        if (fromDbOnly || needsSim.length === 0) {
           const totalTrades = Object.values(out).reduce((s, r) => s + (r.totalTrades ?? 0), 0);
           if (totalTrades > 0) trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
           return out;
