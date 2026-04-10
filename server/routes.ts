@@ -2700,7 +2700,9 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
 // Route registration
 // ---------------------------------------------------------------------------
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
-  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`);
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`).catch((e) => {
+    console.warn("Could not ensure option_trades.filter_hits column:", String(e));
+  });
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
       id text PRIMARY KEY,
