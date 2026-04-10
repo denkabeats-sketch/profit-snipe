@@ -21,7 +21,7 @@ import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { startBacktestJob, backtestJob } from "./historical-backtest";
-import { getOrRunTrackerSimulation } from "./tracker-simulation";
+import { getOrRunTrackerSimulation, TRACKER_WINDOW_MIN_TRADES } from "./tracker-simulation";
 import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
 import {
   summarizeBacktestPnlRows,
@@ -4933,6 +4933,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     trades: any[];
     totalTrades: number;
     simulated?: boolean;
+    source?: "simulation" | "db";
+    windowUsedMonths?: 3 | 6 | number;
     performance?: BacktestPerformanceSummary;
   };
   type TrackerMatrixPayload = Record<string, TrackerMatrixSymbolRow> & {
@@ -5008,26 +5010,29 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const MAX_ROUTE_MS = 55_000;
         const MAX_SIM_MS_PER_SYMBOL = 9_000;
 
-        // Always populate from DB/paper-ledger first so UI never waits on simulation.
-        // Run in bounded parallel batches; sequential DB lookups across all symbols can
-        // exceed client timeout windows and make tracker appear broken.
-        const DB_BATCH = 8;
-        for (let i = 0; i < dbSymbols.length; i += DB_BATCH) {
-          const slice = dbSymbols.slice(i, i + DB_BATCH);
-          await Promise.all(
-            slice.map(async (sym) => {
-              const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
-              const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
-              const perfRows = toPerfRows(merged);
-              perfBySym.set(sym, perfRows);
-              out[sym] = {
-                trades: merged,
-                totalTrades: merged.length,
-                simulated: false,
-                performance: summarizeBacktestPnlRows(perfRows),
-              };
-            }),
-          );
+        // Keep 3-month backtest simulation-first (real replay), and only use DB
+        // when explicitly requested via source=db.
+        if (fromDbOnly) {
+          const DB_BATCH = 8;
+          for (let i = 0; i < dbSymbols.length; i += DB_BATCH) {
+            const slice = dbSymbols.slice(i, i + DB_BATCH);
+            await Promise.all(
+              slice.map(async (sym) => {
+                const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
+                const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
+                const perfRows = toPerfRows(merged);
+                perfBySym.set(sym, perfRows);
+                out[sym] = {
+                  trades: merged,
+                  totalTrades: merged.length,
+                  simulated: false,
+                  source: "db",
+                  windowUsedMonths: months,
+                  performance: summarizeBacktestPnlRows(perfRows),
+                };
+              }),
+            );
+          }
         }
 
         // For 3-month tracker diagnostics/usability, always evaluate all symbols in
@@ -5052,29 +5057,32 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           await Promise.all(
             slice.map(async (sym) => {
               try {
+                let usedMonths = months;
                 let sim = await withTimeout(getOrRunTrackerSimulation({
                   symbol: sym,
                   months,
-                  minTrades: 1,
+                  minTrades: TRACKER_WINDOW_MIN_TRADES,
                   schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
                 }), MAX_SIM_MS_PER_SYMBOL);
-                // If 3-month run is too sparse, retry with wider lookback.
-                if (sim.trades.length < 1) {
-                  const widerMonths = Math.min(12, Math.max(6, months * 2));
-                  if (widerMonths > months) {
-                    const simWide = await withTimeout(getOrRunTrackerSimulation({
-                      symbol: sym,
-                      months: widerMonths,
-                      minTrades: 1,
-                      schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
-                    }), MAX_SIM_MS_PER_SYMBOL);
-                    if (simWide.trades.length > sim.trades.length) sim = simWide;
+                // 3m default; if this symbol remains sparse, fallback that symbol to 6m only.
+                let simRowsRaw = sim.trades;
+                if (months <= 3 && simRowsRaw.length < TRACKER_WINDOW_MIN_TRADES) {
+                  const sim6 = await withTimeout(getOrRunTrackerSimulation({
+                    symbol: sym,
+                    months: 6,
+                    minTrades: TRACKER_WINDOW_MIN_TRADES,
+                    schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
+                  }), MAX_SIM_MS_PER_SYMBOL);
+                  if (sim6.trades.length > simRowsRaw.length) {
+                    sim = sim6;
+                    simRowsRaw = sim6.trades;
+                    usedMonths = 6;
                   }
                 }
-                if (sim.trades.length > 0) {
+                if (simRowsRaw.length > 0) {
                   const todayYmd = todayET();
                   const simRows = dedupeAndSortTrades(
-                    sim.trades
+                    simRowsRaw
                       .filter((t) => String(t.tradeDate ?? "") < todayYmd)
                       .map((t) => ({
                       symbol: t.symbol,
@@ -5095,6 +5103,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                     trades: selected,
                     totalTrades: simRows.length,
                     simulated: true,
+                    source: "simulation",
+                    windowUsedMonths: usedMonths as 3 | 6 | number,
                     performance: summarizeBacktestPnlRows(perfRows),
                   };
                   simulatedSymbols++;

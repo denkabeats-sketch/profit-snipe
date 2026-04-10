@@ -127,16 +127,23 @@ async function main() {
       : [...TRACKER_MATRIX_SYMBOLS];
   if (only && symbols.length === 0) throw new Error(`VALIDATE_ONLY=${only} not in tracker matrix`);
 
-  const per: Array<{ symbol: string; count: number; relaxId?: string; sample: any[] }> = [];
+  const per: Array<{
+    symbol: string;
+    count: number;
+    relaxId?: string;
+    sample: any[];
+    windowUsedMonths: 3 | 6;
+    source: "simulation";
+  }> = [];
   const allRows: { pnlPct: number; entryPrice: number; tradeDate: string }[] = [];
   for (const symbol of symbols) {
-    const sim = await getOrRunTrackerSimulation({
+    const sim3 = await getOrRunTrackerSimulation({
       symbol,
       months: 3,
       minTrades: TRACKER_WINDOW_MIN_TRADES,
       schwabFetch,
     });
-    const rows = sim.trades.filter(
+    let rows = sim3.trades.filter(
       (t) =>
         t.tradeDate &&
         t.expirationDate &&
@@ -145,6 +152,30 @@ async function main() {
         Number.isFinite(t.pnlPct) &&
         (t.optionType === "CALL" || t.optionType === "PUT"),
     );
+    let relaxId = sim3.backtestRelaxId;
+    let windowUsedMonths: 3 | 6 = 3;
+    if (rows.length < TRACKER_WINDOW_MIN_TRADES) {
+      const sim6 = await getOrRunTrackerSimulation({
+        symbol,
+        months: 6,
+        minTrades: TRACKER_WINDOW_MIN_TRADES,
+        schwabFetch,
+      });
+      const rows6 = sim6.trades.filter(
+        (t) =>
+          t.tradeDate &&
+          t.expirationDate &&
+          t.entryPrice > 0 &&
+          t.exitPrice > 0 &&
+          Number.isFinite(t.pnlPct) &&
+          (t.optionType === "CALL" || t.optionType === "PUT"),
+      );
+      if (rows6.length > rows.length) {
+        rows = rows6;
+        relaxId = sim6.backtestRelaxId;
+        windowUsedMonths = 6;
+      }
+    }
     for (const t of rows) {
       allRows.push({
         pnlPct: t.pnlPct,
@@ -155,10 +186,12 @@ async function main() {
     per.push({
       symbol,
       count: rows.length,
-      relaxId: sim.backtestRelaxId,
+      relaxId,
       sample: rows.slice(0, 2),
+      windowUsedMonths,
+      source: "simulation",
     });
-    console.log(`${symbol}: ${rows.length} (${sim.backtestRelaxId ?? "?"})`);
+    console.log(`${symbol}: ${rows.length} (${relaxId ?? "?"}) window=${windowUsedMonths}m source=simulation`);
   }
 
   const perf = summarizeBacktestPnlRows(allRows);
