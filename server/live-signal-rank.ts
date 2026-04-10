@@ -293,6 +293,7 @@ const hourlyRankEmitAt: number[] = [];
 
 const MAX_PER_HOUR = Math.max(1, Math.min(8, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "2", 10) || 2));
 
+// Daily capital gate: `getDailyCapitalUsedUsd` + `checkLiveCapitalBudget` (buffer pick + immediate rank path in routes).
 /** Hard daily debit cap (1 contract per alert: premium × 100). Env: DAILY_CAPITAL_LIMIT_USD */
 const DAILY_CAPITAL_LIMIT_USD = Math.max(
   500,
