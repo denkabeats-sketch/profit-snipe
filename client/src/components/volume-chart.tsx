@@ -631,6 +631,15 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 <Badge variant="outline" className="font-mono text-xs">
                   Gamma: {Number(highlightedTrade?.gamma).toFixed(4)}
                 </Badge>
+                {highlightedTrade?.rankScore != null && highlightedTrade?.rankLabel != null && (
+                  <Badge
+                    variant="outline"
+                    className="font-mono text-xs border-amber-400/40 text-amber-200 bg-amber-400/10"
+                    title="Live rank (0–100)"
+                  >
+                    {highlightedTrade.rankLabel} · {Number(highlightedTrade.rankScore)}
+                  </Badge>
+                )}
               </div>
             </div>
             <DialogTitle className="text-lg sm:text-2xl font-display font-bold pt-2 flex items-center gap-2 sm:gap-3">

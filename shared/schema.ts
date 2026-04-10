@@ -34,6 +34,9 @@ export const optionTrades = pgTable("option_trades", {
   openingLow: numeric("opening_low"),
   /** Snapshotted at alert generation (3–5); avoids live price ORB drift vs table. */
   filterHits: integer("filter_hits"),
+  /** Live rank layer only (0–100); null for legacy / backfilled rows. */
+  rankScore: integer("rank_score"),
+  rankLabel: text("rank_label"), // A+ | A | B
   timestamp: timestamp("timestamp").defaultNow().notNull(),
 });
 

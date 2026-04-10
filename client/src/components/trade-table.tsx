@@ -75,11 +75,12 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
   return (
     <Card className="flex flex-col overflow-hidden">
       <div className="overflow-x-auto flex-1">
-        <table className="w-full min-w-[840px] text-left border-collapse">
+        <table className="w-full min-w-[920px] text-left border-collapse">
           <thead>
             <tr className="border-b border-border/50 bg-muted/20 backdrop-blur-sm">
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans w-10"></th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Time</th>
+              <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans whitespace-nowrap">Rank</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans">Ticker</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Strike</th>
               <th className="px-2 sm:px-4 py-3 text-xs font-medium text-muted-foreground font-sans text-right">Premium</th>
@@ -93,7 +94,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
           <tbody className="font-mono text-sm divide-y divide-white/5">
             {visibleTrades.length === 0 && hiddenCount === 0 ? (
               <tr>
-                <td colSpan={10} className="px-4 py-8 text-center text-muted-foreground">
+                <td colSpan={11} className="px-4 py-8 text-center text-muted-foreground">
                   {filterType === "WATCHLIST" && watchlist.length === 0
                     ? "Star tickers using the ☆ icon to populate your watchlist feed."
                     : filterType === "WATCHLIST"
@@ -191,6 +192,25 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     <td className="px-2 sm:px-4 py-3 text-muted-foreground whitespace-nowrap">
                       {formatTimeET(trade.timestamp)}
                     </td>
+                    <td className="px-2 sm:px-4 py-3 whitespace-nowrap">
+                      {trade.rankScore != null && trade.rankLabel ? (
+                        <span
+                          className={cn(
+                            "text-[10px] font-black font-mono px-1.5 py-0.5 rounded border",
+                            trade.rankLabel === "A+"
+                              ? "text-amber-300 border-amber-400/50 bg-amber-400/10"
+                              : trade.rankLabel === "A"
+                                ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
+                                : "text-muted-foreground border-border/50 bg-muted/20",
+                          )}
+                          title="Live rank score (0–100)"
+                        >
+                          {trade.rankLabel} {trade.rankScore}
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground/50 text-xs">—</span>
+                      )}
+                    </td>
                     <td className="px-2 sm:px-4 py-3 font-bold text-foreground">
                       <div className="flex items-center gap-2">
                         {trade.symbol}
@@ -251,7 +271,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
               })}
               {hiddenCount > 0 && (
                 <tr>
-                  <td colSpan={10} className="px-4 py-6 text-center">
+                  <td colSpan={11} className="px-4 py-6 text-center">
                     <div className="flex flex-col items-center gap-2">
                       <div className="flex items-center gap-2 text-muted-foreground">
                         <Lock className="w-4 h-4" />

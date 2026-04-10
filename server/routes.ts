@@ -5,6 +5,7 @@ import type { Server } from "http";
 import passport from "passport";
 import { google } from "googleapis";
 import { storage } from "./storage";
+import { computeLiveSignalScore, decideLiveRankEmit } from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
   COND_GAMMA_MIN,
@@ -2050,18 +2051,37 @@ const MIN_PREMIUM      = 1.65;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
+let scannerRankDiagEtDate = "";
 const scannerDiagnostics: {
   lastRunAt: number;
   activeSymbols: number;
   blocked: Record<string, number>;
-  lastOutcome: "no_active_symbols" | "blocked" | "qualified";
+  lastOutcome: "no_active_symbols" | "blocked" | "qualified" | "rank_blocked";
   lastQualifiedTrade: null | { symbol: string; optionType: string; premium: number; expirationDate: string; strikePrice: number; at: number };
+  rank: {
+    qualifiedCandidates: number;
+    blockedByRank: number;
+    lastBlockReason: string | null;
+    lastScore: number | null;
+    lastLabel: string | null;
+    sentTodayAtLastDecision: number | null;
+    floorAtLastDecision: number | null;
+  };
 } = {
   lastRunAt: 0,
   activeSymbols: 0,
   blocked: {},
   lastOutcome: "blocked",
   lastQualifiedTrade: null,
+  rank: {
+    qualifiedCandidates: 0,
+    blockedByRank: 0,
+    lastBlockReason: null,
+    lastScore: null,
+    lastLabel: null,
+    sentTodayAtLastDecision: null,
+    floorAtLastDecision: null,
+  },
 };
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
@@ -2700,6 +2720,12 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`).catch((e) => {
     console.warn("Could not ensure option_trades.filter_hits column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS rank_score integer`).catch((e) => {
+    console.warn("Could not ensure option_trades.rank_score column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS rank_label text`).catch((e) => {
+    console.warn("Could not ensure option_trades.rank_label column:", String(e));
   });
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
@@ -3775,6 +3801,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           strikePrice: Number(trade.strikePrice),
           at: Date.now(),
         };
+        const etNow = todayET();
+        if (etNow !== scannerRankDiagEtDate) {
+          scannerRankDiagEtDate = etNow;
+          scannerDiagnostics.rank.qualifiedCandidates = 0;
+          scannerDiagnostics.rank.blockedByRank = 0;
+        }
+        scannerDiagnostics.rank.qualifiedCandidates += 1;
+
         // Race-safe: any alert for this symbol in the cooldown window blocks (any strike).
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
         const recentSameSymbol = await db.select({ id: optionTrades.id }).from(optionTrades).where(
@@ -3784,10 +3818,34 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
 
-        const inserted = await storage.insertTrade(trade as any);
+        const atMs = Date.now();
+        const ranked = computeLiveSignalScore(trade, atMs);
+        const rankDecision = await decideLiveRankEmit(db, etNow, ranked.score, atMs);
+        scannerDiagnostics.rank.lastScore = ranked.score;
+        scannerDiagnostics.rank.lastLabel = ranked.label;
+        scannerDiagnostics.rank.sentTodayAtLastDecision = rankDecision.sentToday;
+        scannerDiagnostics.rank.floorAtLastDecision = rankDecision.floor;
+
+        if (!rankDecision.ok) {
+          scannerDiagnostics.lastOutcome = "rank_blocked";
+          scannerDiagnostics.rank.blockedByRank += 1;
+          scannerDiagnostics.rank.lastBlockReason = rankDecision.reason;
+          console.log(
+            `📛 Rank layer: skip ${trade.symbol} ${trade.optionType} score=${ranked.score} (${ranked.label}) — ${rankDecision.reason} floor=${rankDecision.floor} sentToday=${rankDecision.sentToday}`,
+          );
+          return;
+        }
+
+        const inserted = await storage.insertTrade({
+          ...(trade as any),
+          rankScore: ranked.score,
+          rankLabel: ranked.label,
+        });
         lastAlertTime[trade.symbol] = Date.now();
         lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
-        console.log(`🎯 Alert: ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters confirmed`);
+        console.log(
+          `🎯 Alert: ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters · rank ${ranked.label} ${ranked.score}`,
+        );
 
         // Auto-create backtest position — track OPTION PREMIUM P&L using live option quotes only.
         // Entry premium is taken from the live Polygon option price when available, otherwise we
