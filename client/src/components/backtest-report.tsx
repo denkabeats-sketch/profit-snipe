@@ -5,8 +5,6 @@ import { TrendingUp, TrendingDown, Clock, CheckCircle, BarChart2, Play, Loader2,
 import { apiRequest } from "@/lib/queryClient";
 import type { BacktestPosition } from "@shared/schema";
 import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
-import type { BacktestPerformanceSummary, BacktestPnlRowInput } from "@shared/backtest-performance";
-import { summarizeBacktestPnlRows } from "@shared/backtest-performance";
 import { useToast } from "@/hooks/use-toast";
 
 interface Props {
@@ -146,17 +144,6 @@ function expTitle(): string {
 
 const OPTION_MULTIPLIER = 100;
 
-/** Map API trade rows to P&L inputs; same buckets as `summarizeBacktestPnlRows` / historical backtest. */
-function trackerTradesToPerfInputs(trades: any[] | undefined): BacktestPnlRowInput[] {
-  return (trades ?? [])
-    .map((t) => ({
-      pnlPct: Number(t.pnlPct),
-      entryPrice: Number(t.entryPrice),
-      tradeDate: String(t.tradeDate ?? ""),
-    }))
-    .filter((r) => Number.isFinite(r.pnlPct));
-}
-
 /** Debit to open one long option contract (premium per share × 100). Matches server backtest $ P&L basis. */
 function debitOneContract(entryPremium: number | string | null | undefined): number {
   const n = typeof entryPremium === "number" ? entryPremium : parseFloat(String(entryPremium ?? "0"));
@@ -192,15 +179,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const [pollingHistorical, setPollingHistorical] = useState(false);
 
   // All-symbol 3-month backtest matrix (Schwab-fed data)
-  const [polygonMatrix, setPolygonMatrix] = useState<Record<
-    string,
-    { trades: any[]; totalTrades: number; performance?: BacktestPerformanceSummary }
-  > | null>(null);
+  const [polygonMatrix, setPolygonMatrix] = useState<Record<string, { trades: any[]; totalTrades: number }> | null>(null);
   const [polygonMatrixLoading, setPolygonMatrixLoading] = useState(false);
   const [polygonMatrixError, setPolygonMatrixError] = useState<string | null>(null);
-  const [trackerSource, setTrackerSource] = useState<"none" | "api" | "db" | "timeout">("none");
-  /** Full-sample rollup from API (`/api/backtest/tracker-matrix`); matches main historical backtest P&L rules. */
-  const [trackerPerformanceSummary, setTrackerPerformanceSummary] = useState<BacktestPerformanceSummary | null>(null);
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
@@ -229,7 +210,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", "/api/broker/orders?scope=all&limit=5000");
       return res.json();
     },
-    refetchInterval: open && (tab === "live" || tab === "schwab") ? 5000 : false,
+    refetchInterval: open && (tab === "live" || tab === "schwab") ? 3000 : false,
     enabled: open && (tab === "live" || tab === "schwab"),
   });
   const brokerOrders = brokerOrdersResp?.orders ?? [];
@@ -244,94 +225,22 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     if (!open || tab !== "tracker") return;
     let cancelled = false;
     (async () => {
-      const withTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`timeout_${ms}ms`)), ms);
-        });
-        try {
-          return await Promise.race([promise, timeout]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      };
-      const sumTrades = (m: Record<string, unknown>): number =>
-        TRACKER_MATRIX_SYMBOLS.reduce((s, sym) => {
-          const r = m[sym] as { totalTrades?: number } | undefined;
-          return s + Number(r?.totalTrades ?? 0);
-        }, 0);
       try {
         setPolygonMatrixError(null);
-        setTrackerSource("none");
-        setTrackerPerformanceSummary(null);
         setPolygonMatrixLoading(true);
-        const readMatrix = async (url: string): Promise<Record<string, unknown>> => {
-          // Tracker simulation can legitimately take longer on cold starts/free tier.
-          const res = await withTimeout(apiRequest("GET", url), 90_000);
-          const json = await res.json();
-          if (!json || typeof json !== "object" || Array.isArray(json)) {
-            throw new Error("Invalid matrix payload");
-          }
-          return json as Record<string, unknown>;
-        };
-
-        let data = await readMatrix("/api/backtest/tracker-matrix?months=3");
-        // Retry path:
-        // 1) widen to 6 months with Schwab simulation still enabled
-        // 2) final DB-only fallback for previously saved runs
-        if (sumTrades(data) === 0) {
-          data = await readMatrix("/api/backtest/tracker-matrix?months=6");
-        }
-        if (sumTrades(data) === 0) {
-          data = await readMatrix("/api/backtest/tracker-matrix?months=6&source=db");
-        }
+        const res = await apiRequest("GET", "/api/backtest/tracker-matrix?months=3");
+        const data = (await res.json()) as Record<string, { trades: any[]; totalTrades: number }>;
         if (!cancelled) {
-          const ps = data.performanceSummary as BacktestPerformanceSummary | undefined;
-          setTrackerPerformanceSummary(ps && typeof ps === "object" && "totalTrades" in ps ? ps : null);
-          const merged: Record<string, { trades: any[]; totalTrades: number; performance?: BacktestPerformanceSummary }> =
-            {};
+          const merged: Record<string, { trades: any[]; totalTrades: number }> = {};
           for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-            const row = data[symbol] as { trades?: any[]; totalTrades?: number; performance?: BacktestPerformanceSummary } | undefined;
-            merged[symbol] = {
-              trades: Array.isArray(row?.trades) ? row!.trades : [],
-              totalTrades: Number(row?.totalTrades ?? 0),
-              performance: row?.performance,
-            };
+            merged[symbol] = data[symbol] ?? { trades: [], totalTrades: 0 };
           }
           setPolygonMatrix(merged);
-          setTrackerSource("api");
-          if (sumTrades(merged) === 0) {
-            setPolygonMatrixError("No tracker data found. Reconnect Schwab, then reopen this tab to replay 3-6 months.");
-          }
         }
       } catch (e: any) {
         if (!cancelled) {
-          try {
-            // Last-chance fast fallback so we never leave the user on a spinner.
-            const res = await withTimeout(apiRequest("GET", "/api/backtest/tracker-matrix?months=6&source=db"), 30_000);
-            const json = (await res.json()) as Record<string, unknown>;
-            const ps = json.performanceSummary as BacktestPerformanceSummary | undefined;
-            setTrackerPerformanceSummary(ps && typeof ps === "object" && "totalTrades" in ps ? ps : null);
-            const merged: Record<string, { trades: any[]; totalTrades: number; performance?: BacktestPerformanceSummary }> =
-              {};
-            for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-              const row = json[symbol] as { trades?: any[]; totalTrades?: number; performance?: BacktestPerformanceSummary } | undefined;
-              merged[symbol] = {
-                trades: Array.isArray(row?.trades) ? row!.trades : [],
-                totalTrades: Number(row?.totalTrades ?? 0),
-                performance: row?.performance,
-              };
-            }
-            setPolygonMatrix(merged);
-            setTrackerSource("db");
-            if (sumTrades(merged) === 0) {
-              setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
-            }
-          } catch {
-            setPolygonMatrix(null);
-            setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
-            setTrackerSource("timeout");
-          }
+          setPolygonMatrix(null);
+          setPolygonMatrixError("3-month backtest (all symbols) failed – see server logs.");
         }
       } finally {
         if (!cancelled) setPolygonMatrixLoading(false);
@@ -1054,84 +963,45 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             {polygonMatrixError && (
               <div className="text-xs text-red-400">{polygonMatrixError}</div>
             )}
-            <div className="text-[10px] text-muted-foreground">
-              source={trackerSource} | tracker_mode=historical_only
-            </div>
             {polygonMatrix && !polygonMatrixLoading && (
               <>
                 {(() => {
-                  const fallbackPerf = summarizeBacktestPnlRows(
-                    TRACKER_MATRIX_SYMBOLS.flatMap((sym) => trackerTradesToPerfInputs(polygonMatrix[sym]?.trades)),
-                  );
-                  const perf = trackerPerformanceSummary ?? fallbackPerf;
-                  const fullSample = trackerPerformanceSummary != null;
+                  let totalTrades = 0, wins = 0, losses = 0, flats = 0;
+                  let grossGain = 0, grossLoss = 0;
                   let totalInvestedPoly = 0;
                   for (const symbol of TRACKER_MATRIX_SYMBOLS) {
                     const r = polygonMatrix[symbol];
-                    if (!r?.trades) continue;
+                    if (!r || !Array.isArray(r.trades)) continue;
+                    totalTrades += r.totalTrades ?? r.trades.length;
                     for (const t of r.trades as any[]) {
                       const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
                       totalInvestedPoly += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
+                      const pnl = typeof t.pnlPct === "number" ? t.pnlPct : Number(t.pnlPct ?? 0);
+                      if (t.exitReason === "PROFIT_TARGET" && pnl > 0) {
+                        wins++; grossGain += pnl;
+                      } else if (t.exitReason === "STOP_LOSS" || pnl < -1) {
+                        losses++; grossLoss += Math.abs(pnl);
+                      } else {
+                        flats++;
+                      }
                     }
                   }
-                  const decisive = perf.wins + perf.losses;
-                  const pfVal = perf.profitFactor >= 99 ? "∞" : perf.profitFactor > 0 ? `${perf.profitFactor.toFixed(2)}×` : "—";
+                  const decisive = wins + losses;
+                  const winRatePoly = decisive ? (wins / decisive) * 100 : 0;
+                  const lossRatePoly = decisive ? (losses / decisive) * 100 : 0;
+                  const avgWinPoly = wins ? grossGain / wins : 0;
+                  const avgLossPoly = losses ? -(grossLoss / losses) : 0;
+                  const pfPoly = grossLoss > 0 ? grossGain / grossLoss : wins > 0 ? Infinity : 0;
                   return (
                     <StatCards
                       cards={[
-                        {
-                          label: "Total Trades",
-                          value: String(perf.totalTrades),
-                          sub: fullSample ? `${TRACKER_MATRIX_SYMBOLS.length} symbols · full sample` : `${TRACKER_MATRIX_SYMBOLS.length} symbols · from table rows`,
-                          color: "text-primary",
-                        },
-                        {
-                          label: "Win Rate",
-                          value: decisive ? `${perf.winRate.toFixed(1)}%` : "—",
-                          sub: `${perf.wins} wins · ${perf.flats} flats`,
-                          color: perf.winRate >= 50 ? "text-emerald-400" : decisive > 0 ? "text-orange-400" : "text-muted-foreground",
-                        },
-                        {
-                          label: "Loss Rate",
-                          value: decisive ? `${perf.lossRate.toFixed(1)}%` : "—",
-                          sub: `${perf.losses} losses`,
-                          color: perf.lossRate > 50 ? "text-red-400" : perf.lossRate > 0 ? "text-orange-400" : "text-muted-foreground",
-                        },
-                        {
-                          label: "Avg Win",
-                          value: perf.wins ? `+${perf.avgWinPct.toFixed(2)}%` : "—",
-                          sub: "per winner",
-                          color: "text-emerald-400",
-                        },
-                        {
-                          label: "Avg Loss",
-                          value: perf.losses ? `${perf.avgLossPct.toFixed(2)}%` : "—",
-                          sub: "per loser",
-                          color: "text-red-400",
-                        },
-                        {
-                          label: "Profit Factor",
-                          value: pfVal,
-                          sub: "Σ win pnl% ÷ |Σ loss pnl%|",
-                          color:
-                            perf.profitFactor >= 99 || perf.profitFactor >= 1
-                              ? "text-emerald-400"
-                              : perf.profitFactor > 0
-                                ? "text-red-400"
-                                : "text-muted-foreground",
-                        },
-                        {
-                          label: "Max Drawdown",
-                          value: formatInvested(perf.maxDrawdownDollar),
-                          sub: "1 contract · chronological",
-                          color: "text-amber-400",
-                        },
-                        {
-                          label: "Total invested",
-                          value: formatInvested(totalInvestedPoly),
-                          sub: "from rows shown in table (≤20 / symbol)",
-                          color: "text-sky-400",
-                        },
+                        { label: "Total Trades", value: String(totalTrades), sub: `${TRACKER_MATRIX_SYMBOLS.length} symbols`, color: "text-primary" },
+                        { label: "Win Rate", value: decisive ? `${winRatePoly.toFixed(0)}%` : "—", sub: `${wins} wins`, color: winRatePoly >= 50 ? "text-emerald-400" : decisive > 0 ? "text-orange-400" : "text-muted-foreground" },
+                        { label: "Loss Rate", value: decisive ? `${lossRatePoly.toFixed(0)}%` : "—", sub: `${losses} losses`, color: lossRatePoly > 50 ? "text-red-400" : lossRatePoly > 0 ? "text-orange-400" : "text-muted-foreground" },
+                        { label: "Avg Win", value: wins ? `+${avgWinPoly.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
+                        { label: "Avg Loss", value: losses ? `${avgLossPoly.toFixed(1)}%` : "—", sub: "per loser", color: "text-red-400" },
+                        { label: "Profit Factor", value: pfPoly === Infinity ? "∞" : pfPoly > 0 ? `${pfPoly.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: pfPoly >= 1 ? "text-emerald-400" : pfPoly > 0 ? "text-red-400" : "text-muted-foreground" },
+                        { label: "Total invested", value: formatInvested(totalInvestedPoly), sub: "simulated · 1 contract / trade", color: "text-sky-400" },
                       ]}
                     />
                   );
@@ -1140,9 +1010,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 <p className="text-[10px] text-muted-foreground leading-relaxed max-w-3xl">
                   Schwab equity minutes for ORB and 5m breakout (same structure as live), live-style 5-factor alert
                   scoring, and model option prices (historical option tape is unavailable; flow is scaled from equity
-                  volume). Summary stats use the same P&amp;L buckets as the main historical backtest: win if pnl% &gt;
-                  0, loss if pnl% &lt; −5%, flat otherwise. Aggregate cards use the full simulated sample when the API
-                  provides it; the table still lists up to 20 recent rows per symbol.
+                  volume). Targets at least 10 trades per symbol when data allows.
                 </p>
 
                 <div className="flex items-center justify-between mt-4">
@@ -1180,20 +1048,25 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             </tr>
                           );
                         }
-                        const symPerf =
-                          r.performance ?? summarizeBacktestPnlRows(trackerTradesToPerfInputs(r.trades));
-                        const w = symPerf.wins;
-                        const l = symPerf.losses;
-                        const dec = w + l;
-                        const wr = symPerf.winRate;
-                        const avgW = symPerf.avgWinPct;
-                        const avgL = symPerf.avgLossPct;
-                        const pf = symPerf.profitFactor;
+                        let w = 0, l = 0, f = 0, gain = 0, loss = 0;
                         let symInvest = 0;
                         for (const t of r.trades as any[]) {
                           const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
                           symInvest += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
+                          const pnl = typeof t.pnlPct === "number" ? t.pnlPct : Number(t.pnlPct ?? 0);
+                          if (t.exitReason === "PROFIT_TARGET" && pnl > 0) {
+                            w++; gain += pnl;
+                          } else if (t.exitReason === "STOP_LOSS" || pnl < -1) {
+                            l++; loss += Math.abs(pnl);
+                          } else {
+                            f++;
+                          }
                         }
+                        const dec = w + l;
+                        const wr = dec ? (w / dec) * 100 : 0;
+                        const avgW = w ? gain / w : 0;
+                        const avgL = l ? -(loss / l) : 0;
+                        const pf = loss > 0 ? gain / loss : w > 0 ? Infinity : 0;
                         return (
                           <tr key={symbol} className="border-t border-border/40 hover:bg-card/40">
                             <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
@@ -1208,12 +1081,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <td className="px-3 py-2 text-right font-mono text-red-400">
                               {l ? `${avgL.toFixed(1)}%` : "—"}
                             </td>
-                            <td
-                              className={`px-3 py-2 text-right font-mono ${
-                                pf >= 99 || pf >= 1 ? "text-emerald-400" : pf > 0 ? "text-red-400" : "text-muted-foreground"
-                              }`}
-                            >
-                              {pf >= 99 ? "∞" : pf > 0 ? `${pf.toFixed(2)}×` : "—"}
+                            <td className={`px-3 py-2 text-right font-mono ${pf >= 1 ? "text-emerald-400" : pf > 0 ? "text-red-400" : "text-muted-foreground"}`}>
+                              {pf === Infinity ? "∞" : pf > 0 ? `${pf.toFixed(2)}×` : "—"}
                             </td>
                           </tr>
                         );

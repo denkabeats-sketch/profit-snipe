@@ -10,7 +10,6 @@ interface HistoricalTrade {
   direction: "LONG" | "SHORT";
   optionType: "CALL" | "PUT";
   strikePrice: number;
-  expirationDate: string;
   entryPrice: number;
   exitPrice: number;
   stockEntryPrice: number;
@@ -36,10 +35,6 @@ interface BacktestResult {
   symbolsProcessed: number;
   dateRange: { from: string; to: string };
   monthsBack: number;
-  minTradesRequiredPerSymbol?: number;
-  backtestSampleValid?: boolean;
-  symbolsBelowMinimum?: string[];
-  perSymbol?: Record<string, { trades: number; wins: number; losses: number; flat: number; winRate: number; avgWinPct: number }>;
 }
 
 interface Props {
@@ -65,7 +60,7 @@ function pnlColor(pnl: number) {
 }
 
 export function HistoricalBacktest({ open, onOpenChange }: Props) {
-  const [months, setMonths] = useState(24);
+  const [months, setMonths] = useState(3);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -90,7 +85,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
       }
 
       let polls = 0;
-      const maxPolls = 400;
+      const maxPolls = 150;
       const poll = async (): Promise<void> => {
         if (++polls > maxPolls) {
           setError("Backtest timed out — check server logs or try again.");
@@ -185,7 +180,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
           <div className="flex flex-col items-center justify-center py-16 gap-4">
             <Loader2 className="w-10 h-10 animate-spin text-primary" />
             <p className="font-display text-lg text-muted-foreground">Fetching real market data…</p>
-            <p className="text-sm text-muted-foreground/60">Pulling Schwab 1m equity history (full lookback, chunked by week) and simulating ORB + gamma-qualified options across all symbols. Longer windows take several minutes.</p>
+            <p className="text-sm text-muted-foreground/60">Pulling Schwab 1m equity history and simulating ORB + gamma-qualified options across all symbols. May take 1–3 minutes.</p>
           </div>
         )}
 
@@ -201,17 +196,6 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
             <div className="text-xs text-muted-foreground/60 text-center">
               {result.dateRange.from} → {result.dateRange.to} · {result.symbolsProcessed} symbols · {result.totalTrades} total alerts
             </div>
-
-            {result.backtestSampleValid === false && (
-              <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-sm">
-                <p className="font-semibold">Sample size below minimum per symbol</p>
-                <p className="mt-1 text-xs text-amber-100/80">
-                  Each ticker should have at least {result.minTradesRequiredPerSymbol ?? 20} real ORB-filtered signals. Short windows or strict filters can leave gaps.
-                  Try 12–24 months. Symbols still short:{" "}
-                  <span className="font-mono">{(result.symbolsBelowMinimum ?? []).join(", ") || "—"}</span>
-                </p>
-              </div>
-            )}
 
             {/* Summary stats */}
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -322,8 +306,6 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                         <th className="text-left px-3 py-2">Date</th>
                         <th className="text-left px-3 py-2">Symbol</th>
                         <th className="text-left px-3 py-2">Type</th>
-                        <th className="text-right px-3 py-2">Strike</th>
-                        <th className="text-left px-3 py-2">Expiry</th>
                         <th className="text-right px-3 py-2">Break%</th>
                         <th className="text-right px-3 py-2">Entry</th>
                         <th className="text-right px-3 py-2">Invested</th>
@@ -340,8 +322,6 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                           <td className="px-3 py-2">
                             <span className={t.optionType === "CALL" ? "text-emerald-400 font-bold" : "text-red-400 font-bold"}>{t.optionType}</span>
                           </td>
-                          <td className="px-3 py-2 text-right font-mono text-muted-foreground">{t.strikePrice}</td>
-                          <td className="px-3 py-2 font-mono text-muted-foreground text-[10px]">{t.expirationDate || "—"}</td>
                           <td className="px-3 py-2 text-right font-mono text-muted-foreground">{(t.breakPct * 100).toFixed(2)}%</td>
                           <td className="px-3 py-2 text-right font-mono">${t.entryPrice.toFixed(2)}</td>
                           <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(t.entryPrice))}</td>
