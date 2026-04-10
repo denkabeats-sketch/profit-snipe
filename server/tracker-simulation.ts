@@ -242,21 +242,6 @@ const BACKTEST_RELAXATION_STEPS: BacktestRelaxProfile[] = [
     alertCooldownMs: 45 * 1000,
     directionLockMs: 90 * 1000,
   },
-  /** Backtest-only: last step for sparse tickers when 6m + daily fallback still under min trades. */
-  {
-    id: "r11_min2_extra",
-    gammaMin: 0.0023,
-    fillGammaMin: 0.0018,
-    volAbsMin: 300,
-    blockMin: 75,
-    notionalMin: 11_000,
-    volOiSlack: 260,
-    orbEps: 0.00155,
-    breakMul: 0.5,
-    minFilterHits: 2,
-    alertCooldownMs: 30 * 1000,
-    directionLockMs: 60 * 1000,
-  },
 ];
 
 /** Same numeric gates as `r10_min2_signal_cap`; used only when logging the daily-OHLC fallback path. */
@@ -1215,13 +1200,6 @@ export async function getOrRunTrackerSimulation(opts: {
   months: number;
   minTrades?: number;
   schwabFetch: SchwabFetch;
-  /**
-   * Use adaptive relaxation (same as ≤3m tracker matrix). Set for e.g. 6m per-symbol fallback
-   * so the wider window is not stuck on strict LIVE-only filters.
-   */
-  adaptiveRelaxation?: boolean;
-  /** Skip read/write of `simCache` (tracker-matrix should always reflect latest replay). */
-  noSimCache?: boolean;
 }): Promise<{
   trades: TrackerSimTradeRow[];
   source: "simulation" | "cache" | "none";
@@ -1234,28 +1212,26 @@ export async function getOrRunTrackerSimulation(opts: {
   cutoff.setMonth(cutoff.getMonth() - requestedMonths);
   const cutoffYmd = cutoff.toISOString().slice(0, 10);
   const minTradesCollect = Math.max(1, Math.min(40, opts.minTrades ?? 10));
-  const useAdaptive =
-    opts.adaptiveRelaxation ?? (requestedMonths <= 3);
-  const targetWindowTrades = Math.max(TRACKER_WINDOW_MIN_TRADES, minTradesCollect);
-  const cacheKey = `${symbol.toUpperCase()}:${requestedMonths}:${months}:v20:${useAdaptive ? "adapt" : "std"}`;
-  const noSimCache = opts.noSimCache === true;
-  if (!noSimCache) {
-    const hit = simCache.get(cacheKey);
-    if (
-      hit &&
-      Date.now() - hit.at < CACHE_TTL_MS &&
-      hit.trades.length > 0 &&
-      (!useAdaptive || hit.trades.length >= targetWindowTrades)
-    ) {
-      return { trades: hit.trades, source: "cache", backtestRelaxId: hit.relaxId };
-    }
+  const shortWindow = requestedMonths <= 3;
+  const targetWindowTrades = shortWindow
+    ? TRACKER_WINDOW_MIN_TRADES
+    : Math.max(TRACKER_WINDOW_MIN_TRADES, minTradesCollect);
+  const cacheKey = `${symbol.toUpperCase()}:${requestedMonths}:${months}:v18:${shortWindow ? "adapt" : "std"}`;
+  const hit = simCache.get(cacheKey);
+  if (
+    hit &&
+    Date.now() - hit.at < CACHE_TTL_MS &&
+    hit.trades.length > 0 &&
+    (!shortWindow || hit.trades.length >= targetWindowTrades)
+  ) {
+    return { trades: hit.trades, source: "cache", backtestRelaxId: hit.relaxId };
   }
 
   let trades: TrackerSimTradeRow[] = [];
   let allMinLen = 0;
   let relaxUsed: BacktestRelaxProfile = LIVE_BACKTEST_RELAX;
 
-  if (!useAdaptive) {
+  if (!shortWindow) {
     const orb = await collectOrbSignals(
       symbol,
       months,
@@ -1270,7 +1246,7 @@ export async function getOrRunTrackerSimulation(opts: {
   } else {
     let best: { trades: TrackerSimTradeRow[]; relax: BacktestRelaxProfile; allMinLen: number } | null = null;
     for (let si = 0; si < BACKTEST_RELAXATION_STEPS.length; si++) {
-      const relax = BACKTEST_RELAXATION_STEPS[si]!;
+      const relax = BACKTEST_RELAXATION_STEPS[si];
       const maxSignals = 260 + si * 100;
       const orb = await collectOrbSignals(
         symbol,
@@ -1319,7 +1295,7 @@ export async function getOrRunTrackerSimulation(opts: {
   }
 
   const source: "simulation" | "none" = trades.length ? "simulation" : "none";
-  if (!noSimCache && (trades.length > 0 || allMinLen > 200)) {
+  if (trades.length > 0 || allMinLen > 200) {
     simCache.set(cacheKey, { at: Date.now(), trades, relaxId: relaxUsed.id });
   }
   return { trades, source, backtestRelaxId: relaxUsed.id };
