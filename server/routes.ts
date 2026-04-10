@@ -5008,36 +5008,29 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           out.performanceSummary = summarizeBacktestPnlRows(flat);
         };
 
-        const batch = 10;
         let simulatedSymbols = 0;
         const startedAt = Date.now();
-        // 35 symbols × (3m + possible 6m Schwab replay) needs more wall time than 55s or the
-        // route returns a half-filled matrix. Cap ~100s to stay within typical edge timeouts.
-        const MAX_ROUTE_MS = 98_000;
+        // Sequential symbols: one simulation at a time keeps RSS low (parallel runs multiplied
+        // minute-bar + signal buffers). Wall time rises; allow a longer budget if proxy permits.
+        const MAX_ROUTE_MS = 180_000;
         const MAX_SIM_MS_PER_SYMBOL = 11_000;
 
         // Keep 3-month backtest simulation-first (real replay), and only use DB
         // when explicitly requested via source=db.
         if (fromDbOnly) {
-          const DB_BATCH = 8;
-          for (let i = 0; i < dbSymbols.length; i += DB_BATCH) {
-            const slice = dbSymbols.slice(i, i + DB_BATCH);
-            await Promise.all(
-              slice.map(async (sym) => {
-                const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
-                const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
-                const perfRows = toPerfRows(merged);
-                perfBySym.set(sym, perfRows);
-                out[sym] = {
-                  trades: merged,
-                  totalTrades: merged.length,
-                  simulated: false,
-                  source: "db",
-                  windowUsedMonths: months,
-                  performance: summarizeBacktestPnlRows(perfRows),
-                };
-              }),
-            );
+          for (const sym of dbSymbols) {
+            const dbTrades = await loadTrackerTradesFromDb(sym, Math.max(months, 6));
+            const merged = dedupeAndSortTrades(dbTrades).slice(0, 20);
+            const perfRows = toPerfRows(merged);
+            perfBySym.set(sym, perfRows);
+            out[sym] = {
+              trades: merged,
+              totalTrades: merged.length,
+              simulated: false,
+              source: "db",
+              windowUsedMonths: months,
+              performance: summarizeBacktestPnlRows(perfRows),
+            };
           }
         }
 
@@ -5057,71 +5050,65 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           if (matrixCacheTtlMs > 0 && totalTrades > 0) trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
           return out;
         }
-        for (let i = 0; i < needsSim.length; i += batch) {
+        for (const sym of needsSim) {
           if (Date.now() - startedAt > MAX_ROUTE_MS) break;
-          const slice = needsSim.slice(i, i + batch);
-          await Promise.all(
-            slice.map(async (sym) => {
-              try {
-                let usedMonths = months;
-                let sim = await withTimeout(getOrRunTrackerSimulation({
-                  symbol: sym,
-                  months,
-                  minTrades: TRACKER_WINDOW_MIN_TRADES,
-                  schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
-                  bypassSimCache: true,
-                }), MAX_SIM_MS_PER_SYMBOL);
-                // 3m default; if this symbol remains sparse, fallback that symbol to 6m only.
-                let simRowsRaw = sim.trades;
-                if (months <= 3 && simRowsRaw.length < TRACKER_WINDOW_MIN_TRADES) {
-                  const sim6 = await withTimeout(getOrRunTrackerSimulation({
-                    symbol: sym,
-                    months: 6,
-                    minTrades: TRACKER_WINDOW_MIN_TRADES,
-                    schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
-                    bypassSimCache: true,
-                  }), MAX_SIM_MS_PER_SYMBOL);
-                  if (sim6.trades.length > simRowsRaw.length) {
-                    sim = sim6;
-                    simRowsRaw = sim6.trades;
-                    usedMonths = 6;
-                  }
-                }
-                if (simRowsRaw.length > 0) {
-                  const todayYmd = todayET();
-                  const simRows = dedupeAndSortTrades(
-                    simRowsRaw
-                      .filter((t) => String(t.tradeDate ?? "") < todayYmd)
-                      .map((t) => ({
-                      symbol: t.symbol,
-                      tradeDate: t.tradeDate,
-                      entryPrice: t.entryPrice,
-                      exitPrice: t.exitPrice,
-                      pnlPct: t.pnlPct,
-                      exitReason: t.exitReason,
-                      optionType: t.optionType,
-                      strikePrice: t.strikePrice,
-                      expirationDate: t.expirationDate,
-                    })),
-                  );
-                  const perfRows = toPerfRows(simRows);
-                  perfBySym.set(sym, perfRows);
-                  const selected = simRows.slice(0, 20);
-                  out[sym] = {
-                    trades: selected,
-                    totalTrades: simRows.length,
-                    simulated: true,
-                    source: "simulation",
-                    windowUsedMonths: usedMonths as 3 | 6 | number,
-                    performance: summarizeBacktestPnlRows(perfRows),
-                  };
-                  simulatedSymbols++;
-                }
-              } catch (e) {
-                console.warn(`tracker-matrix ${sym}:`, String(e));
+          try {
+            let usedMonths = months;
+            let sim = await withTimeout(getOrRunTrackerSimulation({
+              symbol: sym,
+              months,
+              minTrades: TRACKER_WINDOW_MIN_TRADES,
+              schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
+              bypassSimCache: true,
+            }), MAX_SIM_MS_PER_SYMBOL);
+            let simRowsRaw = sim.trades;
+            if (months <= 3 && simRowsRaw.length < TRACKER_WINDOW_MIN_TRADES) {
+              const sim6 = await withTimeout(getOrRunTrackerSimulation({
+                symbol: sym,
+                months: 6,
+                minTrades: TRACKER_WINDOW_MIN_TRADES,
+                schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
+                bypassSimCache: true,
+              }), MAX_SIM_MS_PER_SYMBOL);
+              if (sim6.trades.length > simRowsRaw.length) {
+                sim = sim6;
+                simRowsRaw = sim6.trades;
+                usedMonths = 6;
               }
-            }),
-          );
+            }
+            if (simRowsRaw.length > 0) {
+              const todayYmd = todayET();
+              const simRows = dedupeAndSortTrades(
+                simRowsRaw
+                  .filter((t) => String(t.tradeDate ?? "") < todayYmd)
+                  .map((t) => ({
+                  symbol: t.symbol,
+                  tradeDate: t.tradeDate,
+                  entryPrice: t.entryPrice,
+                  exitPrice: t.exitPrice,
+                  pnlPct: t.pnlPct,
+                  exitReason: t.exitReason,
+                  optionType: t.optionType,
+                  strikePrice: t.strikePrice,
+                  expirationDate: t.expirationDate,
+                })),
+              );
+              const perfRows = toPerfRows(simRows);
+              perfBySym.set(sym, perfRows);
+              const selected = simRows.slice(0, 20);
+              out[sym] = {
+                trades: selected,
+                totalTrades: simRows.length,
+                simulated: true,
+                source: "simulation",
+                windowUsedMonths: usedMonths as 3 | 6 | number,
+                performance: summarizeBacktestPnlRows(perfRows),
+              };
+              simulatedSymbols++;
+            }
+          } catch (e) {
+            console.warn(`tracker-matrix ${sym}:`, String(e));
+          }
         }
         // Ensure every matrix row exists so the UI never sees undefined keys after timeouts/errors.
         const emptyPerf = summarizeBacktestPnlRows([]);

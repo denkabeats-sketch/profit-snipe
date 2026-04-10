@@ -564,33 +564,20 @@ export async function startBacktestJob(
   // Run async — compatibility stub.
   (async () => {
     try {
-      console.log(`🚀 Historical backtest: processing ${SYMBOLS.length} symbols...`);
-      const symTradeLists: HistoricalTrade[][] = SYMBOLS.map(() => []);
+      console.log(`🚀 Historical backtest: processing ${SYMBOLS.length} symbols (sequential, low memory)...`);
       let done = 0;
 
-      /** Default 1: full 1m history per symbol in memory — parallelism multiplies RSS. Cap 2 for larger instances. */
-      const rawPar = parseInt(String(process.env.HISTORICAL_BACKTEST_PARALLEL ?? "1"), 10);
-      const PARALLEL_SYMBOLS = Math.min(2, Math.max(1, Number.isFinite(rawPar) ? rawPar : 1));
-      for (let off = 0; off < SYMBOLS.length; off += PARALLEL_SYMBOLS) {
-        const batch = SYMBOLS.slice(off, off + PARALLEL_SYMBOLS);
-        await Promise.all(
-          batch.map(async (symbol, j) => {
-            const i = off + j;
-            const symTrades: HistoricalTrade[] = [];
-            const ok = await processSymbol(symbol, fromStr, toStr, symTrades, schwabFetch, monthsBack);
-            if (ok) {
-              symbolsProcessed++;
-              symTradeLists[i] = symTrades;
-            }
-            done++;
-            backtestJob.symbolsDone = done;
-            backtestJob.progress = Math.round((done / SYMBOLS.length) * 100);
-            console.log(`  📊 ${symbol} done (${done}/${SYMBOLS.length}) — ${symTrades.length} signals`);
-          }),
-        );
+      for (let i = 0; i < SYMBOLS.length; i++) {
+        const symbol = SYMBOLS[i];
+        const before = allTrades.length;
+        const ok = await processSymbol(symbol, fromStr, toStr, allTrades, schwabFetch, monthsBack);
+        if (ok) symbolsProcessed++;
+        done++;
+        backtestJob.symbolsDone = done;
+        backtestJob.progress = Math.round((done / SYMBOLS.length) * 100);
+        const symCount = allTrades.length - before;
+        console.log(`  📊 ${symbol} done (${done}/${SYMBOLS.length}) — ${symCount} signals`);
       }
-
-      for (const list of symTradeLists) allTrades.push(...list);
       backtestJob.result = buildResult(allTrades, symbolsProcessed, fromStr, toStr, monthsBack);
       backtestJob.status = "done";
       const r = backtestJob.result;
