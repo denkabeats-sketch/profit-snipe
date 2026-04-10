@@ -194,10 +194,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   // All-symbol 3-month backtest matrix (Schwab-fed data)
   const [polygonMatrix, setPolygonMatrix] = useState<Record<
     string,
-    { trades: any[]; totalTrades: number; performance?: BacktestPerformanceSummary }
+    {
+      trades: any[];
+      totalTrades: number;
+      windowUsedMonths?: number;
+      meetsWindowMin?: boolean;
+      performance?: BacktestPerformanceSummary;
+    }
   > | null>(null);
   const [polygonMatrixLoading, setPolygonMatrixLoading] = useState(false);
   const [polygonMatrixError, setPolygonMatrixError] = useState<string | null>(null);
+  const [polygonMatrixWarn, setPolygonMatrixWarn] = useState<string | null>(null);
   const [trackerSource, setTrackerSource] = useState<"none" | "api" | "db" | "timeout">("none");
   /** Full-sample rollup from API (`/api/backtest/tracker-matrix`); matches main historical backtest P&L rules. */
   const [trackerPerformanceSummary, setTrackerPerformanceSummary] = useState<BacktestPerformanceSummary | null>(null);
@@ -262,12 +269,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         }, 0);
       try {
         setPolygonMatrixError(null);
+        setPolygonMatrixWarn(null);
         setTrackerSource("none");
         setTrackerPerformanceSummary(null);
         setPolygonMatrixLoading(true);
         const readMatrix = async (url: string): Promise<Record<string, unknown>> => {
-          // Tracker simulation can legitimately take longer on cold starts/free tier.
-          const res = await withTimeout(apiRequest("GET", url), 90_000);
+          // Per-symbol Schwab replay can exceed 90s on cold starts; no DB fallback — wait for full sim.
+          const res = await withTimeout(apiRequest("GET", url), 150_000);
           const json = await res.json();
           if (!json || typeof json !== "object" || Array.isArray(json)) {
             throw new Error("Invalid matrix payload");
@@ -275,63 +283,68 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
           return json as Record<string, unknown>;
         };
 
-        let data = await readMatrix("/api/backtest/tracker-matrix?months=3");
-        // Retry path:
-        // 1) widen to 6 months with Schwab simulation still enabled
-        // 2) final DB-only fallback for previously saved runs
-        if (sumTrades(data) === 0) {
-          data = await readMatrix("/api/backtest/tracker-matrix?months=6");
-        }
-        if (sumTrades(data) === 0) {
-          data = await readMatrix("/api/backtest/tracker-matrix?months=6&source=db");
-        }
+        // Primary request is 3m; server widens each sparse symbol to 6m with adaptive filters.
+        const data = await readMatrix("/api/backtest/tracker-matrix?months=3");
         if (!cancelled) {
           const ps = data.performanceSummary as BacktestPerformanceSummary | undefined;
           setTrackerPerformanceSummary(ps && typeof ps === "object" && "totalTrades" in ps ? ps : null);
-          const merged: Record<string, { trades: any[]; totalTrades: number; performance?: BacktestPerformanceSummary }> =
-            {};
+          const merged: Record<
+            string,
+            {
+              trades: any[];
+              totalTrades: number;
+              windowUsedMonths?: number;
+              meetsWindowMin?: boolean;
+              performance?: BacktestPerformanceSummary;
+            }
+          > = {};
           for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-            const row = data[symbol] as { trades?: any[]; totalTrades?: number; performance?: BacktestPerformanceSummary } | undefined;
+            const row = data[symbol] as
+              | {
+                  trades?: any[];
+                  totalTrades?: number;
+                  windowUsedMonths?: number;
+                  meetsWindowMin?: boolean;
+                  performance?: BacktestPerformanceSummary;
+                }
+              | undefined;
             merged[symbol] = {
               trades: Array.isArray(row?.trades) ? row!.trades : [],
               totalTrades: Number(row?.totalTrades ?? 0),
+              windowUsedMonths:
+                row?.windowUsedMonths !== undefined && Number.isFinite(Number(row.windowUsedMonths))
+                  ? Number(row.windowUsedMonths)
+                  : undefined,
+              meetsWindowMin: typeof row?.meetsWindowMin === "boolean" ? row.meetsWindowMin : undefined,
               performance: row?.performance,
             };
           }
           setPolygonMatrix(merged);
           setTrackerSource("api");
           if (sumTrades(merged) === 0) {
-            setPolygonMatrixError("No tracker data found. Reconnect Schwab, then reopen this tab to replay 3-6 months.");
+            setPolygonMatrixWarn(null);
+            setPolygonMatrixError("No simulated tracker data. Reconnect Schwab and reopen this tab.");
+          } else {
+            setPolygonMatrixWarn(null);
+            const shortCount = TRACKER_MATRIX_SYMBOLS.filter(
+              (sym) => (merged[sym]?.totalTrades ?? 0) > 0 && merged[sym]?.meetsWindowMin === false,
+            ).length;
+            if (shortCount > 0) {
+              setPolygonMatrixWarn(
+                `${shortCount} symbol(s) still below 10 trades after 6m adaptive replay (Schwab replay, not DB).`,
+              );
+            }
           }
         }
       } catch (e: any) {
         if (!cancelled) {
-          try {
-            // Last-chance fast fallback so we never leave the user on a spinner.
-            const res = await withTimeout(apiRequest("GET", "/api/backtest/tracker-matrix?months=6&source=db"), 30_000);
-            const json = (await res.json()) as Record<string, unknown>;
-            const ps = json.performanceSummary as BacktestPerformanceSummary | undefined;
-            setTrackerPerformanceSummary(ps && typeof ps === "object" && "totalTrades" in ps ? ps : null);
-            const merged: Record<string, { trades: any[]; totalTrades: number; performance?: BacktestPerformanceSummary }> =
-              {};
-            for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-              const row = json[symbol] as { trades?: any[]; totalTrades?: number; performance?: BacktestPerformanceSummary } | undefined;
-              merged[symbol] = {
-                trades: Array.isArray(row?.trades) ? row!.trades : [],
-                totalTrades: Number(row?.totalTrades ?? 0),
-                performance: row?.performance,
-              };
-            }
-            setPolygonMatrix(merged);
-            setTrackerSource("db");
-            if (sumTrades(merged) === 0) {
-              setPolygonMatrixError("No tracker data found yet. Try the Schwab Trades tab first, then reopen Tracker.");
-            }
-          } catch {
-            setPolygonMatrix(null);
-            setPolygonMatrixError("3-month backtest request timed out. Reopen this tab to retry.");
-            setTrackerSource("timeout");
-          }
+          setPolygonMatrix(null);
+          setPolygonMatrixError(
+            String(e?.message ?? e ?? "").includes("timeout")
+              ? "Tracker matrix timed out. Reopen this tab to retry (Schwab replay is uncached)."
+              : "Failed to load tracker matrix. Reopen this tab to retry.",
+          );
+          setTrackerSource("timeout");
         }
       } finally {
         if (!cancelled) setPolygonMatrixLoading(false);
@@ -1054,8 +1067,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             {polygonMatrixError && (
               <div className="text-xs text-red-400">{polygonMatrixError}</div>
             )}
+            {polygonMatrixWarn && !polygonMatrixError && (
+              <div className="text-xs text-amber-400/90">{polygonMatrixWarn}</div>
+            )}
             <div className="text-[10px] text-muted-foreground">
-              source={trackerSource} | tracker_mode=historical_only
+              source={trackerSource} | primary=3m per symbol · 6m adaptive fallback server-side | simulation uncached
             </div>
             {polygonMatrix && !polygonMatrixLoading && (
               <>
@@ -1140,9 +1156,10 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 <p className="text-[10px] text-muted-foreground leading-relaxed max-w-3xl">
                   Schwab equity minutes for ORB and 5m breakout (same structure as live), live-style 5-factor alert
                   scoring, and model option prices (historical option tape is unavailable; flow is scaled from equity
-                  volume). Summary stats use the same P&amp;L buckets as the main historical backtest: win if pnl% &gt;
-                  0, loss if pnl% &lt; −5%, flat otherwise. Aggregate cards use the full simulated sample when the API
-                  provides it; the table still lists up to 20 recent rows per symbol.
+                  volume). Each symbol uses a 3-month reporting window first; the server may replay 6 months with the
+                  same adaptive backtest filters if needed for sample size. Summary stats use the same P&amp;L buckets
+                  as the main historical backtest: win if pnl% &gt; 0, loss if pnl% &lt; −5%, flat otherwise. Aggregate
+                  cards use the full simulated sample from the API; the table lists up to 20 recent rows per symbol.
                 </p>
 
                 <div className="flex items-center justify-between mt-4">
@@ -1155,10 +1172,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 </div>
 
                 <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                  <table className="w-full min-w-[820px] text-xs">
+                  <table className="w-full min-w-[900px] text-xs">
                     <thead className="bg-card/80 text-muted-foreground">
                       <tr>
                         <th className="text-left px-3 py-2">Symbol</th>
+                        <th className="text-right px-3 py-2" title="Reporting window for simulated trade count">
+                          Win
+                        </th>
                         <th className="text-right px-3 py-2">Trades</th>
                         <th className="text-right px-3 py-2" title="Sum of entry × 100">Invested</th>
                         <th className="text-right px-3 py-2">Win Rate</th>
@@ -1174,7 +1194,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           return (
                             <tr key={symbol} className="border-t border-border/40">
                               <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
-                              <td className="px-3 py-2 text-right text-muted-foreground" colSpan={6}>
+                              <td className="px-3 py-2 text-right text-muted-foreground" colSpan={7}>
                                 no data
                               </td>
                             </tr>
@@ -1194,10 +1214,21 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
                           symInvest += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
                         }
+                        const winM =
+                          (r.totalTrades ?? 0) > 0 && r.windowUsedMonths != null && Number.isFinite(r.windowUsedMonths)
+                            ? `${Math.round(Number(r.windowUsedMonths))}m`
+                            : "—";
                         return (
                           <tr key={symbol} className="border-t border-border/40 hover:bg-card/40">
                             <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
-                            <td className="px-3 py-2 text-right text-muted-foreground">{r.totalTrades}</td>
+                            <td className="px-3 py-2 text-right font-mono text-muted-foreground">{winM}</td>
+                            <td
+                              className={`px-3 py-2 text-right font-mono ${
+                                r.meetsWindowMin === false ? "text-amber-400" : "text-muted-foreground"
+                              }`}
+                            >
+                              {r.totalTrades}
+                            </td>
                             <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(symInvest)}</td>
                             <td className={`px-3 py-2 text-right font-mono ${wr >= 60 ? "text-emerald-400" : wr >= 50 ? "text-emerald-300" : wr > 0 ? "text-orange-400" : "text-muted-foreground"}`}>
                               {dec ? `${wr.toFixed(0)}%` : "—"}
@@ -1221,7 +1252,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     </tbody>
                     <tfoot className="bg-muted/20 border-t border-border">
                       <tr>
-                        <td className="px-3 py-2 text-right text-xs font-semibold text-muted-foreground" colSpan={2}>
+                        <td className="px-3 py-2 text-right text-xs font-semibold text-muted-foreground" colSpan={3}>
                           All symbols
                         </td>
                         <td className="px-3 py-2 text-right font-mono font-bold text-sky-400">
