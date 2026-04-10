@@ -293,6 +293,95 @@ const hourlyRankEmitAt: number[] = [];
 
 const MAX_PER_HOUR = Math.max(1, Math.min(8, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "2", 10) || 2));
 
+/** Hard daily debit cap (1 contract per alert: premium × 100). Env: DAILY_CAPITAL_LIMIT_USD */
+const DAILY_CAPITAL_LIMIT_USD = Math.max(
+  500,
+  parseInt(process.env.DAILY_CAPITAL_LIMIT_USD ?? "10000", 10) || 10_000,
+);
+/** When remaining budget (before candidate) is below this fraction of limit, require min score. */
+const CAPITAL_RESERVE_FRAC = Math.min(
+  0.5,
+  Math.max(0.05, parseFloat(process.env.CAPITAL_RESERVE_FRAC ?? "0.3") || 0.3),
+);
+const CAPITAL_TAIL_MIN_SCORE = Math.max(
+  50,
+  Math.min(100, parseInt(process.env.CAPITAL_TAIL_MIN_SCORE ?? "75", 10) || 75),
+);
+
+/** One long contract: debit = premium (per share) × 100. Live alerts are SINGLE; spreads use same sizing if added later. */
+export function estimateLiveTradeCapitalUsd(trade: { premium: string | number }): number {
+  const p = Number(trade.premium);
+  if (!Number.isFinite(p) || p <= 0) return 0;
+  return Math.round(p * 100 * 100) / 100;
+}
+
+export async function getDailyCapitalUsedUsd(db: Db, etDate: string): Promise<number> {
+  const [row] = await db
+    .select({
+      s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
+    })
+    .from(optionTrades)
+    .where(
+      and(
+        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+        isNotNull(optionTrades.rankScore),
+      ),
+    );
+  return Number(row?.s ?? 0);
+}
+
+export type CapitalGateResult = {
+  ok: boolean;
+  used: number;
+  cost: number;
+  remaining: number;
+  reason?: "daily_capital_cap" | "capital_reserve_score";
+};
+
+/**
+ * Enforce ~$10k/day debit (1 contract). When budget left is tight, only higher scores may send (no scoring formula change).
+ */
+export async function checkLiveCapitalBudget(
+  db: Db,
+  etDate: string,
+  trade: { premium: string | number },
+  score: number,
+): Promise<CapitalGateResult> {
+  if (process.env.CAPITAL_LIMIT_DISABLED === "1") {
+    const used = await getDailyCapitalUsedUsd(db, etDate);
+    const cost = estimateLiveTradeCapitalUsd(trade);
+    return { ok: true, used, cost, remaining: Math.max(0, DAILY_CAPITAL_LIMIT_USD - used) };
+  }
+
+  const used = await getDailyCapitalUsedUsd(db, etDate);
+  const cost = estimateLiveTradeCapitalUsd(trade);
+  const remainingBefore = Math.max(0, DAILY_CAPITAL_LIMIT_USD - used);
+
+  if (cost <= 0) {
+    return { ok: false, used, cost, remaining: remainingBefore, reason: "daily_capital_cap" };
+  }
+
+  if (remainingBefore < DAILY_CAPITAL_LIMIT_USD * CAPITAL_RESERVE_FRAC && score < CAPITAL_TAIL_MIN_SCORE) {
+    console.log(
+      `💵 Capital reserve: skip score=${score} (need ≥${CAPITAL_TAIL_MIN_SCORE} when remaining <$${(DAILY_CAPITAL_LIMIT_USD * CAPITAL_RESERVE_FRAC).toFixed(0)}) | used=$${used.toFixed(0)} cost=$${cost.toFixed(0)} remaining=$${remainingBefore.toFixed(0)}`,
+    );
+    return { ok: false, used, cost, remaining: remainingBefore, reason: "capital_reserve_score" };
+  }
+
+  if (used + cost > DAILY_CAPITAL_LIMIT_USD) {
+    console.log(
+      `💵 Capital cap: skip | tradeCost=$${cost.toFixed(0)} dailyCapitalUsed=$${used.toFixed(0)} remaining=$${remainingBefore.toFixed(0)} limit=$${DAILY_CAPITAL_LIMIT_USD}`,
+    );
+    return { ok: false, used, cost, remaining: remainingBefore, reason: "daily_capital_cap" };
+  }
+
+  const remainingAfter = remainingBefore - cost;
+  console.log(
+    `💵 Capital OK | tradeCost=$${cost.toFixed(0)} dailyCapitalUsed=$${used.toFixed(0)} remainingAfter=$${remainingAfter.toFixed(0)} limit=$${DAILY_CAPITAL_LIMIT_USD} score=${score}`,
+  );
+  return { ok: true, used, cost, remaining: remainingAfter };
+}
+
 function parseBufferWindowMs(): number {
   const raw = parseInt(process.env.LIVE_RANK_BUFFER_WINDOW_MS ?? "", 10);
   const ms = Number.isFinite(raw) && raw > 0 ? raw : 10 * 60 * 1000;
@@ -345,12 +434,19 @@ export function getLiveBufferStats(): { size: number; maxScore: number | null } 
  * Among entries at least MIN_AGE old, pick highest score ≥ floor that passes DB cooldown.
  * At most one emit per call (~2/hour + daily cap enforced by caller context).
  */
+export type SelectedBufferedSignal = {
+  trade: BufferedLiveTrade["trade"];
+  score: number;
+  label: RankLabel;
+  capital: { used: number; cost: number; remaining: number };
+};
+
 export async function selectBestBufferedSignal(
   db: Db,
   etToday: string,
   nowMs: number,
   cooldownMs: number,
-): Promise<{ trade: BufferedLiveTrade["trade"]; score: number; label: RankLabel } | null> {
+): Promise<SelectedBufferedSignal | null> {
   if (process.env.LIVE_RANK_DISABLED === "1") return null;
 
   const windowMs = parseBufferWindowMs();
@@ -394,13 +490,21 @@ export async function selectBestBufferedSignal(
 
     if (recent.length > 0) continue;
 
+    const capital = await checkLiveCapitalBudget(db, etToday, c.trade, c.score);
+    if (!capital.ok) continue;
+
     for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
       if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
         liveSignalBuffer.splice(i, 1);
       }
     }
 
-    return { trade: c.trade, score: c.score, label: c.label };
+    return {
+      trade: c.trade,
+      score: c.score,
+      label: c.label,
+      capital: { used: capital.used, cost: capital.cost, remaining: capital.remaining },
+    };
   }
 
   return null;

@@ -13,6 +13,7 @@ import {
   getRankThrottleContext,
   getLiveBufferStats,
   recordHourlyRankEmit,
+  checkLiveCapitalBudget,
 } from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
@@ -2064,7 +2065,7 @@ const scannerDiagnostics: {
   lastRunAt: number;
   activeSymbols: number;
   blocked: Record<string, number>;
-  lastOutcome: "no_active_symbols" | "blocked" | "qualified" | "rank_blocked";
+  lastOutcome: "no_active_symbols" | "blocked" | "qualified" | "rank_blocked" | "capital_blocked";
   lastQualifiedTrade: null | { symbol: string; optionType: string; premium: number; expirationDate: string; strikePrice: number; at: number };
   rank: {
     qualifiedCandidates: number;
@@ -2076,6 +2077,10 @@ const scannerDiagnostics: {
     floorAtLastDecision: number | null;
     bufferSize: number;
     bufferMaxScore: number | null;
+    capitalUsedUsd: number | null;
+    capitalRemainingUsd: number | null;
+    lastTradeCostUsd: number | null;
+    lastCapitalReason: string | null;
   };
 } = {
   lastRunAt: 0,
@@ -2093,6 +2098,10 @@ const scannerDiagnostics: {
     floorAtLastDecision: null,
     bufferSize: 0,
     bufferMaxScore: null,
+    capitalUsedUsd: null,
+    capitalRemainingUsd: null,
+    lastTradeCostUsd: null,
+    lastCapitalReason: null,
   },
 };
 
@@ -3944,6 +3953,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
 
+        const capIm = await checkLiveCapitalBudget(db, etNow, trade, ranked.score);
+        scannerDiagnostics.rank.capitalUsedUsd = capIm.used;
+        scannerDiagnostics.rank.capitalRemainingUsd = capIm.remaining;
+        scannerDiagnostics.rank.lastTradeCostUsd = capIm.cost;
+        scannerDiagnostics.rank.lastCapitalReason = capIm.reason ?? null;
+        if (!capIm.ok) {
+          scannerDiagnostics.lastOutcome = "capital_blocked";
+          scannerDiagnostics.rank.lastBlockReason = capIm.reason ?? "daily_capital_cap";
+          return;
+        }
+
         await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate");
         return;
       }
@@ -3968,6 +3988,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       scannerDiagnostics.rank.sentTodayAtLastDecision = tctx.sentToday;
       scannerDiagnostics.rank.floorAtLastDecision = tctx.floor;
       scannerDiagnostics.rank.lastBlockReason = null;
+      scannerDiagnostics.rank.capitalUsedUsd = selected.capital.used;
+      scannerDiagnostics.rank.capitalRemainingUsd = selected.capital.remaining;
+      scannerDiagnostics.rank.lastTradeCostUsd = selected.capital.cost;
+      scannerDiagnostics.rank.lastCapitalReason = null;
 
       await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer");
       recordHourlyRankEmit(Date.now());
