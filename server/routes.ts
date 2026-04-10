@@ -4953,9 +4953,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const rawMonths = Number(req.query.months);
       const months = Number.isFinite(rawMonths) ? Math.min(12, Math.max(1, Math.round(rawMonths))) : 3;
       const fromDbOnly = String(req.query.source ?? "").toLowerCase() === "db";
-      const cacheKey = `v4:u${userId}:${months}:${fromDbOnly ? "db" : "mix"}`;
+      const cacheKey = `v5:u${userId}:${months}:${fromDbOnly ? "db" : "mix"}`;
+      // 3-month simulation matrix must not serve stale in-memory snapshots (partial or empty).
+      const matrixCacheTtlMs = fromDbOnly || months > 3 ? TRACKER_MATRIX_TTL_MS : 0;
       const cached = trackerMatrixCache.get(cacheKey);
-      if (cached && Date.now() - cached.at < TRACKER_MATRIX_TTL_MS) {
+      if (cached && matrixCacheTtlMs > 0 && Date.now() - cached.at < matrixCacheTtlMs) {
         return res.json(cached.data);
       }
 
@@ -5006,11 +5008,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           out.performanceSummary = summarizeBacktestPnlRows(flat);
         };
 
-        const batch = 5;
+        const batch = 10;
         let simulatedSymbols = 0;
         const startedAt = Date.now();
-        const MAX_ROUTE_MS = 55_000;
-        const MAX_SIM_MS_PER_SYMBOL = 9_000;
+        // 35 symbols × (3m + possible 6m Schwab replay) needs more wall time than 55s or the
+        // route returns a half-filled matrix. Cap ~100s to stay within typical edge timeouts.
+        const MAX_ROUTE_MS = 98_000;
+        const MAX_SIM_MS_PER_SYMBOL = 11_000;
 
         // Keep 3-month backtest simulation-first (real replay), and only use DB
         // when explicitly requested via source=db.
@@ -5050,7 +5054,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (fromDbOnly || needsSim.length === 0) {
           attachMatrixSummary();
           const totalTrades = dbSymbols.reduce((s, sym) => s + (out[sym]?.totalTrades ?? 0), 0);
-          if (totalTrades > 0) trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
+          if (matrixCacheTtlMs > 0 && totalTrades > 0) trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
           return out;
         }
         for (let i = 0; i < needsSim.length; i += batch) {
@@ -5065,6 +5069,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                   months,
                   minTrades: TRACKER_WINDOW_MIN_TRADES,
                   schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
+                  bypassSimCache: true,
                 }), MAX_SIM_MS_PER_SYMBOL);
                 // 3m default; if this symbol remains sparse, fallback that symbol to 6m only.
                 let simRowsRaw = sim.trades;
@@ -5074,6 +5079,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
                     months: 6,
                     minTrades: TRACKER_WINDOW_MIN_TRADES,
                     schwabFetch: (p) => fetchSchwabJsonForUser(userId, p),
+                    bypassSimCache: true,
                   }), MAX_SIM_MS_PER_SYMBOL);
                   if (sim6.trades.length > simRowsRaw.length) {
                     sim = sim6;
@@ -5117,11 +5123,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             }),
           );
         }
+        // Ensure every matrix row exists so the UI never sees undefined keys after timeouts/errors.
+        const emptyPerf = summarizeBacktestPnlRows([]);
+        for (const sym of dbSymbols) {
+          if (out[sym]) continue;
+          out[sym] = {
+            trades: [],
+            totalTrades: 0,
+            simulated: true,
+            source: "simulation",
+            windowUsedMonths: months,
+            performance: emptyPerf,
+          };
+        }
         attachMatrixSummary();
         const totalTrades = dbSymbols.reduce((s, sym) => s + (out[sym]?.totalTrades ?? 0), 0);
-        // Do not cache empty matrix payloads; they are often transient (rate-limit/token hiccup)
-        // and make the UI look permanently broken for the TTL window.
-        if (totalTrades > 0 || simulatedSymbols > 0) {
+        const matrixComplete = dbSymbols.every((s) => out[s] != null);
+        // Do not cache 3m mix results (matrixCacheTtlMs === 0). For db / longer windows, cache only complete payloads.
+        if (
+          matrixCacheTtlMs > 0 &&
+          matrixComplete &&
+          (totalTrades > 0 || simulatedSymbols > 0)
+        ) {
           trackerMatrixCache.set(cacheKey, { at: Date.now(), data: out });
         }
         return out;

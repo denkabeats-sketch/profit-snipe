@@ -1200,6 +1200,8 @@ export async function getOrRunTrackerSimulation(opts: {
   months: number;
   minTrades?: number;
   schwabFetch: SchwabFetch;
+  /** When true, skip in-process sim cache read (matrix 3m requests need fresh Schwab replay). */
+  bypassSimCache?: boolean;
 }): Promise<{
   trades: TrackerSimTradeRow[];
   source: "simulation" | "cache" | "none";
@@ -1217,7 +1219,7 @@ export async function getOrRunTrackerSimulation(opts: {
     ? TRACKER_WINDOW_MIN_TRADES
     : Math.max(TRACKER_WINDOW_MIN_TRADES, minTradesCollect);
   const cacheKey = `${symbol.toUpperCase()}:${requestedMonths}:${months}:v18:${shortWindow ? "adapt" : "std"}`;
-  const hit = simCache.get(cacheKey);
+  const hit = opts.bypassSimCache ? undefined : simCache.get(cacheKey);
   if (
     hit &&
     Date.now() - hit.at < CACHE_TTL_MS &&
