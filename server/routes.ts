@@ -5030,10 +5030,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           );
         }
 
-        // Optional enhancement pass: only simulate symbols still empty.
+        // For 3-month tracker diagnostics/usability, always evaluate all symbols in
+        // simulation mode unless caller explicitly requests DB-only. The previous
+        // "simulate only empty symbols" behavior left stale low-count DB rows (2-3
+        // trades) untouched and made the matrix appear to fail requirements.
         const needsSim = TRACKER_MATRIX_SYMBOLS
           .map((s) => sanitizeSymbol(String(s)) ?? String(s))
-          .filter((sym) => (out[sym]?.totalTrades ?? 0) === 0);
+          .filter((sym) => !fromDbOnly && (months <= 3 || (out[sym]?.totalTrades ?? 0) === 0));
 
         // Always attempt simulation for empty symbols unless caller explicitly asks for DB-only.
         // Preflight token checks can be false-negatives and were preventing valid replay runs.
