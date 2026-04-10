@@ -8,7 +8,7 @@
  *
  * Top drivers (for tuning): filterHits, gamma, notional depth, volume/OI gap, ORB extension %, minutes since open.
  */
-import { and, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 
@@ -215,9 +215,35 @@ export type RankEmitDecision =
   | { ok: true; floor: number; sentToday: number }
   | { ok: false; reason: "daily_cap" | "below_floor"; floor: number; sentToday: number };
 
+/** @deprecated Prefer getRankThrottleContext + buffer selection; kept for tests / callers. */
 export async function decideLiveRankEmit(db: Db, etToday: string, score: number, atMs: number): Promise<RankEmitDecision> {
   if (process.env.LIVE_RANK_DISABLED === "1") {
     return { ok: true, floor: 0, sentToday: 0 };
+  }
+
+  const ctx = await getRankThrottleContext(db, etToday, atMs);
+  if (ctx.dailyBlocked) {
+    return { ok: false, reason: "daily_cap", floor: ctx.floor, sentToday: ctx.sentToday };
+  }
+  if (score < ctx.floor) {
+    return { ok: false, reason: "below_floor", floor: ctx.floor, sentToday: ctx.sentToday };
+  }
+  return { ok: true, floor: ctx.floor, sentToday: ctx.sentToday };
+}
+
+export type RankThrottleContext = {
+  floor: number;
+  sentToday: number;
+  dailyBlocked: boolean;
+};
+
+/**
+ * Daily cap + adaptive floor (+ tightens after 20/23 sends). No early-session floor drop —
+ * selection is relative to buffered peers (best score first).
+ */
+export async function getRankThrottleContext(db: Db, etToday: string, _atMs: number): Promise<RankThrottleContext> {
+  if (process.env.LIVE_RANK_DISABLED === "1") {
+    return { floor: 0, sentToday: 0, dailyBlocked: false };
   }
 
   await rollAdaptiveIfNewEtDay(db, etToday);
@@ -225,19 +251,157 @@ export async function decideLiveRankEmit(db: Db, etToday: string, score: number,
   const sentToday = await countRankedAlertsEtDate(db, etToday);
 
   if (sentToday >= MAX_PER_DAY) {
-    return { ok: false, reason: "daily_cap", floor: adaptiveFloor, sentToday };
+    return { floor: adaptiveFloor, sentToday, dailyBlocked: true };
   }
 
   let floor = adaptiveFloor;
   if (sentToday >= 20) floor += 4;
   if (sentToday >= 23) floor += 6;
-  const mins = minutesSinceMarketOpenEt(atMs);
-  if (sentToday < 8 && mins < 180) floor -= 6;
   floor = Math.max(44, Math.min(94, floor));
 
-  if (score < floor) {
-    return { ok: false, reason: "below_floor", floor, sentToday };
+  return { floor, sentToday, dailyBlocked: false };
+}
+
+// ---------------------------------------------------------------------------
+// Rolling buffer: compare qualified signals in a window; emit best, not first.
+// ---------------------------------------------------------------------------
+
+export type BufferedLiveTrade = {
+  trade: {
+    symbol: string;
+    strikePrice: string;
+    expirationDate: string;
+    optionType: string;
+    volume: number;
+    openInterest: number;
+    impliedVolatility: string;
+    gamma: string;
+    premium: string;
+    tradeType: string;
+    stockPrice: string;
+    openingHigh: string;
+    openingLow: string;
+    filterHits?: number;
+  };
+  score: number;
+  label: RankLabel;
+  queuedAt: number;
+};
+
+const liveSignalBuffer: BufferedLiveTrade[] = [];
+const hourlyRankEmitAt: number[] = [];
+
+const MAX_PER_HOUR = Math.max(1, Math.min(8, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "2", 10) || 2));
+
+function parseBufferWindowMs(): number {
+  const raw = parseInt(process.env.LIVE_RANK_BUFFER_WINDOW_MS ?? "", 10);
+  const ms = Number.isFinite(raw) && raw > 0 ? raw : 10 * 60 * 1000;
+  return Math.max(5 * 60 * 1000, Math.min(15 * 60 * 1000, ms));
+}
+
+function parseMinBufferAgeMs(windowMs: number): number {
+  const raw = parseInt(process.env.LIVE_RANK_MIN_BUFFER_AGE_MS ?? "", 10);
+  const ms = Number.isFinite(raw) && raw > 0 ? raw : 2 * 60 * 1000;
+  return Math.max(30_000, Math.min(Math.floor(windowMs * 0.9), ms));
+}
+
+function pruneHourlyEmits(nowMs: number): void {
+  const cutoff = nowMs - 60 * 60 * 1000;
+  while (hourlyRankEmitAt.length && hourlyRankEmitAt[0]! < cutoff) {
+    hourlyRankEmitAt.shift();
+  }
+}
+
+export function canEmitWithinHourlyCap(nowMs: number): boolean {
+  pruneHourlyEmits(nowMs);
+  return hourlyRankEmitAt.length < MAX_PER_HOUR;
+}
+
+export function recordHourlyRankEmit(nowMs: number): void {
+  hourlyRankEmitAt.push(nowMs);
+  pruneHourlyEmits(nowMs);
+}
+
+export function enqueueLiveSignalBuffer(
+  trade: BufferedLiveTrade["trade"],
+  score: number,
+  label: RankLabel,
+  queuedAt: number,
+): void {
+  liveSignalBuffer.push({ trade, score, label, queuedAt });
+}
+
+export function getLiveBufferStats(): { size: number; maxScore: number | null } {
+  if (liveSignalBuffer.length === 0) return { size: 0, maxScore: null };
+  let m = -1;
+  for (const b of liveSignalBuffer) {
+    if (b.score > m) m = b.score;
+  }
+  return { size: liveSignalBuffer.length, maxScore: m < 0 ? null : m };
+}
+
+/**
+ * Prune by age, dedupe by symbol (keep best score; tie → newer queue time).
+ * Among entries at least MIN_AGE old, pick highest score ≥ floor that passes DB cooldown.
+ * At most one emit per call (~2/hour + daily cap enforced by caller context).
+ */
+export async function selectBestBufferedSignal(
+  db: Db,
+  etToday: string,
+  nowMs: number,
+  cooldownMs: number,
+): Promise<{ trade: BufferedLiveTrade["trade"]; score: number; label: RankLabel } | null> {
+  if (process.env.LIVE_RANK_DISABLED === "1") return null;
+
+  const windowMs = parseBufferWindowMs();
+  const minAgeMs = parseMinBufferAgeMs(windowMs);
+  const windowCutoff = nowMs - windowMs;
+
+  for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
+    if (liveSignalBuffer[i]!.queuedAt < windowCutoff) {
+      liveSignalBuffer.splice(i, 1);
+    }
   }
 
-  return { ok: true, floor, sentToday };
+  const bySymbol = new Map<string, BufferedLiveTrade>();
+  for (const b of liveSignalBuffer) {
+    const sym = b.trade.symbol;
+    const prev = bySymbol.get(sym);
+    if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt > prev.queuedAt)) {
+      bySymbol.set(sym, b);
+    }
+  }
+
+  const matured = [...bySymbol.values()].filter((b) => nowMs - b.queuedAt >= minAgeMs);
+  if (matured.length === 0) return null;
+
+  const ctx = await getRankThrottleContext(db, etToday, nowMs);
+  if (ctx.dailyBlocked) return null;
+  if (!canEmitWithinHourlyCap(nowMs)) return null;
+
+  matured.sort((a, b) => b.score - a.score || b.queuedAt - a.queuedAt);
+
+  const cooldownCutoff = new Date(nowMs - cooldownMs);
+
+  for (const c of matured) {
+    if (c.score < ctx.floor) continue;
+
+    const recent = await db
+      .select({ id: optionTrades.id })
+      .from(optionTrades)
+      .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff)))
+      .limit(1);
+
+    if (recent.length > 0) continue;
+
+    for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
+      if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
+        liveSignalBuffer.splice(i, 1);
+      }
+    }
+
+    return { trade: c.trade, score: c.score, label: c.label };
+  }
+
+  return null;
 }

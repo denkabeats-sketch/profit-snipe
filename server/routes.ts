@@ -5,7 +5,15 @@ import type { Server } from "http";
 import passport from "passport";
 import { google } from "googleapis";
 import { storage } from "./storage";
-import { computeLiveSignalScore, decideLiveRankEmit } from "./live-signal-rank";
+import {
+  computeLiveSignalScore,
+  decideLiveRankEmit,
+  enqueueLiveSignalBuffer,
+  selectBestBufferedSignal,
+  getRankThrottleContext,
+  getLiveBufferStats,
+  recordHourlyRankEmit,
+} from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
   COND_GAMMA_MIN,
@@ -2066,6 +2074,8 @@ const scannerDiagnostics: {
     lastLabel: string | null;
     sentTodayAtLastDecision: number | null;
     floorAtLastDecision: number | null;
+    bufferSize: number;
+    bufferMaxScore: number | null;
   };
 } = {
   lastRunAt: 0,
@@ -2081,6 +2091,8 @@ const scannerDiagnostics: {
     lastLabel: null,
     sentTodayAtLastDecision: null,
     floorAtLastDecision: null,
+    bufferSize: 0,
+    bufferMaxScore: null,
   },
 };
 
@@ -3782,15 +3794,115 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Prevent overlapping scanner runs (setInterval does not await async work).
   let scannerTickRunning = false;
 
-  // Scan every 15 seconds — fires only when at least 3/5 filters + quality gates + market
-  // sentiment are satisfied simultaneously, and only during market hours.
+  /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
+  async function commitLiveRankedAlert(trade: any, rankScore: number, rankLabel: string, source: "buffer" | "immediate") {
+    const inserted = await storage.insertTrade({
+      ...trade,
+      rankScore,
+      rankLabel,
+    });
+    lastAlertTime[trade.symbol] = Date.now();
+    lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
+    console.log(
+      `🎯 Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters · rank ${rankLabel} ${rankScore}`,
+    );
+
+    const direction = "LONG";
+    const livePrices = await fetchLivePrices();
+    const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
+
+    const strike = parseFloat(trade.strikePrice);
+    const expiry = trade.expirationDate;
+    const optionType = trade.optionType as "CALL" | "PUT";
+
+    let liveOptionPremium: number | null = null;
+    if (!Number.isNaN(strike) && expiry) {
+      const occTicker = buildOccTicker(trade.symbol, strike, expiry, optionType);
+      const quote = await fetchLiveOptionPrice(trade.symbol, occTicker, "entry");
+      if (quote != null) {
+        liveOptionPremium = quote;
+      }
+    }
+
+    const rawEntryPremium =
+      liveOptionPremium ??
+      (trade.premium != null ? parseFloat(String(trade.premium)) : NaN);
+
+    const entryPremiumNumber = !Number.isNaN(rawEntryPremium) && rawEntryPremium > 0
+      ? rawEntryPremium
+      : 1.0;
+
+    const entryPremium = entryPremiumNumber.toFixed(2);
+    await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
+
+    void appendTradeToSheet([
+      trade.symbol,
+      trade.expirationDate,
+      trade.strikePrice,
+      entryPremium,
+      "",
+      new Date().toISOString(),
+      "",
+      "",
+      trade.optionType,
+      inserted.id,
+    ]);
+
+    const existingOpenSameContract = await db.select({ id: backtestPositions.id })
+      .from(backtestPositions)
+      .where(and(
+        eq(backtestPositions.status, "OPEN"),
+        eq(backtestPositions.symbol, trade.symbol),
+        eq(backtestPositions.optionType, trade.optionType),
+        eq(backtestPositions.strikePrice, trade.strikePrice),
+        eq(backtestPositions.expirationDate, trade.expirationDate),
+      ))
+      .limit(1);
+    if (existingOpenSameContract.length > 0) {
+      console.warn(`↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice} ${trade.expirationDate}`);
+    } else {
+      await storage.insertBacktestPosition({
+        alertId: inserted.id,
+        symbol: trade.symbol,
+        direction,
+        strategy: "SINGLE",
+        strikePrice: trade.strikePrice,
+        optionIV: trade.impliedVolatility,
+        expirationDate: trade.expirationDate,
+        optionType: trade.optionType,
+        stockEntryPrice: String(realStockNow),
+        entryPrice: entryPremium,
+        currentPrice: entryPremium,
+        exitPrice: null,
+        exitTime: null,
+        exitReason: null,
+        pnlPct: "0",
+        status: "OPEN",
+        tradeDate: todayET(),
+      });
+      console.log(
+        `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
+      );
+    }
+  }
+
+  // Scan every 10s — qualifies candidates; with ranking on, enqueues into a rolling window and emits the best mature signal.
   setInterval(async () => {
     if (!isMarketOpen()) return;
     if (scannerTickRunning) return;
     scannerTickRunning = true;
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
+      const etNow = todayET();
+      if (etNow !== scannerRankDiagEtDate) {
+        scannerRankDiagEtDate = etNow;
+        scannerDiagnostics.rank.qualifiedCandidates = 0;
+        scannerDiagnostics.rank.blockedByRank = 0;
+      }
+
       const trade = await generateQualifiedTrade();
+      const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
+
       if (trade) {
         scannerDiagnostics.lastOutcome = "qualified";
         scannerDiagnostics.lastQualifiedTrade = {
@@ -3801,22 +3913,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           strikePrice: Number(trade.strikePrice),
           at: Date.now(),
         };
-        const etNow = todayET();
-        if (etNow !== scannerRankDiagEtDate) {
-          scannerRankDiagEtDate = etNow;
-          scannerDiagnostics.rank.qualifiedCandidates = 0;
-          scannerDiagnostics.rank.blockedByRank = 0;
-        }
         scannerDiagnostics.rank.qualifiedCandidates += 1;
+      }
 
-        // Race-safe: any alert for this symbol in the cooldown window blocks (any strike).
+      if (rankDisabled) {
+        if (!trade) return;
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
         const recentSameSymbol = await db.select({ id: optionTrades.id }).from(optionTrades).where(
           and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff)),
         ).limit(1);
-        if (recentSameSymbol.length > 0) {
-          return;
-        }
+        if (recentSameSymbol.length > 0) return;
 
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
@@ -3825,6 +3931,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         scannerDiagnostics.rank.lastLabel = ranked.label;
         scannerDiagnostics.rank.sentTodayAtLastDecision = rankDecision.sentToday;
         scannerDiagnostics.rank.floorAtLastDecision = rankDecision.floor;
+        scannerDiagnostics.rank.bufferSize = 0;
+        scannerDiagnostics.rank.bufferMaxScore = null;
 
         if (!rankDecision.ok) {
           scannerDiagnostics.lastOutcome = "rank_blocked";
@@ -3836,102 +3944,33 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
 
-        const inserted = await storage.insertTrade({
-          ...(trade as any),
-          rankScore: ranked.score,
-          rankLabel: ranked.label,
-        });
-        lastAlertTime[trade.symbol] = Date.now();
-        lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
-        console.log(
-          `🎯 Alert: ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters · rank ${ranked.label} ${ranked.score}`,
-        );
-
-        // Auto-create backtest position — track OPTION PREMIUM P&L using live option quotes only.
-        // Entry premium is taken from the live Polygon option price when available, otherwise we
-        // fall back to the premium on the alert itself. No Black-Scholes modelling is used here.
-        // We open a long options position (debit premium) for both CALL and PUT signals.
-        // P&L should therefore be direction-agnostic: profit when premium increases.
-        const direction = "LONG";
-        const livePrices = await fetchLivePrices();
-        const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
-
-        const strike = parseFloat(trade.strikePrice);
-        const expiry = trade.expirationDate;
-        const optionType = trade.optionType as "CALL" | "PUT";
-
-        let liveOptionPremium: number | null = null;
-        if (!Number.isNaN(strike) && expiry) {
-          const occTicker = buildOccTicker(trade.symbol, strike, expiry, optionType);
-          const quote = await fetchLiveOptionPrice(trade.symbol, occTicker, "entry");
-          if (quote != null) {
-            liveOptionPremium = quote;
-          }
-        }
-
-        const rawEntryPremium =
-          liveOptionPremium ??
-          (trade.premium != null ? parseFloat(String(trade.premium)) : NaN);
-
-        const entryPremiumNumber = !Number.isNaN(rawEntryPremium) && rawEntryPremium > 0
-          ? rawEntryPremium
-          : 1.0;
-
-        const entryPremium = entryPremiumNumber.toFixed(2);
-        await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
-
-        // Fire-and-forget: log the alert + pricing context to Google Sheets so you
-        // have a permanent external record of every live signal.
-        void appendTradeToSheet([
-          trade.symbol,                 // A: Symbol
-          trade.expirationDate,         // B: Expiration
-          trade.strikePrice,            // C: Strike
-          entryPremium,                 // D: EntryPrice (option premium at entry)
-          "",                           // E: ExitPrice (filled when closed)
-          new Date().toISOString(),     // F: EntryTime
-          "",                           // G: ExitTime (filled when closed)
-          "",                           // H: PnL% (fills only on exit rows)
-          trade.optionType,             // I: CALL or PUT
-          inserted.id,                  // J: alertId (backtestPositions.alertId)
-        ]);
-
-        const existingOpenSameContract = await db.select({ id: backtestPositions.id })
-          .from(backtestPositions)
-          .where(and(
-            eq(backtestPositions.status, "OPEN"),
-            eq(backtestPositions.symbol, trade.symbol),
-            eq(backtestPositions.optionType, trade.optionType),
-            eq(backtestPositions.strikePrice, trade.strikePrice),
-            eq(backtestPositions.expirationDate, trade.expirationDate),
-          ))
-          .limit(1);
-        if (existingOpenSameContract.length > 0) {
-          console.warn(`↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice} ${trade.expirationDate}`);
-        } else {
-          await storage.insertBacktestPosition({
-            alertId: inserted.id,
-            symbol: trade.symbol,
-            direction,
-            strategy: "SINGLE",
-            strikePrice: trade.strikePrice,
-            optionIV: trade.impliedVolatility,
-            expirationDate: trade.expirationDate,
-            optionType: trade.optionType,
-            stockEntryPrice: String(realStockNow),  // real stock price at alert time
-            entryPrice: entryPremium,               // option premium from live quote / alert
-            currentPrice: entryPremium,
-            exitPrice: null,
-            exitTime: null,
-            exitReason: null,
-            pnlPct: "0",
-            status: "OPEN",
-            tradeDate: todayET(),
-          });
-          console.log(
-            `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
-          );
-        }
+        await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate");
+        return;
       }
+
+      if (trade) {
+        const atMs = Date.now();
+        const ranked = computeLiveSignalScore(trade, atMs);
+        enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
+      }
+
+      const buf = getLiveBufferStats();
+      scannerDiagnostics.rank.bufferSize = buf.size;
+      scannerDiagnostics.rank.bufferMaxScore = buf.maxScore;
+
+      const nowMs = Date.now();
+      const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
+      if (!selected) return;
+
+      const tctx = await getRankThrottleContext(db, etNow, nowMs);
+      scannerDiagnostics.rank.lastScore = selected.score;
+      scannerDiagnostics.rank.lastLabel = selected.label;
+      scannerDiagnostics.rank.sentTodayAtLastDecision = tctx.sentToday;
+      scannerDiagnostics.rank.floorAtLastDecision = tctx.floor;
+      scannerDiagnostics.rank.lastBlockReason = null;
+
+      await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer");
+      recordHourlyRankEmit(Date.now());
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
     } finally {
