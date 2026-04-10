@@ -1,5 +1,5 @@
 /**
- * 3-month tracker: replay live alert rules on Schwab equity history + model option prices.
+ * Schwab-backed ORB replay helpers for multi-month historical backtest jobs.
  * Option tape history is not available — flow filters use equity-volume–scaled synthetic
  * volume/OI; gamma/premium use Black–Scholes with HV from prior closes (no look-ahead).
  */
@@ -19,9 +19,6 @@ import {
   COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_ABS_VOL,
 } from "@shared/scanner-filters";
-
-/** Minimum completed trades in the *reporting* window for short tracker backtests (backtest-only target). */
-export const TRACKER_WINDOW_MIN_TRADES = 10;
 
 /** Backtest-only filter profile (does not change live `scanner-filters.ts`). */
 type BacktestRelaxProfile = {
@@ -248,20 +245,6 @@ const BACKTEST_RELAXATION_STEPS: BacktestRelaxProfile[] = [
 const BACKTEST_DAILY_FALLBACK_RELAX: BacktestRelaxProfile = {
   ...BACKTEST_RELAXATION_STEPS[BACKTEST_RELAXATION_STEPS.length - 1]!,
   id: "daily_fallback_last_resort",
-};
-
-const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-
-export type TrackerSimTradeRow = {
-  symbol: string;
-  tradeDate: string;
-  entryPrice: number;
-  exitPrice: number;
-  pnlPct: number;
-  exitReason: "PROFIT_TARGET" | "STOP_LOSS" | "MAX_HOLD";
-  optionType: "CALL" | "PUT";
-  strikePrice: number;
-  expirationDate: string;
 };
 
 type SchwabFetch = (pathAndQuery: string) => Promise<any | null>;
@@ -1073,56 +1056,6 @@ async function collectOrbSignals(
   return { signals, dailies, allMinLen };
 }
 
-const simCache = new Map<string, { at: number; trades: TrackerSimTradeRow[]; relaxId?: string }>();
-
-function buildTrackerTradesFromSignals(
-  symbol: string,
-  signals: Signal[],
-  dailies: DailyBar[],
-  cutoffYmd: string,
-  dedupeBySignalBarMs = false,
-): TrackerSimTradeRow[] {
-  const trades: TrackerSimTradeRow[] = [];
-  const seen = new Set<string>();
-  const symU = symbol.toUpperCase();
-  for (const s of signals) {
-    if (s.tradeDate < cutoffYmd) continue;
-    const idx = resolveDailyEntryIndex(dailies, s.tradeDate);
-    if (idx === undefined) continue;
-    const optSeries = buildOptionSeries(
-      dailies,
-      idx,
-      s.expiryYmd,
-      s.K,
-      s.isCall,
-      s.sigma,
-      RISK_FREE,
-    );
-    const exit = simulateDailyExit(optSeries, idx, s.prem, MAX_HOLD_DAYS, symU);
-    const pnlPct = ((exit.exitPremium - s.prem) / s.prem) * 100;
-    const barPart = dedupeBySignalBarMs ? String(s.entryBarMs ?? 0) : "";
-    const key = dedupeBySignalBarMs
-      ? `${s.tradeDate}|${barPart}|${s.isCall ? "CALL" : "PUT"}|${s.K}|${s.expiryYmd}`
-      : `${s.tradeDate}|${s.isCall ? "CALL" : "PUT"}|${s.K}|${s.expiryYmd}`;
-    if (seen.has(key)) continue;
-    if (!Number.isFinite(s.prem) || !Number.isFinite(exit.exitPremium) || !Number.isFinite(pnlPct)) continue;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(s.expiryYmd)) continue;
-    seen.add(key);
-    trades.push({
-      symbol: symU,
-      tradeDate: s.tradeDate,
-      entryPrice: Number(s.prem.toFixed(4)),
-      exitPrice: Number(exit.exitPremium.toFixed(4)),
-      pnlPct: Number(pnlPct.toFixed(2)),
-      exitReason: exit.exitReason,
-      optionType: s.isCall ? "CALL" : "PUT",
-      strikePrice: s.K,
-      expirationDate: s.expiryYmd,
-    });
-  }
-  return trades;
-}
-
 /** Full ORB + gamma-filter simulation for multi-month historical reports (all fields for `HistoricalTrade`). */
 export async function runFullOrbHistoricalSymbol(opts: {
   symbol: string;
@@ -1193,114 +1126,6 @@ export async function runFullOrbHistoricalSymbol(opts: {
     });
   }
   return out;
-}
-
-export async function getOrRunTrackerSimulation(opts: {
-  symbol: string;
-  months: number;
-  minTrades?: number;
-  schwabFetch: SchwabFetch;
-  /** When true, skip in-process sim cache read (matrix 3m requests need fresh Schwab replay). */
-  bypassSimCache?: boolean;
-}): Promise<{
-  trades: TrackerSimTradeRow[];
-  source: "simulation" | "cache" | "none";
-  backtestRelaxId?: string;
-}> {
-  const { symbol, schwabFetch } = opts;
-  const requestedMonths = Math.max(1, Math.min(60, Math.round(opts.months)));
-  const months = Math.max(requestedMonths, Math.min(12, requestedMonths + 6));
-  const cutoff = new Date();
-  cutoff.setMonth(cutoff.getMonth() - requestedMonths);
-  const cutoffYmd = cutoff.toISOString().slice(0, 10);
-  const minTradesCollect = Math.max(1, Math.min(40, opts.minTrades ?? 10));
-  const shortWindow = requestedMonths <= 3;
-  const targetWindowTrades = shortWindow
-    ? TRACKER_WINDOW_MIN_TRADES
-    : Math.max(TRACKER_WINDOW_MIN_TRADES, minTradesCollect);
-  const cacheKey = `${symbol.toUpperCase()}:${requestedMonths}:${months}:v18:${shortWindow ? "adapt" : "std"}`;
-  const hit = opts.bypassSimCache ? undefined : simCache.get(cacheKey);
-  if (
-    hit &&
-    Date.now() - hit.at < CACHE_TTL_MS &&
-    hit.trades.length > 0 &&
-    (!shortWindow || hit.trades.length >= targetWindowTrades)
-  ) {
-    return { trades: hit.trades, source: "cache", backtestRelaxId: hit.relaxId };
-  }
-
-  let trades: TrackerSimTradeRow[] = [];
-  let allMinLen = 0;
-  let relaxUsed: BacktestRelaxProfile = LIVE_BACKTEST_RELAX;
-
-  if (!shortWindow) {
-    const orb = await collectOrbSignals(
-      symbol,
-      months,
-      schwabFetch,
-      minTradesCollect,
-      80,
-      { relax: LIVE_BACKTEST_RELAX },
-    );
-    allMinLen = orb.allMinLen;
-    trades = buildTrackerTradesFromSignals(symbol, orb.signals, orb.dailies, cutoffYmd, false);
-    relaxUsed = LIVE_BACKTEST_RELAX;
-  } else {
-    let best: { trades: TrackerSimTradeRow[]; relax: BacktestRelaxProfile; allMinLen: number } | null = null;
-    for (let si = 0; si < BACKTEST_RELAXATION_STEPS.length; si++) {
-      const relax = BACKTEST_RELAXATION_STEPS[si];
-      const maxSignals = 260 + si * 100;
-      const orb = await collectOrbSignals(
-        symbol,
-        months,
-        schwabFetch,
-        Math.max(targetWindowTrades, 28),
-        maxSignals,
-        { disableDailyFallback: true, relax, useMinBreakOnly: si > 0 },
-      );
-      const cand = buildTrackerTradesFromSignals(symbol, orb.signals, orb.dailies, cutoffYmd, true);
-      if (!best || cand.length > best.trades.length) {
-        best = { trades: cand, relax, allMinLen: orb.allMinLen };
-      }
-      if (cand.length >= targetWindowTrades) {
-        best = { trades: cand, relax, allMinLen: orb.allMinLen };
-        break;
-      }
-    }
-    if ((best?.trades.length ?? 0) < targetWindowTrades) {
-      const rLast = BACKTEST_RELAXATION_STEPS[BACKTEST_RELAXATION_STEPS.length - 1]!;
-      const maxFb = Math.min(800, 400 + BACKTEST_RELAXATION_STEPS.length * 50);
-      const orb = await collectOrbSignals(
-        symbol,
-        months,
-        schwabFetch,
-        Math.max(targetWindowTrades, 28),
-        maxFb,
-        {
-          disableDailyFallback: false,
-          relax: rLast,
-          useMinBreakOnly: true,
-          mergeDailyFallbackAnyway: true,
-          dailyFallbackMinDayMove: 0.00085,
-          dailyFallbackPremiumBandHi: 14.0,
-          dailyFallbackPremiumHardMax: 16.0,
-        },
-      );
-      const cand = buildTrackerTradesFromSignals(symbol, orb.signals, orb.dailies, cutoffYmd, true);
-      if (!best || cand.length > best.trades.length) {
-        best = { trades: cand, relax: BACKTEST_DAILY_FALLBACK_RELAX, allMinLen: orb.allMinLen };
-      }
-    }
-    trades = best?.trades ?? [];
-    allMinLen = best?.allMinLen ?? 0;
-    relaxUsed = best?.relax ?? LIVE_BACKTEST_RELAX;
-  }
-
-  const source: "simulation" | "none" = trades.length ? "simulation" : "none";
-  if (trades.length > 0 || allMinLen > 200) {
-    simCache.set(cacheKey, { at: Date.now(), trades, relaxId: relaxUsed.id });
-  }
-  return { trades, source, backtestRelaxId: relaxUsed.id };
 }
 
 async function fetchDailyRangeSorted(

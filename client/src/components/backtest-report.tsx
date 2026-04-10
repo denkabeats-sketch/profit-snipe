@@ -1,10 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { TrendingUp, TrendingDown, Clock, CheckCircle, BarChart2, Play, Loader2, History, Trash2 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
 import type { BacktestPosition } from "@shared/schema";
-import { TRACKER_MATRIX_SYMBOLS } from "@shared/tracker-symbols";
 import { useToast } from "@/hooks/use-toast";
 
 interface Props {
@@ -173,15 +172,10 @@ function etDateOffset(daysOffset: number): string {
 }
 
 export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = false }: Props) {
-  const [tab, setTab] = useState<"live" | "schwab" | "tracker">("live");
+  const [tab, setTab] = useState<"live" | "schwab">("live");
   const [selectedDate, setSelectedDate] = useState<string>(etDateOffset(0));
   const { toast } = useToast();
   const [pollingHistorical, setPollingHistorical] = useState(false);
-
-  // All-symbol 3-month backtest matrix (Schwab-fed data)
-  const [polygonMatrix, setPolygonMatrix] = useState<Record<string, { trades: any[]; totalTrades: number }> | null>(null);
-  const [polygonMatrixLoading, setPolygonMatrixLoading] = useState(false);
-  const [polygonMatrixError, setPolygonMatrixError] = useState<string | null>(null);
 
   // ── Live backtest data ───────────────────────────────────────────────────
   const { data: positions = [] } = useQuery<BacktestPosition[]>({
@@ -219,37 +213,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const brokerUniqueTrades = new Set(brokerOrdersForLiveScope.map((o) => o.sourceAlertId)).size;
 
   // Legacy historical status no longer used (2-year engine disabled)
-
-  // Load all-symbol 3-month backtest (3 months) when tab is opened
-  useEffect(() => {
-    if (!open || tab !== "tracker") return;
-    let cancelled = false;
-    (async () => {
-      try {
-        setPolygonMatrixError(null);
-        setPolygonMatrixLoading(true);
-        const res = await apiRequest("GET", "/api/backtest/tracker-matrix?months=3");
-        const data = (await res.json()) as Record<string, { trades: any[]; totalTrades: number }>;
-        if (!cancelled) {
-          const merged: Record<string, { trades: any[]; totalTrades: number }> = {};
-          for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-            merged[symbol] = data[symbol] ?? { trades: [], totalTrades: 0 };
-          }
-          setPolygonMatrix(merged);
-        }
-      } catch (e: any) {
-        if (!cancelled) {
-          setPolygonMatrix(null);
-          setPolygonMatrixError("3-month backtest (all symbols) failed – see server logs.");
-        }
-      } finally {
-        if (!cancelled) setPolygonMatrixLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [open, tab]);
 
   const qc = useQueryClient();
 
@@ -508,13 +471,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "live" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
               >
                 Live
-              </button>
-              <button
-                data-testid="tab-tracker-matrix-backtest"
-                onClick={() => setTab("tracker")}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${tab === "tracker" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-              >
-                3-Month Tracker (All)
               </button>
               <button
                 data-testid="tab-schwab-trades"
@@ -948,172 +904,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 )}
               </table>
             </div>
-          </div>
-        )}
-
-        {/* ── 3-MONTH TAB (ALL SYMBOLS) ─────────────────────────────────────── */}
-        {tab === "tracker" && (
-          <div className="mt-6 flex flex-col gap-4">
-            {polygonMatrixLoading && (
-              <div className="flex items-center justify-center py-8 text-xs text-muted-foreground gap-2">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Loading Schwab replay + simulated fills (may take a minute)...
-              </div>
-            )}
-            {polygonMatrixError && (
-              <div className="text-xs text-red-400">{polygonMatrixError}</div>
-            )}
-            {polygonMatrix && !polygonMatrixLoading && (
-              <>
-                {(() => {
-                  let totalTrades = 0, wins = 0, losses = 0, flats = 0;
-                  let grossGain = 0, grossLoss = 0;
-                  let totalInvestedPoly = 0;
-                  for (const symbol of TRACKER_MATRIX_SYMBOLS) {
-                    const r = polygonMatrix[symbol];
-                    if (!r || !Array.isArray(r.trades)) continue;
-                    totalTrades += r.totalTrades ?? r.trades.length;
-                    for (const t of r.trades as any[]) {
-                      const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
-                      totalInvestedPoly += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
-                      const pnl = typeof t.pnlPct === "number" ? t.pnlPct : Number(t.pnlPct ?? 0);
-                      if (t.exitReason === "PROFIT_TARGET" && pnl > 0) {
-                        wins++; grossGain += pnl;
-                      } else if (t.exitReason === "STOP_LOSS" || pnl < -1) {
-                        losses++; grossLoss += Math.abs(pnl);
-                      } else {
-                        flats++;
-                      }
-                    }
-                  }
-                  const decisive = wins + losses;
-                  const winRatePoly = decisive ? (wins / decisive) * 100 : 0;
-                  const lossRatePoly = decisive ? (losses / decisive) * 100 : 0;
-                  const avgWinPoly = wins ? grossGain / wins : 0;
-                  const avgLossPoly = losses ? -(grossLoss / losses) : 0;
-                  const pfPoly = grossLoss > 0 ? grossGain / grossLoss : wins > 0 ? Infinity : 0;
-                  return (
-                    <StatCards
-                      cards={[
-                        { label: "Total Trades", value: String(totalTrades), sub: `${TRACKER_MATRIX_SYMBOLS.length} symbols`, color: "text-primary" },
-                        { label: "Win Rate", value: decisive ? `${winRatePoly.toFixed(0)}%` : "—", sub: `${wins} wins`, color: winRatePoly >= 50 ? "text-emerald-400" : decisive > 0 ? "text-orange-400" : "text-muted-foreground" },
-                        { label: "Loss Rate", value: decisive ? `${lossRatePoly.toFixed(0)}%` : "—", sub: `${losses} losses`, color: lossRatePoly > 50 ? "text-red-400" : lossRatePoly > 0 ? "text-orange-400" : "text-muted-foreground" },
-                        { label: "Avg Win", value: wins ? `+${avgWinPoly.toFixed(1)}%` : "—", sub: "per winner", color: "text-emerald-400" },
-                        { label: "Avg Loss", value: losses ? `${avgLossPoly.toFixed(1)}%` : "—", sub: "per loser", color: "text-red-400" },
-                        { label: "Profit Factor", value: pfPoly === Infinity ? "∞" : pfPoly > 0 ? `${pfPoly.toFixed(2)}×` : "—", sub: "gross gain ÷ gross loss", color: pfPoly >= 1 ? "text-emerald-400" : pfPoly > 0 ? "text-red-400" : "text-muted-foreground" },
-                        { label: "Total invested", value: formatInvested(totalInvestedPoly), sub: "simulated · 1 contract / trade", color: "text-sky-400" },
-                      ]}
-                    />
-                  );
-                })()}
-
-                <p className="text-[10px] text-muted-foreground leading-relaxed max-w-3xl">
-                  Schwab equity minutes for ORB and 5m breakout (same structure as live), live-style 5-factor alert
-                  scoring, and model option prices (historical option tape is unavailable; flow is scaled from equity
-                  volume). Targets at least 10 trades per symbol when data allows.
-                </p>
-
-                <div className="flex items-center justify-between mt-4">
-                  <span className="text-[11px] text-muted-foreground uppercase tracking-widest">
-                    3-Month simulated tracker — All Symbols
-                  </span>
-                  <span className="text-[11px] font-mono text-muted-foreground">
-                    {TRACKER_MATRIX_SYMBOLS.length} symbols
-                  </span>
-                </div>
-
-                <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                  <table className="w-full min-w-[820px] text-xs">
-                    <thead className="bg-card/80 text-muted-foreground">
-                      <tr>
-                        <th className="text-left px-3 py-2">Symbol</th>
-                        <th className="text-right px-3 py-2">Trades</th>
-                        <th className="text-right px-3 py-2" title="Sum of entry × 100">Invested</th>
-                        <th className="text-right px-3 py-2">Win Rate</th>
-                        <th className="text-right px-3 py-2">Avg Win</th>
-                        <th className="text-right px-3 py-2">Avg Loss</th>
-                        <th className="text-right px-3 py-2">Profit Factor</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {TRACKER_MATRIX_SYMBOLS.map(symbol => {
-                        const r = polygonMatrix[symbol];
-                        if (!r || !Array.isArray(r.trades)) {
-                          return (
-                            <tr key={symbol} className="border-t border-border/40">
-                              <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
-                              <td className="px-3 py-2 text-right text-muted-foreground" colSpan={6}>
-                                no data
-                              </td>
-                            </tr>
-                          );
-                        }
-                        let w = 0, l = 0, f = 0, gain = 0, loss = 0;
-                        let symInvest = 0;
-                        for (const t of r.trades as any[]) {
-                          const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
-                          symInvest += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
-                          const pnl = typeof t.pnlPct === "number" ? t.pnlPct : Number(t.pnlPct ?? 0);
-                          if (t.exitReason === "PROFIT_TARGET" && pnl > 0) {
-                            w++; gain += pnl;
-                          } else if (t.exitReason === "STOP_LOSS" || pnl < -1) {
-                            l++; loss += Math.abs(pnl);
-                          } else {
-                            f++;
-                          }
-                        }
-                        const dec = w + l;
-                        const wr = dec ? (w / dec) * 100 : 0;
-                        const avgW = w ? gain / w : 0;
-                        const avgL = l ? -(loss / l) : 0;
-                        const pf = loss > 0 ? gain / loss : w > 0 ? Infinity : 0;
-                        return (
-                          <tr key={symbol} className="border-t border-border/40 hover:bg-card/40">
-                            <td className="px-3 py-2 font-display font-bold text-white">{symbol}</td>
-                            <td className="px-3 py-2 text-right text-muted-foreground">{r.totalTrades}</td>
-                            <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(symInvest)}</td>
-                            <td className={`px-3 py-2 text-right font-mono ${wr >= 60 ? "text-emerald-400" : wr >= 50 ? "text-emerald-300" : wr > 0 ? "text-orange-400" : "text-muted-foreground"}`}>
-                              {dec ? `${wr.toFixed(0)}%` : "—"}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono text-emerald-400">
-                              {w ? `+${avgW.toFixed(1)}%` : "—"}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono text-red-400">
-                              {l ? `${avgL.toFixed(1)}%` : "—"}
-                            </td>
-                            <td className={`px-3 py-2 text-right font-mono ${pf >= 1 ? "text-emerald-400" : pf > 0 ? "text-red-400" : "text-muted-foreground"}`}>
-                              {pf === Infinity ? "∞" : pf > 0 ? `${pf.toFixed(2)}×` : "—"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                    <tfoot className="bg-muted/20 border-t border-border">
-                      <tr>
-                        <td className="px-3 py-2 text-right text-xs font-semibold text-muted-foreground" colSpan={2}>
-                          All symbols
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono font-bold text-sky-400">
-                          {formatInvested(
-                            TRACKER_MATRIX_SYMBOLS.reduce((sum, sym) => {
-                              const r = polygonMatrix[sym];
-                              if (!r?.trades?.length) return sum;
-                              let s = 0;
-                              for (const t of r.trades as any[]) {
-                                const entry = typeof t.entryPrice === "number" ? t.entryPrice : Number(t.entryPrice ?? 0);
-                                s += Number.isFinite(entry) && entry > 0 ? entry * OPTION_MULTIPLIER : 0;
-                              }
-                              return sum + s;
-                            }, 0),
-                          )}
-                        </td>
-                        <td colSpan={4} />
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              </>
-            )}
           </div>
         )}
       </DialogContent>

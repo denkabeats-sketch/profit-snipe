@@ -2,7 +2,7 @@ Backtest Results gallery — filenames must match what is IN each screenshot.
 
 Place PNG (or JPG) files here (chronological order on the page):
 
-  backtest-mar17.png  — Tuesday, Mar 17 (3-Month Polygon tab)
+  backtest-mar17.png  — Tuesday, Mar 17 (multi-symbol backtest reference)
   backtest-mar18.png  — Wednesday, Mar 18 (Closing Bell Report)
   backtest-mar19.png  — Thursday, Mar 19 (Today's Live)
   backtest-mar20.png  — Friday, Mar 20 (Closing Bell Report)
