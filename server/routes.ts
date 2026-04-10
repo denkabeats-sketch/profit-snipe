@@ -3978,27 +3978,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }, 10_000);
 
-  // Build OCC ticker from expiry YYYY-MM-DD (literal date — avoids TZ shifting the contract code).
-  function buildOccTicker(symbol: string, strike: number, expiry: string, optionType: string): string {
-    const ym = String(expiry ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    let y: string;
-    let mo: string;
-    let day: string;
-    if (ym) {
-      y = ym[1].slice(-2);
-      mo = ym[2];
-      day = ym[3];
-    } else {
-      const d = new Date(`${expiry}T12:00:00Z`);
-      y = String(d.getUTCFullYear()).slice(-2);
-      mo = String(d.getUTCMonth() + 1).padStart(2, "0");
-      day = String(d.getUTCDate()).padStart(2, "0");
-    }
-    const cp = (optionType ?? "CALL").toUpperCase().startsWith("C") ? "C" : "P";
-    const strStrike = String(Math.round(strike * 1000)).padStart(8, "0");
-    return `O:${symbol}${y}${mo}${day}${cp}${strStrike}`;
-  }
-
   async function fetchSchwabOptionSnapshotRow(optionContract: string): Promise<any | null> {
     const q = await fetchSchwabOptionQuoteAnyUser(optionContract);
     if (!q) return null;
