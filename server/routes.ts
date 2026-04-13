@@ -73,6 +73,22 @@ const SYMBOLS = [
 // Alert quality gate: require at least 3/5 filters.
 const MIN_FILTER_HITS_REQUIRED = 3;
 
+type TimedCache<T> = { value: T; expiresAt: number };
+let tradesListCache = new Map<string, TimedCache<any[]>>();
+let latestTradeCache: TimedCache<any | null> | null = null;
+let scannerHealthCache: TimedCache<any> | null = null;
+
+function fromCache<T>(c: TimedCache<T> | null | undefined): T | null {
+  if (!c) return null;
+  if (Date.now() >= c.expiresAt) return null;
+  return c.value;
+}
+
+function invalidateTradeCaches(): void {
+  tradesListCache.clear();
+  latestTradeCache = null;
+}
+
 // ── Google Sheets logging (for external trade journal) ─────────────────────────
 const SHEETS_ID = process.env.GOOGLE_SHEETS_SPREADSHEET_ID || "1uGogz5G7j2-EETtenGeS3FvKocoMazkwtAqnPeoUZwI";
 const SHEETS_TAB = process.env.GOOGLE_SHEETS_TAB_NAME || "Sheet1";
@@ -2766,6 +2782,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS rank_label text`).catch((e) => {
     console.warn("Could not ensure option_trades.rank_label column:", String(e));
   });
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_option_trades_timestamp ON option_trades(timestamp DESC)`).catch((e) => {
+    console.warn("Could not ensure option_trades.timestamp index:", String(e));
+  });
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_option_trades_symbol ON option_trades(symbol)`).catch((e) => {
+    console.warn("Could not ensure option_trades.symbol index:", String(e));
+  });
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
       id text PRIMARY KEY,
@@ -3840,6 +3862,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       rankScore,
       rankLabel,
     });
+    invalidateTradeCaches();
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
     console.log(
@@ -4547,18 +4570,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/scanner/health", async (_req, res) => {
     try {
+      const cached = fromCache(scannerHealthCache);
+      if (cached) return res.json(cached);
       const prices = await fetchLivePrices();
       const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
       const priced = Object.keys(prices).length;
       const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
-      res.json({
+      const out = {
         ok: true,
         marketOpen: isMarketOpen(),
         pricedSymbols: priced,
         orbLockedSymbols: locked,
         connectedSchwabUsers: connectedUsers,
         diagnostics: scannerDiagnostics,
-      });
+      };
+      scannerHealthCache = { value: out, expiresAt: Date.now() + 5_000 };
+      res.json(out);
     } catch (err) {
       res.status(500).json({ ok: false, message: "scanner health failed", error: String(err) });
     }
@@ -5015,8 +5042,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const limit = plan && ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS] != null
         ? ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS]
         : 3;
+      const reqLimitRaw = Number(req.query?.limit);
+      const reqPageRaw = Number(req.query?.page);
+      const page = Number.isFinite(reqPageRaw) && reqPageRaw > 0 ? Math.floor(reqPageRaw) : 1;
+      const pageSize = Number.isFinite(reqLimitRaw)
+        ? Math.max(1, Math.min(100, Math.floor(reqLimitRaw)))
+        : Math.max(3, Math.min(100, limit));
+      const offset = (page - 1) * pageSize;
+      const cacheKey = `${plan ?? "starter"}:${page}:${pageSize}`;
+      const cached = fromCache(tradesListCache.get(cacheKey));
+      if (cached) return res.json(cached);
 
-      const dbFetchLimit = Math.min(200, Math.max(limit * 8, 48));
+      const dbFetchLimit = Math.min(300, Math.max((offset + pageSize) * 8, 48));
       const trades = await storage.getLatestTrades(dbFetchLimit);
       const seen: Record<string, boolean> = {};
       const unique = trades.filter((t) => {
@@ -5025,7 +5062,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         seen[key] = true;
         return true;
       });
-      res.json(unique.slice(0, limit));
+      const out = unique.slice(offset, offset + pageSize);
+      tradesListCache.set(cacheKey, { value: out, expiresAt: Date.now() + 10_000 });
+      res.json(out);
     } catch {
       res.status(500).json({ message: "Failed to fetch trades" });
     }
@@ -5033,9 +5072,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get(api.trades.latest.path, async (_req, res) => {
     try {
+      const cached = fromCache(latestTradeCache);
+      if (cached) return res.json(cached);
       const trades = await storage.getLatestTrades(15);
       const latestValid = trades[0];
       if (!latestValid) return res.status(404).json({ message: "No trades found" });
+      latestTradeCache = { value: latestValid, expiresAt: Date.now() + 5_000 };
       res.json(latestValid);
     } catch { res.status(500).json({ message: "Failed to fetch latest trade" }); }
   });

@@ -1,17 +1,18 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { lazy, Suspense, useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTrades } from "@/hooks/use-trades";
 import { useWatchlist } from "@/hooks/use-watchlist";
 import { DashboardStats } from "@/components/dashboard-stats";
 import { TradeTable } from "@/components/trade-table";
 import { VolumeChart } from "@/components/volume-chart";
-import { TradeJournal } from "@/components/trade-journal";
-import { BacktestReport } from "@/components/backtest-report";
-import { OrbWatchPanel } from "@/components/orb-watch-panel";
 import { Button } from "@/components/ui-elements";
 import { Link } from "wouter";
 import { Radar, Play, Pause, ListFilter, Zap, BookOpen, Star, StarOff, MoonStar, BarChart2, TrendingUp, TrendingDown, Minus } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
+
+const TradeJournal = lazy(async () => import("@/components/trade-journal").then((m) => ({ default: m.TradeJournal })));
+const BacktestReport = lazy(async () => import("@/components/backtest-report").then((m) => ({ default: m.BacktestReport })));
+const OrbWatchPanel = lazy(async () => import("@/components/orb-watch-panel").then((m) => ({ default: m.OrbWatchPanel })));
 
 class WidgetErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean }> {
   constructor(props: { children: React.ReactNode }) {
@@ -204,16 +205,18 @@ export function Dashboard() {
         </div>
       </header>
 
-      <TradeJournal open={journalOpen} onOpenChange={setJournalOpen} />
-      {showBacktest && (
-        <BacktestReport
-          open={backtestOpen}
-          onOpenChange={setBacktestOpen}
-          isBellReport={isBellReport}
-          isAdmin={isAdmin}
-        />
-      )}
-      <OrbWatchPanel open={orbOpen} onOpenChange={setOrbOpen} />
+      <Suspense fallback={null}>
+        <TradeJournal open={journalOpen} onOpenChange={setJournalOpen} />
+        {showBacktest && (
+          <BacktestReport
+            open={backtestOpen}
+            onOpenChange={setBacktestOpen}
+            isBellReport={isBellReport}
+            isAdmin={isAdmin}
+          />
+        )}
+        <OrbWatchPanel open={orbOpen} onOpenChange={setOrbOpen} />
+      </Suspense>
 
       {/* Main Content Area */}
       {isLoading && trades.length === 0 ? (
