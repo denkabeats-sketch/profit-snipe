@@ -7,13 +7,17 @@ import { google } from "googleapis";
 import { storage } from "./storage";
 import {
   computeLiveSignalScore,
-  decideLiveRankEmit,
+  evaluateLiveAlertEmit,
   enqueueLiveSignalBuffer,
   selectBestBufferedSignal,
   getRankThrottleContext,
   getLiveBufferStats,
   recordHourlyRankEmit,
-  checkLiveCapitalBudget,
+  estimateLiveTradeCapitalUsd,
+  countRankedAlertsEtDate,
+  getDailyCapitalUsedUsd,
+  logAlertControlDecision,
+  getDailyCapitalLimitUsd,
 } from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
@@ -3816,6 +3820,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       `🎯 Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters · rank ${rankLabel} ${rankScore}`,
     );
 
+    try {
+      const etDate = todayET();
+      const [alertsSentToday, dailyCapitalUsed] = await Promise.all([
+        countRankedAlertsEtDate(db, etDate),
+        getDailyCapitalUsedUsd(db, etDate),
+      ]);
+      logAlertControlDecision({
+        symbol: trade.symbol,
+        score: rankScore,
+        label: rankLabel,
+        tradeCost: estimateLiveTradeCapitalUsd(trade),
+        dailyCapitalUsed,
+        alertsSentToday,
+        decision: "SENT",
+      });
+    } catch (e) {
+      console.warn("ALERT_CONTROL post-insert log failed:", e);
+    }
+
     const direction = "LONG";
     const livePrices = await fetchLivePrices();
     const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
@@ -3935,34 +3958,36 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
-        const rankDecision = await decideLiveRankEmit(db, etNow, ranked.score, atMs);
+        const ev = await evaluateLiveAlertEmit(db, etNow, { ...trade, symbol: trade.symbol }, ranked.score, ranked.label);
         scannerDiagnostics.rank.lastScore = ranked.score;
         scannerDiagnostics.rank.lastLabel = ranked.label;
-        scannerDiagnostics.rank.sentTodayAtLastDecision = rankDecision.sentToday;
-        scannerDiagnostics.rank.floorAtLastDecision = rankDecision.floor;
+        scannerDiagnostics.rank.sentTodayAtLastDecision = ev.alertsSentToday;
+        scannerDiagnostics.rank.floorAtLastDecision = ev.floor;
         scannerDiagnostics.rank.bufferSize = 0;
         scannerDiagnostics.rank.bufferMaxScore = null;
 
-        if (!rankDecision.ok) {
-          scannerDiagnostics.lastOutcome = "rank_blocked";
-          scannerDiagnostics.rank.blockedByRank += 1;
-          scannerDiagnostics.rank.lastBlockReason = rankDecision.reason;
-          console.log(
-            `📛 Rank layer: skip ${trade.symbol} ${trade.optionType} score=${ranked.score} (${ranked.label}) — ${rankDecision.reason} floor=${rankDecision.floor} sentToday=${rankDecision.sentToday}`,
+        if (!ev.ok) {
+          scannerDiagnostics.rank.lastBlockReason = ev.reason;
+          scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
+          scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
+          scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
+            0,
+            getDailyCapitalLimitUsd() - ev.dailyCapitalUsed,
           );
+          if (ev.reason === "capital_limit") {
+            scannerDiagnostics.lastOutcome = "capital_blocked";
+          } else {
+            scannerDiagnostics.lastOutcome = "rank_blocked";
+            scannerDiagnostics.rank.blockedByRank += 1;
+          }
           return;
         }
 
-        const capIm = await checkLiveCapitalBudget(db, etNow, trade, ranked.score);
-        scannerDiagnostics.rank.capitalUsedUsd = capIm.used;
-        scannerDiagnostics.rank.capitalRemainingUsd = capIm.remaining;
-        scannerDiagnostics.rank.lastTradeCostUsd = capIm.cost;
-        scannerDiagnostics.rank.lastCapitalReason = capIm.reason ?? null;
-        if (!capIm.ok) {
-          scannerDiagnostics.lastOutcome = "capital_blocked";
-          scannerDiagnostics.rank.lastBlockReason = capIm.reason ?? "daily_capital_cap";
-          return;
-        }
+        scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
+        scannerDiagnostics.rank.capitalRemainingUsd = ev.remainingAfter;
+        scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
+        scannerDiagnostics.rank.lastCapitalReason = null;
+        scannerDiagnostics.rank.lastBlockReason = null;
 
         await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate");
         return;

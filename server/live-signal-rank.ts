@@ -173,6 +173,21 @@ let lastAdaptiveEtDate = "";
 const MAX_PER_DAY = Math.max(10, Math.min(80, parseInt(process.env.LIVE_RANK_MAX_PER_DAY ?? "25", 10) || 25));
 const MIN_TARGET = Math.max(5, Math.min(MAX_PER_DAY, parseInt(process.env.LIVE_RANK_MIN_TARGET ?? "15", 10) || 15));
 
+/** Hard daily capital cap for ranked live alerts (allocation, not scoring). Env: DAILY_CAPITAL_LIMIT_USD */
+const DAILY_CAPITAL_LIMIT_USD = Math.max(
+  500,
+  parseInt(process.env.DAILY_CAPITAL_LIMIT_USD ?? "10000", 10) || 10_000,
+);
+/** When remaining budget (before candidate) is below this fraction of limit, require min score. */
+const CAPITAL_RESERVE_FRAC = Math.min(
+  0.5,
+  Math.max(0.05, parseFloat(process.env.CAPITAL_RESERVE_FRAC ?? "0.3") || 0.3),
+);
+const CAPITAL_TAIL_MIN_SCORE = Math.max(
+  50,
+  Math.min(100, parseInt(process.env.CAPITAL_TAIL_MIN_SCORE ?? "75", 10) || 75),
+);
+
 async function countYesterdayRanked(db: Db, etYesterday: string): Promise<number> {
   const [row] = await db
     .select({ c: sql<number>`count(*)::int` })
@@ -212,46 +227,50 @@ async function rollAdaptiveIfNewEtDay(db: Db, etToday: string): Promise<void> {
 }
 
 export type RankEmitDecision =
-  | { ok: true; floor: number; sentToday: number }
-  | { ok: false; reason: "daily_cap" | "below_floor"; floor: number; sentToday: number };
+  | { ok: true; floor: number; sentToday: number; dailyCapitalUsed: number }
+  | { ok: false; reason: "daily_alert_cap" | "low_score"; floor: number; sentToday: number; dailyCapitalUsed: number };
 
 /** @deprecated Prefer getRankThrottleContext + buffer selection; kept for tests / callers. */
 export async function decideLiveRankEmit(db: Db, etToday: string, score: number, atMs: number): Promise<RankEmitDecision> {
   if (process.env.LIVE_RANK_DISABLED === "1") {
-    return { ok: true, floor: 0, sentToday: 0 };
+    return { ok: true, floor: 0, sentToday: 0, dailyCapitalUsed: 0 };
   }
 
   const ctx = await getRankThrottleContext(db, etToday, atMs);
   if (ctx.dailyBlocked) {
-    return { ok: false, reason: "daily_cap", floor: ctx.floor, sentToday: ctx.sentToday };
+    return { ok: false, reason: "daily_alert_cap", floor: ctx.floor, sentToday: ctx.sentToday, dailyCapitalUsed: ctx.dailyCapitalUsed };
   }
   if (score < ctx.floor) {
-    return { ok: false, reason: "below_floor", floor: ctx.floor, sentToday: ctx.sentToday };
+    return { ok: false, reason: "low_score", floor: ctx.floor, sentToday: ctx.sentToday, dailyCapitalUsed: ctx.dailyCapitalUsed };
   }
-  return { ok: true, floor: ctx.floor, sentToday: ctx.sentToday };
+  return { ok: true, floor: ctx.floor, sentToday: ctx.sentToday, dailyCapitalUsed: ctx.dailyCapitalUsed };
 }
 
 export type RankThrottleContext = {
   floor: number;
   sentToday: number;
   dailyBlocked: boolean;
+  /** Sum of capital allocated for ranked alerts this ET date (see `estimateLiveTradeCapitalUsd`). */
+  dailyCapitalUsed: number;
 };
 
 /**
  * Daily cap + adaptive floor (+ tightens after 20/23 sends). No early-session floor drop —
  * selection is relative to buffered peers (best score first).
+ * Floor also rises as `dailyCapitalUsed` approaches the daily limit so low scores cannot burn the budget late in the day.
  */
 export async function getRankThrottleContext(db: Db, etToday: string, _atMs: number): Promise<RankThrottleContext> {
   if (process.env.LIVE_RANK_DISABLED === "1") {
-    return { floor: 0, sentToday: 0, dailyBlocked: false };
+    return { floor: 0, sentToday: 0, dailyBlocked: false, dailyCapitalUsed: 0 };
   }
 
   await rollAdaptiveIfNewEtDay(db, etToday);
 
   const sentToday = await countRankedAlertsEtDate(db, etToday);
+  const dailyCapitalUsed = await getDailyCapitalUsedUsd(db, etToday);
 
   if (sentToday >= MAX_PER_DAY) {
-    return { floor: adaptiveFloor, sentToday, dailyBlocked: true };
+    return { floor: adaptiveFloor, sentToday, dailyBlocked: true, dailyCapitalUsed };
   }
 
   let floor = adaptiveFloor;
@@ -259,7 +278,11 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
   if (sentToday >= 23) floor += 6;
   floor = Math.max(44, Math.min(94, floor));
 
-  return { floor, sentToday, dailyBlocked: false };
+  const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
+  const capitalBoost = Math.min(22, Math.round(pressure * 22));
+  floor = Math.max(44, Math.min(94, floor + capitalBoost));
+
+  return { floor, sentToday, dailyBlocked: false, dailyCapitalUsed };
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +305,9 @@ export type BufferedLiveTrade = {
     openingHigh: string;
     openingLow: string;
     filterHits?: number;
+    strategy?: string;
+    spreadWidth?: string | number;
+    netCredit?: string | number;
   };
   score: number;
   label: RankLabel;
@@ -291,26 +317,35 @@ export type BufferedLiveTrade = {
 const liveSignalBuffer: BufferedLiveTrade[] = [];
 const hourlyRankEmitAt: number[] = [];
 
-const MAX_PER_HOUR = Math.max(1, Math.min(8, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "2", 10) || 2));
+/** Default 6/hr so a ~6.5h session can reach the 15–25/day band without starving the feed. */
+const MAX_PER_HOUR = Math.max(1, Math.min(12, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "6", 10) || 6));
 
-// Daily capital gate: `getDailyCapitalUsedUsd` + `checkLiveCapitalBudget` (buffer pick + immediate rank path in routes).
-/** Hard daily debit cap (1 contract per alert: premium × 100). Env: DAILY_CAPITAL_LIMIT_USD */
-const DAILY_CAPITAL_LIMIT_USD = Math.max(
-  500,
-  parseInt(process.env.DAILY_CAPITAL_LIMIT_USD ?? "10000", 10) || 10_000,
-);
-/** When remaining budget (before candidate) is below this fraction of limit, require min score. */
-const CAPITAL_RESERVE_FRAC = Math.min(
-  0.5,
-  Math.max(0.05, parseFloat(process.env.CAPITAL_RESERVE_FRAC ?? "0.3") || 0.3),
-);
-const CAPITAL_TAIL_MIN_SCORE = Math.max(
-  50,
-  Math.min(100, parseInt(process.env.CAPITAL_TAIL_MIN_SCORE ?? "75", 10) || 75),
-);
+export type LiveTradeCapitalInput = {
+  premium: string | number;
+  strategy?: string | null;
+  /** Strike width in dollars per share (e.g. 5 for $5 wide). CREDIT_SPREAD max risk uses this with net credit. */
+  spreadWidth?: string | number | null;
+  /** Net credit per share; defaults to `premium` when omitted. */
+  netCredit?: string | number | null;
+};
 
-/** One long contract: debit = premium (per share) × 100. Live alerts are SINGLE; spreads use same sizing if added later. */
-export function estimateLiveTradeCapitalUsd(trade: { premium: string | number }): number {
+/**
+ * Capital allocated per alert (1 contract): debit strategies use debit×100; credit spreads use (width−credit)×100.
+ * Live scanner rows are typically SINGLE (net debit = premium).
+ */
+export function estimateLiveTradeCapitalUsd(trade: LiveTradeCapitalInput): number {
+  const strategy = String(trade.strategy ?? "SINGLE").toUpperCase().replace(/-/g, "_");
+  if (strategy === "CREDIT_SPREAD") {
+    const w = Number(trade.spreadWidth);
+    const credit = Number(trade.netCredit ?? trade.premium);
+    if (Number.isFinite(w) && w > 0 && Number.isFinite(credit) && credit >= 0) {
+      const maxLossPerShare = Math.max(0, w - credit);
+      return Math.round(maxLossPerShare * 100 * 100) / 100;
+    }
+    const p = Number(trade.premium);
+    if (!Number.isFinite(p) || p <= 0) return 0;
+    return Math.round(p * 100 * 100) / 100;
+  }
   const p = Number(trade.premium);
   if (!Number.isFinite(p) || p <= 0) return 0;
   return Math.round(p * 100 * 100) / 100;
@@ -336,50 +371,180 @@ export type CapitalGateResult = {
   used: number;
   cost: number;
   remaining: number;
-  reason?: "daily_capital_cap" | "capital_reserve_score";
+  reason?: "capital_limit" | "low_score";
 };
 
+export type AlertControlLogReason =
+  | "capital_limit"
+  | "low_score"
+  | "daily_alert_cap"
+  | "hourly_cap"
+  | "cooldown_symbol";
+
+/** Structured line for observability: every emit evaluation and every post-insert SENT. */
+export function logAlertControlDecision(entry: {
+  symbol: string;
+  score: number;
+  label: RankLabel | string;
+  tradeCost: number;
+  dailyCapitalUsed: number;
+  alertsSentToday: number;
+  decision: "SENT" | "BLOCKED";
+  reason?: AlertControlLogReason | string;
+}): void {
+  console.log(
+    `ALERT_CONTROL ${JSON.stringify({
+      ...entry,
+      at: new Date().toISOString(),
+    })}`,
+  );
+}
+
+export function getDailyCapitalLimitUsd(): number {
+  return DAILY_CAPITAL_LIMIT_USD;
+}
+
+export type LiveEmitEvaluation =
+  | {
+      ok: true;
+      floor: number;
+      alertsSentToday: number;
+      dailyCapitalUsed: number;
+      tradeCost: number;
+      remainingAfter: number;
+    }
+  | {
+      ok: false;
+      reason: AlertControlLogReason;
+      floor: number;
+      alertsSentToday: number;
+      dailyCapitalUsed: number;
+      tradeCost: number;
+    };
+
 /**
- * Enforce ~$10k/day debit (1 contract). When budget left is tight, only higher scores may send (no scoring formula change).
+ * Rank + capital gates only (caller handles symbol cooldown and hourly buffer cap).
+ * Logs BLOCKED with full context; SENT is logged after DB insert in `routes.commitLiveRankedAlert`.
+ * Pass `throttleCtx` from the buffer picker to avoid re-querying the same ET day state for each candidate.
+ */
+export async function evaluateLiveAlertEmit(
+  db: Db,
+  etToday: string,
+  trade: LiveTradeCapitalInput & { symbol: string },
+  score: number,
+  label: RankLabel,
+  throttleCtx?: RankThrottleContext,
+): Promise<LiveEmitEvaluation> {
+  if (process.env.LIVE_RANK_DISABLED === "1") {
+    const used = await getDailyCapitalUsedUsd(db, etToday);
+    const tradeCost = estimateLiveTradeCapitalUsd(trade);
+    return {
+      ok: true,
+      floor: 0,
+      alertsSentToday: 0,
+      dailyCapitalUsed: used,
+      tradeCost,
+      remainingAfter: Math.max(0, DAILY_CAPITAL_LIMIT_USD - used - tradeCost),
+    };
+  }
+
+  const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, Date.now()));
+  const tradeCost = estimateLiveTradeCapitalUsd(trade);
+  const baseLog = {
+    symbol: trade.symbol,
+    score,
+    label,
+    tradeCost,
+    dailyCapitalUsed: ctx.dailyCapitalUsed,
+    alertsSentToday: ctx.sentToday,
+  };
+
+  if (ctx.dailyBlocked) {
+    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "daily_alert_cap" });
+    return {
+      ok: false,
+      reason: "daily_alert_cap",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
+  if (score < ctx.floor) {
+    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
+    return {
+      ok: false,
+      reason: "low_score",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
+  const cap = await checkLiveCapitalBudget(db, etToday, trade, score, { precomputedUsed: ctx.dailyCapitalUsed });
+  if (!cap.ok) {
+    const reason: AlertControlLogReason = cap.reason === "low_score" ? "low_score" : "capital_limit";
+    logAlertControlDecision({
+      ...baseLog,
+      dailyCapitalUsed: cap.used,
+      decision: "BLOCKED",
+      reason,
+    });
+    return {
+      ok: false,
+      reason,
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: cap.used,
+      tradeCost: cap.cost,
+    };
+  }
+
+  return {
+    ok: true,
+    floor: ctx.floor,
+    alertsSentToday: ctx.sentToday,
+    dailyCapitalUsed: cap.used,
+    tradeCost: cap.cost,
+    remainingAfter: cap.remaining,
+  };
+}
+
+/**
+ * Enforce ~$10k/day allocated capital (1 contract). When budget left is tight, only higher scores may send (no scoring formula change).
  */
 export async function checkLiveCapitalBudget(
   db: Db,
   etDate: string,
-  trade: { premium: string | number },
+  trade: LiveTradeCapitalInput,
   score: number,
+  opts?: { precomputedUsed?: number },
 ): Promise<CapitalGateResult> {
   if (process.env.CAPITAL_LIMIT_DISABLED === "1") {
-    const used = await getDailyCapitalUsedUsd(db, etDate);
+    const used = opts?.precomputedUsed ?? (await getDailyCapitalUsedUsd(db, etDate));
     const cost = estimateLiveTradeCapitalUsd(trade);
     return { ok: true, used, cost, remaining: Math.max(0, DAILY_CAPITAL_LIMIT_USD - used) };
   }
 
-  const used = await getDailyCapitalUsedUsd(db, etDate);
+  const used = opts?.precomputedUsed ?? (await getDailyCapitalUsedUsd(db, etDate));
   const cost = estimateLiveTradeCapitalUsd(trade);
   const remainingBefore = Math.max(0, DAILY_CAPITAL_LIMIT_USD - used);
 
   if (cost <= 0) {
-    return { ok: false, used, cost, remaining: remainingBefore, reason: "daily_capital_cap" };
+    return { ok: false, used, cost, remaining: remainingBefore, reason: "capital_limit" };
   }
 
   if (remainingBefore < DAILY_CAPITAL_LIMIT_USD * CAPITAL_RESERVE_FRAC && score < CAPITAL_TAIL_MIN_SCORE) {
-    console.log(
-      `💵 Capital reserve: skip score=${score} (need ≥${CAPITAL_TAIL_MIN_SCORE} when remaining <$${(DAILY_CAPITAL_LIMIT_USD * CAPITAL_RESERVE_FRAC).toFixed(0)}) | used=$${used.toFixed(0)} cost=$${cost.toFixed(0)} remaining=$${remainingBefore.toFixed(0)}`,
-    );
-    return { ok: false, used, cost, remaining: remainingBefore, reason: "capital_reserve_score" };
+    return { ok: false, used, cost, remaining: remainingBefore, reason: "low_score" };
   }
 
   if (used + cost > DAILY_CAPITAL_LIMIT_USD) {
-    console.log(
-      `💵 Capital cap: skip | tradeCost=$${cost.toFixed(0)} dailyCapitalUsed=$${used.toFixed(0)} remaining=$${remainingBefore.toFixed(0)} limit=$${DAILY_CAPITAL_LIMIT_USD}`,
-    );
-    return { ok: false, used, cost, remaining: remainingBefore, reason: "daily_capital_cap" };
+    return { ok: false, used, cost, remaining: remainingBefore, reason: "capital_limit" };
   }
 
   const remainingAfter = remainingBefore - cost;
-  console.log(
-    `💵 Capital OK | tradeCost=$${cost.toFixed(0)} dailyCapitalUsed=$${used.toFixed(0)} remainingAfter=$${remainingAfter.toFixed(0)} limit=$${DAILY_CAPITAL_LIMIT_USD} score=${score}`,
-  );
   return { ok: true, used, cost, remaining: remainingAfter };
 }
 
@@ -433,7 +598,7 @@ export function getLiveBufferStats(): { size: number; maxScore: number | null } 
 /**
  * Prune by age, dedupe by symbol (keep best score; tie → newer queue time).
  * Among entries at least MIN_AGE old, pick highest score ≥ floor that passes DB cooldown.
- * At most one emit per call (~2/hour + daily cap enforced by caller context).
+ * At most one emit per call (hourly cap + daily cap enforced by caller context).
  */
 export type SelectedBufferedSignal = {
   trade: BufferedLiveTrade["trade"];
@@ -481,18 +646,35 @@ export async function selectBestBufferedSignal(
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
   for (const c of matured) {
-    if (c.score < ctx.floor) continue;
-
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
       .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff)))
       .limit(1);
 
-    if (recent.length > 0) continue;
+    if (recent.length > 0) {
+      logAlertControlDecision({
+        symbol: c.trade.symbol,
+        score: c.score,
+        label: c.label,
+        tradeCost: estimateLiveTradeCapitalUsd(c.trade),
+        dailyCapitalUsed: ctx.dailyCapitalUsed,
+        alertsSentToday: ctx.sentToday,
+        decision: "BLOCKED",
+        reason: "cooldown_symbol",
+      });
+      continue;
+    }
 
-    const capital = await checkLiveCapitalBudget(db, etToday, c.trade, c.score);
-    if (!capital.ok) continue;
+    const ev = await evaluateLiveAlertEmit(
+      db,
+      etToday,
+      { ...c.trade, symbol: c.trade.symbol },
+      c.score,
+      c.label,
+      ctx,
+    );
+    if (!ev.ok) continue;
 
     for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
       if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
@@ -504,7 +686,11 @@ export async function selectBestBufferedSignal(
       trade: c.trade,
       score: c.score,
       label: c.label,
-      capital: { used: capital.used, cost: capital.cost, remaining: capital.remaining },
+      capital: {
+        used: ev.dailyCapitalUsed,
+        cost: ev.tradeCost,
+        remaining: ev.remainingAfter,
+      },
     };
   }
 
