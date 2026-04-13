@@ -178,6 +178,32 @@ const DAILY_CAPITAL_LIMIT_USD = Math.max(
   500,
   parseInt(process.env.DAILY_CAPITAL_LIMIT_USD ?? "10000", 10) || 10_000,
 );
+
+/** Target minimum deployed capital (ET day); below this we ease score floor (not scoring weights). Env: MIN_CAPITAL_TARGET_USD */
+export const MIN_CAPITAL_TARGET_USD = Math.max(
+  500,
+  Math.min(
+    DAILY_CAPITAL_LIMIT_USD,
+    parseInt(process.env.MIN_CAPITAL_TARGET_USD ?? "7000", 10) || 7000,
+  ),
+);
+
+/** Same as hard daily cap — alias for operators / logs. */
+export const MAX_CAPITAL_LIMIT_USD = DAILY_CAPITAL_LIMIT_USD;
+
+/**
+ * When under `MIN_CAPITAL_TARGET_USD`, lower effective floor by up to this many points (smooth vs used).
+ * Keeps floor ≥ `UTIL_RELAX_MIN_FLOOR` so B-tier stays mostly out.
+ */
+const MAX_UTIL_FLOOR_RELAX = Math.max(
+  0,
+  Math.min(24, parseInt(process.env.MAX_UTIL_FLOOR_RELAX ?? "14", 10) || 14),
+);
+/** Minimum effective rank floor when relaxing for utilization (A / bottom of A band). */
+const UTIL_RELAX_MIN_FLOOR = Math.max(
+  60,
+  Math.min(75, parseInt(process.env.UTIL_RELAX_MIN_FLOOR ?? "68", 10) || 68),
+);
 /** When remaining budget (before candidate) is below this fraction of limit, require min score. */
 const CAPITAL_RESERVE_FRAC = Math.min(
   0.5,
@@ -247,7 +273,13 @@ export async function decideLiveRankEmit(db: Db, etToday: string, score: number,
 }
 
 export type RankThrottleContext = {
+  /** Effective minimum score to emit (after utilization relaxation). */
   floor: number;
+  /** Floor before under-budget relaxation (adaptive + send bumps + capital pressure). */
+  baseFloor: number;
+  /** True when `dailyCapitalUsed < MIN_CAPITAL_TARGET_USD` and floor was lowered for deployment. */
+  utilRelaxApplied: boolean;
+  pointsRelaxed: number;
   sentToday: number;
   dailyBlocked: boolean;
   /** Sum of capital allocated for ranked alerts this ET date (see `estimateLiveTradeCapitalUsd`). */
@@ -261,7 +293,15 @@ export type RankThrottleContext = {
  */
 export async function getRankThrottleContext(db: Db, etToday: string, _atMs: number): Promise<RankThrottleContext> {
   if (process.env.LIVE_RANK_DISABLED === "1") {
-    return { floor: 0, sentToday: 0, dailyBlocked: false, dailyCapitalUsed: 0 };
+    return {
+      floor: 0,
+      baseFloor: 0,
+      utilRelaxApplied: false,
+      pointsRelaxed: 0,
+      sentToday: 0,
+      dailyBlocked: false,
+      dailyCapitalUsed: 0,
+    };
   }
 
   await rollAdaptiveIfNewEtDay(db, etToday);
@@ -270,19 +310,52 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
   const dailyCapitalUsed = await getDailyCapitalUsedUsd(db, etToday);
 
   if (sentToday >= MAX_PER_DAY) {
-    return { floor: adaptiveFloor, sentToday, dailyBlocked: true, dailyCapitalUsed };
+    return {
+      floor: adaptiveFloor,
+      baseFloor: adaptiveFloor,
+      utilRelaxApplied: false,
+      pointsRelaxed: 0,
+      sentToday,
+      dailyBlocked: true,
+      dailyCapitalUsed,
+    };
   }
 
-  let floor = adaptiveFloor;
-  if (sentToday >= 20) floor += 4;
-  if (sentToday >= 23) floor += 6;
-  floor = Math.max(44, Math.min(94, floor));
+  let baseFloor = adaptiveFloor;
+  const underCapitalTarget = dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
+  if (!underCapitalTarget) {
+    if (sentToday >= 20) baseFloor += 4;
+    if (sentToday >= 23) baseFloor += 6;
+  }
+  baseFloor = Math.max(44, Math.min(94, baseFloor));
 
   const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
-  const capitalBoost = Math.min(22, Math.round(pressure * 22));
-  floor = Math.max(44, Math.min(94, floor + capitalBoost));
+  const capitalBoost = underCapitalTarget
+    ? Math.min(22, Math.round(pressure * 11))
+    : Math.min(22, Math.round(pressure * 22));
+  baseFloor = Math.max(44, Math.min(94, baseFloor + capitalBoost));
 
-  return { floor, sentToday, dailyBlocked: false, dailyCapitalUsed };
+  let floor = baseFloor;
+  let pointsRelaxed = 0;
+  let utilRelaxApplied = false;
+  if (dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && MIN_CAPITAL_TARGET_USD > 0) {
+    const t = 1 - dailyCapitalUsed / MIN_CAPITAL_TARGET_USD;
+    pointsRelaxed = Math.round(Math.max(0, Math.min(1, t)) * MAX_UTIL_FLOOR_RELAX);
+    if (pointsRelaxed > 0) {
+      utilRelaxApplied = true;
+      floor = Math.max(UTIL_RELAX_MIN_FLOOR, baseFloor - pointsRelaxed);
+    }
+  }
+
+  return {
+    floor,
+    baseFloor,
+    utilRelaxApplied,
+    pointsRelaxed,
+    sentToday,
+    dailyBlocked: false,
+    dailyCapitalUsed,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +477,23 @@ export function getDailyCapitalLimitUsd(): number {
   return DAILY_CAPITAL_LIMIT_USD;
 }
 
+export function logCapitalUtilizationThrottle(ctx: RankThrottleContext): void {
+  if (process.env.LIVE_RANK_DISABLED === "1") return;
+  console.log(
+    `CAPITAL_UTIL ${JSON.stringify({
+      effectiveScoreThreshold: ctx.floor,
+      baseScoreThreshold: ctx.baseFloor,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      minCapitalTargetUsd: MIN_CAPITAL_TARGET_USD,
+      maxCapitalLimitUsd: MAX_CAPITAL_LIMIT_USD,
+      thresholdAdjustedForBudget: ctx.utilRelaxApplied,
+      utilRelaxPoints: ctx.pointsRelaxed,
+      alertsSentToday: ctx.sentToday,
+      at: new Date().toISOString(),
+    })}`,
+  );
+}
+
 export type LiveEmitEvaluation =
   | {
       ok: true;
@@ -449,6 +539,7 @@ export async function evaluateLiveAlertEmit(
   }
 
   const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, Date.now()));
+  if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const baseLog = {
     symbol: trade.symbol,
@@ -536,7 +627,11 @@ export async function checkLiveCapitalBudget(
     return { ok: false, used, cost, remaining: remainingBefore, reason: "capital_limit" };
   }
 
-  if (remainingBefore < DAILY_CAPITAL_LIMIT_USD * CAPITAL_RESERVE_FRAC && score < CAPITAL_TAIL_MIN_SCORE) {
+  const reserveTailActive =
+    used >= MIN_CAPITAL_TARGET_USD &&
+    remainingBefore < DAILY_CAPITAL_LIMIT_USD * CAPITAL_RESERVE_FRAC &&
+    score < CAPITAL_TAIL_MIN_SCORE;
+  if (reserveTailActive) {
     return { ok: false, used, cost, remaining: remainingBefore, reason: "low_score" };
   }
 
@@ -567,9 +662,18 @@ function pruneHourlyEmits(nowMs: number): void {
   }
 }
 
-export function canEmitWithinHourlyCap(nowMs: number): boolean {
+/** Wider hourly window while capital is under target so the session can keep filling toward $7k+ / 25 alerts. */
+export function effectiveMaxEmitsPerHour(dailyCapitalUsed: number): number {
+  if (dailyCapitalUsed < MIN_CAPITAL_TARGET_USD) {
+    return Math.min(24, MAX_PER_HOUR * 2);
+  }
+  return MAX_PER_HOUR;
+}
+
+export function canEmitWithinHourlyCap(nowMs: number, dailyCapitalUsed = 0): boolean {
   pruneHourlyEmits(nowMs);
-  return hourlyRankEmitAt.length < MAX_PER_HOUR;
+  const cap = effectiveMaxEmitsPerHour(dailyCapitalUsed);
+  return hourlyRankEmitAt.length < cap;
 }
 
 export function recordHourlyRankEmit(nowMs: number): void {
@@ -639,7 +743,8 @@ export async function selectBestBufferedSignal(
 
   const ctx = await getRankThrottleContext(db, etToday, nowMs);
   if (ctx.dailyBlocked) return null;
-  if (!canEmitWithinHourlyCap(nowMs)) return null;
+  logCapitalUtilizationThrottle(ctx);
+  if (!canEmitWithinHourlyCap(nowMs, ctx.dailyCapitalUsed)) return null;
 
   matured.sort((a, b) => b.score - a.score || b.queuedAt - a.queuedAt);
 
