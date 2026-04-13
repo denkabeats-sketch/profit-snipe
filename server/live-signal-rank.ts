@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades } = schema;
 
 /** DEPLOY-MARKER: alert throttle + $10k capital gate + rank floor (bump when shipping control-plane changes). */
-export const ALERT_SYSTEM_VERSION = "v2.1";
+export const ALERT_SYSTEM_VERSION = "v2.2";
 
 type Db = NodePgDatabase<typeof schema>;
 

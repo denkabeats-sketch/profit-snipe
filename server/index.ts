@@ -16,6 +16,13 @@ const app = express();
 const httpServer = createServer(app);
 const isProd = process.env.NODE_ENV === "production";
 
+process.on("unhandledRejection", (reason) => {
+  console.error("unhandledRejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("uncaughtException:", err);
+});
+
 // Render runs behind a proxy; required so secure session cookies are accepted.
 if (isProd) app.set("trust proxy", 1);
 
@@ -130,7 +137,12 @@ app.use((req, res, next) => {
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
       if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
+        const raw = JSON.stringify(capturedJsonResponse);
+        if (isProd && raw.length > 480) {
+          logLine += ` :: ${raw.slice(0, 480)}…(${raw.length}b)`;
+        } else {
+          logLine += ` :: ${raw}`;
+        }
       }
 
       log(logLine);
@@ -141,7 +153,12 @@ app.use((req, res, next) => {
 });
 
 (async () => {
-  await registerRoutes(httpServer, app);
+  try {
+    await registerRoutes(httpServer, app);
+  } catch (e) {
+    console.error("FATAL: registerRoutes failed:", e);
+    process.exit(1);
+  }
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
     const status = err.status || err.statusCode || 500;

@@ -2748,7 +2748,15 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
 // ---------------------------------------------------------------------------
 // Route registration
 // ---------------------------------------------------------------------------
+/** Prevents duplicate timers + stacked Express handlers if registerRoutes were called twice (502 / memory risk). */
+let routesRegistrationComplete = false;
+
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  if (routesRegistrationComplete) {
+    console.warn("registerRoutes: duplicate invocation ignored (single-flight guard)");
+    return httpServer;
+  }
+
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`).catch((e) => {
     console.warn("Could not ensure option_trades.filter_hits column:", String(e));
   });
@@ -2775,8 +2783,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   `);
   await ensureRuntimeStateTable();
 
+  /** Render/proxy liveness — no DB, no auth; avoids false 502 when app is up but heavy routes time out. */
+  app.get("/api/healthz", (_req, res) => {
+    res.status(200).json({
+      ok: true,
+      service: "profit-snipe",
+      alertSystemVersion: ALERT_SYSTEM_VERSION,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
   app.use((req, res, next) => {
     if (!req.path.startsWith("/api")) return next();
+    if (req.path === "/api/healthz") return next();
     if (req.path.startsWith("/api/auth")) return next();
     if (req.path === "/api/stripe/webhook") return next();
     if (process.env.NODE_ENV === "development" && req.path.startsWith("/api/debug/")) return next();
@@ -3812,6 +3831,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Prevent overlapping scanner runs (setInterval does not await async work).
   let scannerTickRunning = false;
+  let backtestMonitorRunning = false;
 
   /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
   async function commitLiveRankedAlert(trade: any, rankScore: number, rankLabel: string, source: "buffer" | "immediate") {
@@ -4160,8 +4180,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Backtest monitor — 15% base target; once past 25%, trail -5% from peak
   setInterval(async () => {
     if (!isMarketOpen()) return;
-    await updateRealPriceState();
+    if (backtestMonitorRunning) return;
+    backtestMonitorRunning = true;
     try {
+      await updateRealPriceState();
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) return;
 
@@ -4316,6 +4338,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     } catch (err) {
       console.error("Backtest monitor error:", err);
+    } finally {
+      backtestMonitorRunning = false;
     }
   }, 30_000);
 
@@ -5249,5 +5273,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     console.log("ℹ️ Auto historical backtest disabled (set ENABLE_AUTO_BACKTEST=true to enable).");
   }
 
+  routesRegistrationComplete = true;
+  console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;
 }
