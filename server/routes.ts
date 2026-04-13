@@ -19,6 +19,7 @@ import {
   logAlertControlDecision,
   getDailyCapitalLimitUsd,
   logScannerHealthSnapshot,
+  ALERT_SYSTEM_VERSION,
 } from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
@@ -4578,6 +4579,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.json({
         phase1_raw_samples: schwabDebugSamples.slice(-12),
         phase2_pipeline: {
+          alert_system_version: ALERT_SYSTEM_VERSION,
           parsed_live_prices_count: Object.keys(livePrices).length,
           parsed_live_prices_sample: Object.entries(livePrices).slice(0, 8).map(([symbol, price]) => ({ symbol, price })),
           cached_options_flow_age_ms: optionsFlowAgeMs,

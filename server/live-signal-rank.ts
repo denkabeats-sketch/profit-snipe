@@ -15,6 +15,9 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 
 const { optionTrades } = schema;
 
+/** DEPLOY-MARKER: alert throttle + $10k capital gate + rank floor (bump when shipping control-plane changes). */
+export const ALERT_SYSTEM_VERSION = "v2.1";
+
 type Db = NodePgDatabase<typeof schema>;
 
 function toNum(v: unknown): number {
@@ -716,6 +719,7 @@ export function logScannerHealthSnapshot(extra: Record<string, unknown> = {}): v
   const m = process.memoryUsage();
   console.log(
     `SCANNER_HEALTH ${JSON.stringify({
+      alertSystemVersion: ALERT_SYSTEM_VERSION,
       heapUsedMb: Math.round(m.heapUsed / 1024 / 1024),
       rssMb: Math.round(m.rss / 1024 / 1024),
       externalMb: Math.round((m.external ?? 0) / 1024 / 1024),
