@@ -191,6 +191,7 @@ app.use((req, res, next) => {
 const port = parseInt(process.env.PORT || "5000", 10);
 
 httpServer.listen(port, () => {
+  console.log("FORCE DEPLOY TRIGGER");
   log(`serving on port ${port}`);
 });
 })();
