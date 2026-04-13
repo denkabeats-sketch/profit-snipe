@@ -18,6 +18,7 @@ import {
   getDailyCapitalUsedUsd,
   logAlertControlDecision,
   getDailyCapitalLimitUsd,
+  logScannerHealthSnapshot,
 } from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
@@ -2065,6 +2066,8 @@ const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
 let scannerRankDiagEtDate = "";
+let lastScannerHealthLogAt = 0;
+const SCANNER_HEALTH_LOG_MS = 120_000;
 const scannerDiagnostics: {
   lastRunAt: number;
   activeSymbols: number;
@@ -2081,6 +2084,7 @@ const scannerDiagnostics: {
     floorAtLastDecision: number | null;
     bufferSize: number;
     bufferMaxScore: number | null;
+    bufferMaxCapacity: number | null;
     capitalUsedUsd: number | null;
     capitalRemainingUsd: number | null;
     lastTradeCostUsd: number | null;
@@ -2102,6 +2106,7 @@ const scannerDiagnostics: {
     floorAtLastDecision: null,
     bufferSize: 0,
     bufferMaxScore: null,
+    bufferMaxCapacity: null,
     capitalUsedUsd: null,
     capitalRemainingUsd: null,
     lastTradeCostUsd: null,
@@ -3965,6 +3970,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         scannerDiagnostics.rank.floorAtLastDecision = ev.floor;
         scannerDiagnostics.rank.bufferSize = 0;
         scannerDiagnostics.rank.bufferMaxScore = null;
+        scannerDiagnostics.rank.bufferMaxCapacity = null;
 
         if (!ev.ok) {
           scannerDiagnostics.rank.lastBlockReason = ev.reason;
@@ -4002,6 +4008,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const buf = getLiveBufferStats();
       scannerDiagnostics.rank.bufferSize = buf.size;
       scannerDiagnostics.rank.bufferMaxScore = buf.maxScore;
+      scannerDiagnostics.rank.bufferMaxCapacity = buf.maxCapacity;
 
       const nowMs = Date.now();
       const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
@@ -4024,6 +4031,23 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("Error inserting qualified trade:", err);
     } finally {
       scannerTickRunning = false;
+      try {
+        const hn = Date.now();
+        if (hn - lastScannerHealthLogAt >= SCANNER_HEALTH_LOG_MS) {
+          lastScannerHealthLogAt = hn;
+          const etH = todayET();
+          const [sentH, usedH] = await Promise.all([
+            countRankedAlertsEtDate(db, etH),
+            getDailyCapitalUsedUsd(db, etH),
+          ]);
+          logScannerHealthSnapshot({
+            alertsSentToday: sentH,
+            dailyCapitalUsedUsd: usedH,
+          });
+        }
+      } catch {
+        /* health logging is best-effort */
+      }
     }
   }, 10_000);
 
@@ -4966,7 +4990,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ? ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS]
         : 3;
 
-      const trades = await storage.getLatestTrades(300);
+      const dbFetchLimit = Math.min(200, Math.max(limit * 8, 48));
+      const trades = await storage.getLatestTrades(dbFetchLimit);
       const seen: Record<string, boolean> = {};
       const unique = trades.filter((t) => {
         const key = `${t.symbol}|${t.expirationDate}|${t.strikePrice}`;
@@ -4982,7 +5007,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get(api.trades.latest.path, async (_req, res) => {
     try {
-      const trades = await storage.getLatestTrades(100);
+      const trades = await storage.getLatestTrades(15);
       const latestValid = trades[0];
       if (!latestValid) return res.status(404).json({ message: "No trades found" });
       res.json(latestValid);

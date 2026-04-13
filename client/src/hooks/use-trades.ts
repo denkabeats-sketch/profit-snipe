@@ -16,6 +16,7 @@ export function useTrades(isPaused: boolean = false) {
       return data as OptionTradesListResponse;
     },
     refetchInterval: isPaused ? false : POLLING_INTERVAL,
-    staleTime: 0, 
+    staleTime: 400,
+    refetchIntervalInBackground: false,
   });
 }

@@ -360,32 +360,43 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
 
 // ---------------------------------------------------------------------------
 // Rolling buffer: compare qualified signals in a window; emit best, not first.
+// Bounded FIFO (50–100) — only fields required for rank/capital/DB insert are kept.
 // ---------------------------------------------------------------------------
 
+/** Snapshot for `option_trades` insert (primitives only; no chain/API blobs). */
+export type LiveAlertInsertSnapshot = {
+  symbol: string;
+  strikePrice: string;
+  expirationDate: string;
+  optionType: string;
+  volume: number;
+  openInterest: number;
+  impliedVolatility: string;
+  gamma: string;
+  premium: string;
+  tradeType: string;
+  stockPrice: string;
+  openingHigh: string;
+  openingLow: string;
+  filterHits?: number;
+  strategy?: string;
+  spreadWidth?: string | number;
+  netCredit?: string | number;
+};
+
 export type BufferedLiveTrade = {
-  trade: {
-    symbol: string;
-    strikePrice: string;
-    expirationDate: string;
-    optionType: string;
-    volume: number;
-    openInterest: number;
-    impliedVolatility: string;
-    gamma: string;
-    premium: string;
-    tradeType: string;
-    stockPrice: string;
-    openingHigh: string;
-    openingLow: string;
-    filterHits?: number;
-    strategy?: string;
-    spreadWidth?: string | number;
-    netCredit?: string | number;
-  };
+  trade: LiveAlertInsertSnapshot;
   score: number;
   label: RankLabel;
   queuedAt: number;
+  /** Precomputed `estimateLiveTradeCapitalUsd(trade)` to avoid repeat work in hot paths. */
+  capitalCostUsd: number;
 };
+
+const LIVE_SIGNAL_BUFFER_MAX = Math.max(
+  50,
+  Math.min(100, parseInt(process.env.LIVE_SIGNAL_BUFFER_MAX ?? "75", 10) || 75),
+);
 
 const liveSignalBuffer: BufferedLiveTrade[] = [];
 const hourlyRankEmitAt: number[] = [];
@@ -676,27 +687,60 @@ export function canEmitWithinHourlyCap(nowMs: number, dailyCapitalUsed = 0): boo
   return hourlyRankEmitAt.length < cap;
 }
 
+const HOURLY_EMIT_TIMESTAMPS_MAX = 48;
+
 export function recordHourlyRankEmit(nowMs: number): void {
   hourlyRankEmitAt.push(nowMs);
   pruneHourlyEmits(nowMs);
+  while (hourlyRankEmitAt.length > HOURLY_EMIT_TIMESTAMPS_MAX) {
+    hourlyRankEmitAt.shift();
+  }
 }
 
 export function enqueueLiveSignalBuffer(
-  trade: BufferedLiveTrade["trade"],
+  trade: LiveAlertInsertSnapshot,
   score: number,
   label: RankLabel,
   queuedAt: number,
 ): void {
-  liveSignalBuffer.push({ trade, score, label, queuedAt });
+  const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
+  liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
+  while (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
+    liveSignalBuffer.shift();
+  }
 }
 
-export function getLiveBufferStats(): { size: number; maxScore: number | null } {
-  if (liveSignalBuffer.length === 0) return { size: 0, maxScore: null };
+/** Memory + buffer + optional counters for ops dashboards (rate-limit logs externally if needed). */
+export function logScannerHealthSnapshot(extra: Record<string, unknown> = {}): void {
+  const b = getLiveBufferStats();
+  const m = process.memoryUsage();
+  console.log(
+    `SCANNER_HEALTH ${JSON.stringify({
+      heapUsedMb: Math.round(m.heapUsed / 1024 / 1024),
+      rssMb: Math.round(m.rss / 1024 / 1024),
+      externalMb: Math.round((m.external ?? 0) / 1024 / 1024),
+      activeSignalsInBuffer: b.size,
+      bufferMaxCapacity: b.maxCapacity,
+      bufferMaxScore: b.maxScore,
+      ...extra,
+      at: new Date().toISOString(),
+    })}`,
+  );
+}
+
+export function getLiveBufferStats(): {
+  size: number;
+  maxScore: number | null;
+  maxCapacity: number;
+} {
+  if (liveSignalBuffer.length === 0) {
+    return { size: 0, maxScore: null, maxCapacity: LIVE_SIGNAL_BUFFER_MAX };
+  }
   let m = -1;
   for (const b of liveSignalBuffer) {
     if (b.score > m) m = b.score;
   }
-  return { size: liveSignalBuffer.length, maxScore: m < 0 ? null : m };
+  return { size: liveSignalBuffer.length, maxScore: m < 0 ? null : m, maxCapacity: LIVE_SIGNAL_BUFFER_MAX };
 }
 
 /**
@@ -705,7 +749,7 @@ export function getLiveBufferStats(): { size: number; maxScore: number | null } 
  * At most one emit per call (hourly cap + daily cap enforced by caller context).
  */
 export type SelectedBufferedSignal = {
-  trade: BufferedLiveTrade["trade"];
+  trade: LiveAlertInsertSnapshot;
   score: number;
   label: RankLabel;
   capital: { used: number; cost: number; remaining: number };
@@ -762,7 +806,7 @@ export async function selectBestBufferedSignal(
         symbol: c.trade.symbol,
         score: c.score,
         label: c.label,
-        tradeCost: estimateLiveTradeCapitalUsd(c.trade),
+        tradeCost: c.capitalCostUsd,
         dailyCapitalUsed: ctx.dailyCapitalUsed,
         alertsSentToday: ctx.sentToday,
         decision: "BLOCKED",

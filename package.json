@@ -9,6 +9,7 @@
     "start": "cross-env NODE_ENV=production node dist/index.cjs",
     "check": "tsc",
     "validate:alert-control": "tsx script/validate-alert-control-day.ts",
+    "validate:stability": "tsx script/validate-system-stability.ts",
     "verify:tracker": "node script/verify-tracker-pricing.mjs",
     "db:push": "drizzle-kit push"
   },
