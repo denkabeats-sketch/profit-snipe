@@ -7,8 +7,8 @@ import {
   getLiveBufferStats,
   labelFromScore,
   logScannerHealthSnapshot,
-  MIN_CAPITAL_TARGET_USD,
   getDailyCapitalLimitUsd,
+  getDailyCapitalMinTargetUsd,
 } from "../server/live-signal-rank";
 
 function snap(sym: string) {
@@ -53,7 +53,7 @@ function main() {
     note: "synthetic validation only",
   });
   console.log("Capital band check (config):", {
-    minTarget: MIN_CAPITAL_TARGET_USD,
+    minTarget: getDailyCapitalMinTargetUsd(),
     maxLimit: getDailyCapitalLimitUsd(),
   });
   console.log("\nStability checks OK (no crash, bounded buffer).");

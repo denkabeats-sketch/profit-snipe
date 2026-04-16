@@ -3883,6 +3883,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         dailyCapitalUsed,
         alertsSentToday,
         decision: "SENT",
+        reason: "accepted",
       });
     } catch (e) {
       console.warn("ALERT_CONTROL post-insert log failed:", e);
@@ -4007,7 +4008,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
-        const ev = await evaluateLiveAlertEmit(db, etNow, { ...trade, symbol: trade.symbol }, ranked.score, ranked.label);
+        const ev = await evaluateLiveAlertEmit(
+          db,
+          etNow,
+          { ...trade, symbol: trade.symbol },
+          ranked.score,
+          ranked.label,
+          atMs,
+        );
         scannerDiagnostics.rank.lastScore = ranked.score;
         scannerDiagnostics.rank.lastLabel = ranked.label;
         scannerDiagnostics.rank.sentTodayAtLastDecision = ev.alertsSentToday;
