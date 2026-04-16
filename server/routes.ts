@@ -471,6 +471,22 @@ const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
 const schwabPaperTokensByUserId = new Map<number, SchwabTokenSet>();
 const pendingSchwabStates = new Map<string, { userId: number; createdAt: number; app: SchwabAppKind }>();
 
+// Schwab token hardening: refresh a bit early to avoid "mid-request" 401s.
+const SCHWAB_TOKEN_REFRESH_BUFFER_MS = Math.max(
+  30_000,
+  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BUFFER_MS ?? "", 10) || 120_000,
+);
+// Proactive refresh loop to prevent token expiry during long scans.
+const SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS = Math.max(
+  60_000,
+  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 20 * 60_000,
+);
+// Single-session control: prevent multiple concurrent refreshes per user/app in-process.
+const schwabTokenRefreshInFlight = new Map<string, Promise<SchwabTokenSet>>();
+function schwabRefreshLockKey(userId: number, app: SchwabAppKind): string {
+  return `${app}:${userId}`;
+}
+
 async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKind): Promise<SchwabTokenSet> {
   const cfg = getSchwabOAuthEnv(app);
   const clientId = cfg.clientId;
@@ -506,6 +522,80 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
   throw new Error("Schwab token refresh failed");
 }
 
+async function refreshSchwabTokensTopLevelLocked(
+  userId: number,
+  app: SchwabAppKind,
+  old: SchwabTokenSet,
+  reason: "proactive" | "precall" | "401" | "background",
+): Promise<SchwabTokenSet> {
+  const key = schwabRefreshLockKey(userId, app);
+  const existing = schwabTokenRefreshInFlight.get(key);
+  if (existing) return await existing;
+  const p = (async () => {
+    const now = new Date().toISOString();
+    console.log(`🔄 Schwab token refresh start [user=${userId} app=${app} reason=${reason}] at ${now}`);
+    try {
+      const refreshed = await refreshSchwabTokensTopLevel(old, app);
+      console.log(
+        `✅ Schwab token refresh success [user=${userId} app=${app} reason=${reason}] expiresAt=${new Date(
+          refreshed.expiresAt,
+        ).toISOString()}`,
+      );
+      return refreshed;
+    } catch (e) {
+      console.error(`❌ Schwab token refresh failed [user=${userId} app=${app} reason=${reason}]`, e);
+      throw e;
+    }
+  })();
+  schwabTokenRefreshInFlight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    if (schwabTokenRefreshInFlight.get(key) === p) schwabTokenRefreshInFlight.delete(key);
+  }
+}
+
+/**
+ * Safe Schwab request wrapper:
+ * - refresh token if expires within `SCHWAB_TOKEN_REFRESH_BUFFER_MS`
+ * - if request returns 401 with invalid_token, refresh immediately and retry ONCE
+ * - on second 401, log loud error and return the failed response for the caller to handle
+ */
+async function safeSchwabFetchWithAuthRetry(params: {
+  userId: number;
+  appKind: SchwabAppKind;
+  url: string;
+  token: SchwabTokenSet;
+  tokenUpdate: (next: SchwabTokenSet) => Promise<void>;
+}): Promise<any> {
+  const { userId, appKind, url, token, tokenUpdate } = params;
+  let active = token;
+
+  const now = Date.now();
+  if (now >= active.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) {
+    active = await refreshSchwabTokensTopLevelLocked(userId, appKind, active, "precall");
+    await tokenUpdate(active);
+  }
+
+  let resp = await fetch(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
+  if (resp.status !== 401) return resp;
+
+  // Read body only on 401 so we can distinguish invalid_token.
+  const body = await resp.text().catch(() => "");
+  if (!/invalid_token/i.test(body)) return resp;
+
+  console.warn(`⚠️ Schwab 401 invalid_token — refreshing and retrying once [user=${userId} app=${appKind}]`);
+  const refreshed = await refreshSchwabTokensTopLevelLocked(userId, appKind, active, "401");
+  await tokenUpdate(refreshed);
+  await sleep(150);
+  resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+
+  if (resp.status === 401) {
+    console.error(`❌ Schwab auth retry failed twice [user=${userId} app=${appKind}]`);
+  }
+  return resp;
+}
+
 async function getAnyValidSchwabAccessToken(): Promise<string | null> {
   if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
   if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
@@ -517,8 +607,8 @@ async function getAnyValidSchwabAccessToken(): Promise<string | null> {
     for (const [userId, tok] of Array.from(src.map.entries())) {
       try {
         let active = tok;
-        if (Date.now() >= tok.expiresAt - 30_000) {
-          active = await refreshSchwabTokensTopLevel(tok, src.app);
+        if (Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) {
+          active = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "precall");
           src.map.set(userId, active);
           await saveSchwabTokensForUser(userId, active, src.app);
         }
@@ -557,19 +647,16 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
   for (const c of candidates) {
     attempts++;
     try {
-      let active = c.tok;
-      if (Date.now() >= active.expiresAt - 30_000) {
-        active = await refreshSchwabTokensTopLevel(active, c.appKind);
-        getSchwabTokenMap(c.appKind).set(c.userId, active);
-        await saveSchwabTokensForUser(c.userId, active, c.appKind);
-      }
-      let resp = await fetch(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
-      if (resp.status === 401) {
-        const refreshed = await refreshSchwabTokensTopLevel(active, c.appKind);
-        getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
-        await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
-        resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
-      }
+      const resp = await safeSchwabFetchWithAuthRetry({
+        userId: c.userId,
+        appKind: c.appKind,
+        url,
+        token: c.tok,
+        tokenUpdate: async (next) => {
+          getSchwabTokenMap(c.appKind).set(c.userId, next);
+          await saveSchwabTokensForUser(c.userId, next, c.appKind);
+        },
+      });
       const text = await resp.text();
       if (isDebugPath) {
         schwabDebugSamples.push({
@@ -2805,6 +2892,35 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   `);
   await ensureRuntimeStateTable();
 
+  // Schwab token proactively refresh loop (keeps long-running scanners stable).
+  // Refreshes only when tokens are within `SCHWAB_TOKEN_REFRESH_BUFFER_MS` of expiry.
+  setInterval(() => {
+    // Fire-and-forget, but we still log failures.
+    void (async () => {
+      try {
+        await hydrateSchwabTokenMapFromState("default");
+        await hydrateSchwabTokenMapFromState("paper");
+        const now = Date.now();
+        const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
+          { app: "default", map: schwabTokensByUserId },
+          { app: "paper", map: schwabPaperTokensByUserId },
+        ];
+        for (const src of sources) {
+          for (const [userId, tok] of src.map.entries()) {
+            if (!tok.refreshToken) continue;
+            if (now < tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) continue;
+            const refreshed = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "background");
+            src.map.set(userId, refreshed);
+            await saveSchwabTokensForUser(userId, refreshed, src.app);
+            await sleep(120);
+          }
+        }
+      } catch (err) {
+        console.error("Schwab background token refresh failed:", err);
+      }
+    })();
+  }, SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS);
+
   /** Render/proxy liveness — no DB, no auth; avoids false 502 when app is up but heavy routes time out. */
   app.get("/api/healthz", (_req, res) => {
     res.status(200).json({
@@ -3038,8 +3154,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     }
     if (!current) throw new Error("Schwab not connected for this user");
-    if (Date.now() < current.expiresAt - 30_000) return current;
-    const refreshed = await refreshSchwabTokens(current, app);
+    if (Date.now() < current.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) return current;
+
+    const refreshed = await refreshSchwabTokensTopLevelLocked(userId, app, current, "precall");
     map.set(userId, refreshed);
     await saveSchwabTokensForUser(userId, refreshed, app);
     return refreshed;
@@ -3102,19 +3219,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const map = getSchwabTokenMap(app);
       let tokens = tok;
       try {
-        if (Date.now() >= tok.expiresAt - 30_000) {
-          tokens = await refreshSchwabTokens(tok, app);
-          map.set(userId, tokens);
-          await saveSchwabTokensForUser(userId, tokens, app);
-        }
         const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`;
-        let resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
-        if (resp.status === 401) {
-          const refreshed = await refreshSchwabTokens(tokens, app);
-          map.set(userId, refreshed);
-          await saveSchwabTokensForUser(userId, refreshed, app);
-          resp = await fetch(qUrl, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
-        }
+        const resp = await safeSchwabFetchWithAuthRetry({
+          userId,
+          appKind: app,
+          url: qUrl,
+          token: tokens,
+          tokenUpdate: async (next) => {
+            tokens = next;
+            map.set(userId, next);
+            await saveSchwabTokensForUser(userId, next, app);
+          },
+        });
         if (!resp.ok) continue;
 
         const json = await resp.json() as any;
@@ -3213,12 +3329,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       let resp = await call("/accounts/accountNumbers");
       if (resp.status === 401) {
-        const refreshed = await refreshSchwabTokens(tokens, appKind);
+        const body = await resp.text().catch(() => "");
+        const isInvalidToken = /invalid_token/i.test(body);
+        if (!isInvalidToken) {
+          // Leave resp as-is; caller will surface error.
+          resp = resp;
+        } else {
+        const refreshed = await refreshSchwabTokensTopLevelLocked(userId, appKind, tokens, "401");
         getSchwabTokenMap(appKind).set(userId, refreshed);
         await saveSchwabTokensForUser(userId, refreshed, appKind);
         resp = await fetch(`${SCHWAB_API_BASE}/accounts/accountNumbers`, {
           headers: { Authorization: `Bearer ${refreshed.accessToken}` },
         });
+        if (resp.status === 401) {
+          console.error(`❌ Schwab accounts auth retry failed twice [user=${userId} app=${appKind}]`);
+        }
+        }
       }
       if (!resp.ok) {
         const text = await resp.text().catch(() => "");
@@ -4883,10 +5009,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
         let resp = await fetch(url, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
         if (resp.status === 401) {
-          const refreshed = await refreshSchwabTokens(tokens, c.appKind);
+          const body = await resp.text().catch(() => "");
+          const isInvalidToken = /invalid_token/i.test(body);
+          if (!isInvalidToken) {
+            console.warn(`⚠️ Schwab 401 non invalid_token — skipping candidate [user=${c.userId} app=${c.appKind}]`);
+            continue;
+          }
+          console.warn(`⚠️ Schwab 401 invalid_token — refreshing and retrying once [user=${c.userId} app=${c.appKind}]`);
+          const refreshed = await refreshSchwabTokensTopLevelLocked(c.userId, c.appKind, tokens, "401");
           getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
           await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
+          await sleep(150);
           resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+          if (resp.status === 401) {
+            console.error(`❌ Schwab auth retry failed twice [user=${c.userId} app=${c.appKind}] — skipping candidate`);
+            // "trigger alert" = emit a loud log line; external alerting can hook into logs.
+          }
         }
         if (!resp.ok) continue;
         return await resp.json();
