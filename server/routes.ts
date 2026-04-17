@@ -1996,6 +1996,11 @@ interface FiveMinBar {
   low: number;
 }
 
+interface FiveMinBarExt extends FiveMinBar {
+  t: number;
+  volume: number;
+}
+
 /** Schwab price history usually uses epoch ms; some clients return seconds — normalize so closed-bar logic works. */
 function normalizeSchwabCandleTimeMs(raw: number): number {
   if (!Number.isFinite(raw) || raw <= 0) return NaN;
@@ -2041,6 +2046,219 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
   } catch {
     return null;
   }
+}
+
+const SIDEWAYS_RANGE_MAX = 0.01; // <1% range over recent window
+const SIDEWAYS_VWAP_DIST_MAX = 0.004; // within 0.4% of VWAP
+const SIDEWAYS_ORB_BREAK_MAX = 0.003; // no >0.3% strong breakout
+const SIDEWAYS_MIN_SCORE = 80;
+const SIDEWAYS_MIN_ORB_EXTENSION = 0.0035; // require >=0.35% extension in sideways mode
+const SIDEWAYS_CACHE_TTL_MS = 60_000;
+
+type SidewaysSnapshot = {
+  marketCondition: "SIDEWAYS" | "TRENDING";
+  rangePct: number;
+  vwapDistPct: number;
+  orbBreakPct: number;
+  checkedAt: number;
+};
+
+const sidewaysBySymbolCache = new Map<string, { snapshot: SidewaysSnapshot; expiresAt: number }>();
+
+async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Promise<FiveMinBarExt[]> {
+  const end = Date.now();
+  const start = end - 24 * 60 * 60 * 1000;
+  const params = new URLSearchParams({
+    symbol: symbol.toUpperCase(),
+    periodType: "day",
+    period: "1",
+    frequencyType: "minute",
+    frequency: "5",
+    needExtendedHoursData: "false",
+    startDate: String(start),
+    endDate: String(end),
+  });
+  const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+  const bars = (data?.candles ?? data?.results) as Array<{
+    datetime?: number;
+    t?: number;
+    close?: number;
+    c?: number;
+    high?: number;
+    h?: number;
+    low?: number;
+    l?: number;
+    volume?: number;
+    v?: number;
+  }> | undefined;
+  if (!bars?.length) return [];
+  const cutoff = end - lookbackMinutes * 60_000;
+  const out = bars
+    .map((b) => ({
+      t: normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0)),
+      close: Number(b.close ?? b.c),
+      high: Number(b.high ?? b.h),
+      low: Number(b.low ?? b.l),
+      volume: Number(b.volume ?? b.v ?? 0),
+    }))
+    .filter((b) => Number.isFinite(b.t) && b.t >= cutoff && b.t < end - 5 * 60_000)
+    .filter((b) => Number.isFinite(b.close) && Number.isFinite(b.high) && Number.isFinite(b.low))
+    .sort((a, b) => a.t - b.t);
+  return out;
+}
+
+function calcApproxVwap(bars: FiveMinBarExt[]): number | null {
+  let pxVol = 0;
+  let vol = 0;
+  for (const b of bars) {
+    const typ = (b.high + b.low + b.close) / 3;
+    const v = Math.max(0, b.volume || 0);
+    if (!Number.isFinite(typ) || typ <= 0) continue;
+    if (v <= 0) continue;
+    pxVol += typ * v;
+    vol += v;
+  }
+  if (vol <= 0) return null;
+  return pxVol / vol;
+}
+
+async function isSidewaysMarket(symbol: string): Promise<SidewaysSnapshot> {
+  const cached = sidewaysBySymbolCache.get(symbol);
+  const now = Date.now();
+  if (cached && cached.expiresAt > now) return cached.snapshot;
+
+  const bars = await getRecentFiveMinuteBars(symbol, 60);
+  if (bars.length < 6) {
+    const fallback: SidewaysSnapshot = {
+      marketCondition: "TRENDING",
+      rangePct: NaN,
+      vwapDistPct: NaN,
+      orbBreakPct: NaN,
+      checkedAt: now,
+    };
+    sidewaysBySymbolCache.set(symbol, { snapshot: fallback, expiresAt: now + SIDEWAYS_CACHE_TTL_MS });
+    return fallback;
+  }
+
+  const highs = bars.map((b) => b.high);
+  const lows = bars.map((b) => b.low);
+  const lastClose = bars[bars.length - 1].close;
+  const maxH = Math.max(...highs);
+  const minL = Math.min(...lows);
+  const denom = Math.max(1, lastClose);
+  const rangePct = (maxH - minL) / denom;
+
+  const vwap = calcApproxVwap(bars);
+  const vwapDistPct = vwap && vwap > 0 ? Math.abs(lastClose - vwap) / vwap : Number.POSITIVE_INFINITY;
+
+  const orbHigh = lockedOrbHigh[symbol] ?? 0;
+  const orbLow = lockedOrbLow[symbol] ?? 0;
+  let orbBreakPct = 0;
+  if (orbHigh > 0 && orbLow > 0) {
+    for (const b of bars) {
+      const up = Math.max(0, (Math.max(b.high, b.close) - orbHigh) / orbHigh);
+      const dn = Math.max(0, (orbLow - Math.min(b.low, b.close)) / orbLow);
+      orbBreakPct = Math.max(orbBreakPct, up, dn);
+    }
+  }
+
+  const sideways =
+    rangePct < SIDEWAYS_RANGE_MAX &&
+    vwapDistPct <= SIDEWAYS_VWAP_DIST_MAX &&
+    orbBreakPct < SIDEWAYS_ORB_BREAK_MAX;
+
+  const snapshot: SidewaysSnapshot = {
+    marketCondition: sideways ? "SIDEWAYS" : "TRENDING",
+    rangePct,
+    vwapDistPct,
+    orbBreakPct,
+    checkedAt: now,
+  };
+  sidewaysBySymbolCache.set(symbol, { snapshot, expiresAt: now + SIDEWAYS_CACHE_TTL_MS });
+  console.log(`MARKET_CONDITION ${JSON.stringify({ symbol, ...snapshot, at: new Date(now).toISOString() })}`);
+  return snapshot;
+}
+
+function orbExtensionPct(trade: {
+  optionType?: string | null;
+  stockPrice?: string | number | null;
+  openingHigh?: string | number | null;
+  openingLow?: string | number | null;
+}): number {
+  const isCall = String(trade.optionType ?? "").toUpperCase().startsWith("C");
+  const spot = Number(trade.stockPrice ?? 0);
+  const h = Number(trade.openingHigh ?? 0);
+  const l = Number(trade.openingLow ?? 0);
+  if (!Number.isFinite(spot) || spot <= 0) return 0;
+  if (isCall && Number.isFinite(h) && h > 0) return Math.max(0, (spot - h) / h);
+  if (!isCall && Number.isFinite(l) && l > 0) return Math.max(0, (l - spot) / l);
+  return 0;
+}
+
+function hasTwoClosedBarsOutsideOrb(
+  bars: FiveMinBarExt[],
+  optionType: string,
+  orbHigh: number,
+  orbLow: number,
+): { ok: boolean; snappedBack: boolean } {
+  if (bars.length < 3) return { ok: false, snappedBack: false };
+  const isCall = String(optionType ?? "").toUpperCase().startsWith("C");
+  const last = bars[bars.length - 1];
+  const prev1 = bars[bars.length - 2];
+  const prev2 = bars[bars.length - 3];
+  if (isCall) {
+    const ok = prev1.close > orbHigh && prev2.close > orbHigh;
+    const snappedBack = last.close <= orbHigh;
+    return { ok, snappedBack };
+  }
+  const ok = prev1.close < orbLow && prev2.close < orbLow;
+  const snappedBack = last.close >= orbLow;
+  return { ok, snappedBack };
+}
+
+async function evaluateSidewaysPreTradeFilter(params: {
+  trade: {
+    symbol: string;
+    optionType: string;
+    stockPrice: string | number;
+    openingHigh: string | number;
+    openingLow: string | number;
+  };
+  score: number;
+  alertsSentToday: number;
+}): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
+  const { trade, score, alertsSentToday } = params;
+  const snap = await isSidewaysMarket(trade.symbol);
+  if (snap.marketCondition !== "SIDEWAYS") return { blocked: false, marketCondition: "TRENDING" };
+
+  if (score < SIDEWAYS_MIN_SCORE) {
+    return { blocked: true, reason: "sideways_min_score", marketCondition: "SIDEWAYS" };
+  }
+
+  // Reduce alert flow by ~50% while chop persists.
+  if (alertsSentToday % 2 === 1) {
+    return { blocked: true, reason: "sideways_alert_throttle", marketCondition: "SIDEWAYS" };
+  }
+
+  const ext = orbExtensionPct(trade);
+  if (ext < SIDEWAYS_MIN_ORB_EXTENSION) {
+    return { blocked: true, reason: "sideways_weak_orb_extension", marketCondition: "SIDEWAYS" };
+  }
+
+  const orbHigh = Number(trade.openingHigh ?? 0);
+  const orbLow = Number(trade.openingLow ?? 0);
+  if (orbHigh > 0 && orbLow > 0) {
+    const bars = await getRecentFiveMinuteBars(trade.symbol, 60);
+    const conf = hasTwoClosedBarsOutsideOrb(bars, trade.optionType, orbHigh, orbLow);
+    if (!conf.ok) {
+      return { blocked: true, reason: "sideways_orb_not_held_2_candles", marketCondition: "SIDEWAYS" };
+    }
+    if (conf.snappedBack) {
+      return { blocked: true, reason: "sideways_orb_snapback", marketCondition: "SIDEWAYS" };
+    }
+  }
+
+  return { blocked: false, marketCondition: "SIDEWAYS" };
 }
 
 async function fetchAndLockRealOrb(): Promise<number> {
@@ -4134,6 +4352,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
+        const tctx = await getRankThrottleContext(db, etNow, atMs);
+        const sideways = await evaluateSidewaysPreTradeFilter({
+          trade: trade as any,
+          score: ranked.score,
+          alertsSentToday: tctx.sentToday,
+        });
+        if (sideways.blocked) {
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: estimateLiveTradeCapitalUsd(trade),
+            dailyCapitalUsed: tctx.dailyCapitalUsed,
+            alertsSentToday: tctx.sentToday,
+            decision: "BLOCKED",
+            reason: `sideways_filter:${sideways.reason}`,
+          });
+          scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sideways.reason}`;
+          scannerDiagnostics.lastOutcome = "rank_blocked";
+          scannerDiagnostics.rank.blockedByRank += 1;
+          return;
+        }
         const ev = await evaluateLiveAlertEmit(
           db,
           etNow,
@@ -4141,6 +4381,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           ranked.score,
           ranked.label,
           atMs,
+          tctx,
         );
         scannerDiagnostics.rank.lastScore = ranked.score;
         scannerDiagnostics.rank.lastLabel = ranked.label;
@@ -4180,7 +4421,26 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (trade) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
+        const tctx = await getRankThrottleContext(db, etNow, atMs);
+        const sideways = await evaluateSidewaysPreTradeFilter({
+          trade: trade as any,
+          score: ranked.score,
+          alertsSentToday: tctx.sentToday,
+        });
+        if (sideways.blocked) {
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: estimateLiveTradeCapitalUsd(trade),
+            dailyCapitalUsed: tctx.dailyCapitalUsed,
+            alertsSentToday: tctx.sentToday,
+            decision: "BLOCKED",
+            reason: `sideways_filter:${sideways.reason}`,
+          });
+        } else {
         enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
+        }
       }
 
       const buf = getLiveBufferStats();
@@ -4202,6 +4462,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       scannerDiagnostics.rank.capitalRemainingUsd = selected.capital.remaining;
       scannerDiagnostics.rank.lastTradeCostUsd = selected.capital.cost;
       scannerDiagnostics.rank.lastCapitalReason = null;
+
+      const sidewaysSelected = await evaluateSidewaysPreTradeFilter({
+        trade: selected.trade as any,
+        score: selected.score,
+        alertsSentToday: tctx.sentToday,
+      });
+      if (sidewaysSelected.blocked) {
+        logAlertControlDecision({
+          symbol: selected.trade.symbol,
+          score: selected.score,
+          label: selected.label,
+          tradeCost: selected.capital.cost,
+          dailyCapitalUsed: tctx.dailyCapitalUsed,
+          alertsSentToday: tctx.sentToday,
+          decision: "BLOCKED",
+          reason: `sideways_filter:${sidewaysSelected.reason}`,
+        });
+        scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sidewaysSelected.reason}`;
+        scannerDiagnostics.lastOutcome = "rank_blocked";
+        scannerDiagnostics.rank.blockedByRank += 1;
+        return;
+      }
 
       await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer");
       recordHourlyRankEmit(Date.now());
