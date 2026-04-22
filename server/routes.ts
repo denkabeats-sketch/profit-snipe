@@ -6329,6 +6329,51 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  // Debug endpoint to check scanner state
+  app.get("/api/debug/scanner", (req, res) => {
+    try {
+      const now = new Date();
+      const etNow = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+      const minutesSinceOpen = getMarketMinutesSinceOpen();
+      const isMarketOpenNow = isMarketOpen();
+      
+      const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
+      const pricedSymbols = Object.keys(prices).length;
+      const orbLocked = Object.keys(lockedOrbHigh).length;
+      
+      const scannerState = {
+        timestamp: now.toISOString(),
+        etTime: etNow.toISOString(),
+        minutesSinceMarketOpen: minutesSinceOpen,
+        isMarketOpen: isMarketOpenNow,
+        symbols: {
+          total: SYMBOLS.length,
+          withPrices: pricedSymbols,
+          withOrbLocked: orbLocked,
+          activeForScanning: activeSymbols.length
+        },
+        orbStatus: {
+          locked: orbLocked,
+          required: minutesSinceOpen >= 15,
+          canScan: activeSymbols.length > 0
+        },
+        diagnostics: scannerDiagnostics,
+        lastScannerRun: scannerDiagnostics.lastRunAt ? new Date(scannerDiagnostics.lastRunAt).toISOString() : null,
+        recentTrades: 0 // Will be populated if needed
+      };
+      
+      console.log("SCANNER DEBUG:", JSON.stringify(scannerState, null, 2));
+      res.json(scannerState);
+    } catch (err) {
+      console.error("Scanner debug error:", err);
+      res.status(500).json({
+        error: "Failed to get scanner state",
+        message: (err as Error).message,
+        timestamp: new Date().toISOString()
+      });
+    }
+  });
+
   routesRegistrationComplete = true;
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;
