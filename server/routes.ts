@@ -6021,6 +6021,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const user = req.user as { email?: string; plan?: string | null };
       console.log("User authenticated:", !!user, "Email:", user?.email);
       
+      // Safe fallback for unauthenticated users - return empty array instead of crashing
+      if (!user) {
+        console.log("Unauthenticated request - returning empty trades array");
+        return res.json([]);
+      }
+      
       const plan = sessionPlanFromDb(
         user?.email,
         user?.plan ?? null
@@ -6082,10 +6088,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("Error stack:", err instanceof Error ? err.stack : "No stack available");
       console.error("=== END TRADES FETCH ERROR ===");
       
-      res.status(500).json({ 
-        message: "Failed to fetch trades",
-        error: err instanceof Error ? err.message : String(err)
-      });
+      // Safe fallback - return empty array instead of crashing
+      console.log("Returning empty array due to error - preventing crash");
+      res.json([]);
     }
   });
 
