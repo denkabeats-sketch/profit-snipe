@@ -1,0 +1,53 @@
+services:
+  # Web Service
+  - type: web
+    name: profit-snipe
+    env: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: profit-snipe-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://profit-snipe.onrender.com
+      - key: APP_URL
+        value: https://profit-snipe.onrender.com
+      - key: DISABLE_TEST_USER
+        value: true
+    healthCheckPath: /api/health
+
+  # PostgreSQL Database
+  - type: pserv
+    name: profit-snipe-db
+    env: docker
+    plan: free
+    repo: https://github.com/render-examples/postgres
+    envVars:
+      - key: POSTGRES_USER
+        value: postgres
+      - key: POSTGRES_PASSWORD
+        generateValue: true
+      - key: POSTGRES_DB
+        value: profit_snipe
+
+# Environment variables that need manual configuration
+# Add these in Render dashboard after deployment:
+# - POLYGON_API_KEY: Your Polygon.io API key
+# - STRIPE_SECRET_KEY: From Stripe Dashboard
+# - STRIPE_PUBLISHABLE_KEY: From Stripe Dashboard
+# - STRIPE_WEBHOOK_SECRET: From Stripe webhook configuration
+# - STRIPE_PRODUCT_STARTER: Stripe product ID
+# - STRIPE_PRODUCT_PRO: Stripe product ID
+# - STRIPE_PRODUCT_PREMIUM: Stripe product ID
+# - ADMIN_EMAIL: Your admin email (optional)
+# - ADMIN_PASSWORD: Your admin password (optional)
+# - GOOGLE_SHEETS_SPREADSHEET_ID: For Sheets logging (optional)
+# - GOOGLE_SHEETS_CLIENT_EMAIL: For Sheets logging (optional)
+# - GOOGLE_SHEETS_PRIVATE_KEY: For Sheets logging (optional)

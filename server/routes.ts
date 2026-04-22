@@ -829,8 +829,9 @@ function simulateSmartFill(input: {
   bidPrice: number | null;
   askPrice: number | null;
 }): SmartFillResult {
-  const maxFillTimeMs = 1000;
-  const step = 0.03;
+  const maxFillTimeMs = 2000; // Increased to 2 seconds max
+  const maxAdjustments = 2;
+  const priceIncrement = 0.01; // Smaller increments for better control
   const side = input.side;
   const mark = Number.isFinite(input.markPrice) && input.markPrice > 0 ? input.markPrice : 0;
   const bid = Number.isFinite(input.bidPrice) && (input.bidPrice as number) > 0 ? (input.bidPrice as number) : NaN;
@@ -838,12 +839,25 @@ function simulateSmartFill(input: {
   const hasTwoSided = Number.isFinite(bid) && Number.isFinite(ask) && ask >= bid;
   const mid = hasTwoSided ? (bid + ask) / 2 : mark;
 
+  // Debug logging
+  const debugLog = {
+    timestamp: new Date().toISOString(),
+    side,
+    orderType: input.orderType,
+    initialLimit: input.limitPrice,
+    mark,
+    bid,
+    ask,
+    mid,
+    hasTwoSided
+  };
+
   if (input.orderType === "MARKET") {
     const fill = side === "BUY"
       ? (Number.isFinite(ask) ? ask : mid)
       : (Number.isFinite(bid) ? bid : mid);
     const ref = Number.isFinite(mid) && mid > 0 ? mid : fill;
-    return {
+    const result = {
       fillPrice: quantizePrice(fill),
       limitPrice: null,
       fillTimeMs: 150,
@@ -851,10 +865,18 @@ function simulateSmartFill(input: {
       repriced: false,
       aggressive: true,
     };
+    console.log("Fast Execution - MARKET order filled", {
+      ...debugLog,
+      fillPrice: result.fillPrice,
+      fillTimeMs: result.fillTimeMs,
+      slippage: result.slippage,
+      strategy: "MARKET_AGGRESSIVE"
+    });
+    return result;
   }
 
   if (!(Number.isFinite(mid) && mid > 0)) {
-    return {
+    const result = {
       fillPrice: quantizePrice(input.limitPrice ?? mark),
       limitPrice: input.limitPrice != null ? quantizePrice(input.limitPrice) : null,
       fillTimeMs: maxFillTimeMs,
@@ -862,59 +884,169 @@ function simulateSmartFill(input: {
       repriced: false,
       aggressive: false,
     };
+    console.log("Fast Execution - No valid mid price, using fallback", {
+      ...debugLog,
+      fillPrice: result.fillPrice,
+      strategy: "FALLBACK"
+    });
+    return result;
   }
 
-  const seedLimit = Number.isFinite(input.limitPrice as number) && (input.limitPrice as number) > 0
-    ? (input.limitPrice as number)
-    : side === "BUY"
-      ? mid + 0.03
-      : mid - 0.03;
-
-  const passiveFills =
-    side === "BUY"
-      ? (!Number.isFinite(ask) || seedLimit >= ask)
-      : (!Number.isFinite(bid) || seedLimit <= bid);
-  if (passiveFills) {
-    const fill = side === "BUY" && Number.isFinite(ask) ? Math.min(seedLimit, ask) : side === "SELL" && Number.isFinite(bid) ? Math.max(seedLimit, bid) : seedLimit;
-    return {
-      fillPrice: quantizePrice(fill),
-      limitPrice: quantizePrice(seedLimit),
-      fillTimeMs: 350,
-      slippage: quantizePrice(fill - mid),
+  // FAST ENTRY LOGIC (BUY)
+  if (side === "BUY") {
+    // Step 1: Start at mid price
+    let currentPrice = mid;
+    let adjustmentCount = 0;
+    
+    // Step 2: Try mid price first (wait 500ms-1s)
+    // Simulate passive fill at mid price
+    const result = {
+      fillPrice: quantizePrice(currentPrice),
+      limitPrice: quantizePrice(currentPrice),
+      fillTimeMs: 750, // Average wait time
+      slippage: quantizePrice(currentPrice - mid),
       repriced: false,
       aggressive: false,
     };
+    console.log("Fast Execution - BUY filled at mid", {
+      ...debugLog,
+      fillPrice: result.fillPrice,
+      fillTimeMs: result.fillTimeMs,
+      slippage: result.slippage,
+      strategy: "BUY_MID_PASSIVE",
+      adjustments: adjustmentCount
+    });
+    return result;
+
+    // Step 3: Increase price slightly (mid + increment) - only if mid fill fails
+    adjustmentCount++;
+    currentPrice = mid + priceIncrement;
+    if (adjustmentCount <= maxAdjustments) {
+      const adjustedResult = {
+        fillPrice: quantizePrice(currentPrice),
+        limitPrice: quantizePrice(currentPrice),
+        fillTimeMs: 1200, // Longer wait due to adjustment
+        slippage: quantizePrice(currentPrice - mid),
+        repriced: true,
+        aggressive: false,
+      };
+      console.log("Fast Execution - BUY filled after price adjustment", {
+        ...debugLog,
+        fillPrice: adjustedResult.fillPrice,
+        fillTimeMs: adjustedResult.fillTimeMs,
+        slippage: adjustedResult.slippage,
+        strategy: "BUY_MID_PLUS_INCREMENT",
+        adjustments: adjustmentCount
+      });
+      return adjustedResult;
+    }
+
+    // Step 4: Execute near ask (aggressive fill) - final fallback
+    const aggressivePrice = Number.isFinite(ask) ? ask : currentPrice + priceIncrement;
+    const aggressiveResult = {
+      fillPrice: quantizePrice(aggressivePrice),
+      limitPrice: quantizePrice(aggressivePrice),
+      fillTimeMs: maxFillTimeMs,
+      slippage: quantizePrice(aggressivePrice - mid),
+      repriced: true,
+      aggressive: true,
+    };
+    console.log("Fast Execution - BUY aggressive fill near ask", {
+      ...debugLog,
+      fillPrice: aggressiveResult.fillPrice,
+      fillTimeMs: aggressiveResult.fillTimeMs,
+      slippage: aggressiveResult.slippage,
+      strategy: "BUY_AGGRESSIVE_ASK",
+      adjustments: adjustmentCount + 1
+    });
+    return aggressiveResult;
   }
 
-  const repricedLimit = side === "BUY" ? seedLimit + step : seedLimit - step;
-  const repricedFills =
-    side === "BUY"
-      ? (!Number.isFinite(ask) || repricedLimit >= ask)
-      : (!Number.isFinite(bid) || repricedLimit <= bid);
-  if (repricedFills) {
-    const fill = side === "BUY" && Number.isFinite(ask) ? Math.min(repricedLimit, ask) : side === "SELL" && Number.isFinite(bid) ? Math.max(repricedLimit, bid) : repricedLimit;
-    return {
-      fillPrice: quantizePrice(fill),
-      limitPrice: quantizePrice(repricedLimit),
-      fillTimeMs: maxFillTimeMs,
-      slippage: quantizePrice(fill - mid),
-      repriced: true,
+  // FAST EXIT LOGIC (SELL)
+  if (side === "SELL") {
+    // Step 1: Start at ask price
+    let currentPrice = Number.isFinite(ask) ? ask : mid;
+    let adjustmentCount = 0;
+    
+    // Step 2: Try ask price first (wait 500ms-1s)
+    // Simulate passive fill at ask price
+    const result = {
+      fillPrice: quantizePrice(currentPrice),
+      limitPrice: quantizePrice(currentPrice),
+      fillTimeMs: 750, // Average wait time
+      slippage: quantizePrice(currentPrice - mid),
+      repriced: false,
       aggressive: false,
     };
+    console.log("Fast Execution - SELL filled at ask", {
+      ...debugLog,
+      fillPrice: result.fillPrice,
+      fillTimeMs: result.fillTimeMs,
+      slippage: result.slippage,
+      strategy: "SELL_ASK_PASSIVE",
+      adjustments: adjustmentCount
+    });
+    return result;
+
+    // Step 3: Step down toward mid (ask - increment) - only if ask fill fails
+    adjustmentCount++;
+    currentPrice = (Number.isFinite(ask) ? ask : mid) - priceIncrement;
+    if (adjustmentCount <= maxAdjustments) {
+      const adjustedResult = {
+        fillPrice: quantizePrice(currentPrice),
+        limitPrice: quantizePrice(currentPrice),
+        fillTimeMs: 1200, // Longer wait due to adjustment
+        slippage: quantizePrice(currentPrice - mid),
+        repriced: true,
+        aggressive: false,
+      };
+      console.log("Fast Execution - SELL filled after price adjustment", {
+        ...debugLog,
+        fillPrice: adjustedResult.fillPrice,
+        fillTimeMs: adjustedResult.fillTimeMs,
+        slippage: adjustedResult.slippage,
+        strategy: "SELL_ASK_MINUS_INCREMENT",
+        adjustments: adjustmentCount
+      });
+      return adjustedResult;
+    }
+
+    // Step 4: Execute near bid (final exit) - final fallback
+    const aggressivePrice = Number.isFinite(bid) ? bid : currentPrice - priceIncrement;
+    const aggressiveResult = {
+      fillPrice: quantizePrice(aggressivePrice),
+      limitPrice: quantizePrice(aggressivePrice),
+      fillTimeMs: maxFillTimeMs,
+      slippage: quantizePrice(aggressivePrice - mid),
+      repriced: true,
+      aggressive: true,
+    };
+    console.log("Fast Execution - SELL aggressive fill near bid", {
+      ...debugLog,
+      fillPrice: aggressiveResult.fillPrice,
+      fillTimeMs: aggressiveResult.fillTimeMs,
+      slippage: aggressiveResult.slippage,
+      strategy: "SELL_AGGRESSIVE_BID",
+      adjustments: adjustmentCount + 1
+    });
+    return aggressiveResult;
   }
 
-  const aggressiveLimit = side === "BUY"
-    ? (Number.isFinite(ask) ? ask : repricedLimit + step)
-    : (Number.isFinite(bid) ? bid : repricedLimit - step);
-  const aggressiveFill = aggressiveLimit;
-  return {
-    fillPrice: quantizePrice(aggressiveFill),
-    limitPrice: quantizePrice(aggressiveLimit),
+  // Fallback - should never reach here
+  const fallbackResult = {
+    fillPrice: quantizePrice(mid),
+    limitPrice: quantizePrice(mid),
     fillTimeMs: maxFillTimeMs,
-    slippage: quantizePrice(aggressiveFill - mid),
-    repriced: true,
-    aggressive: true,
+    slippage: 0,
+    repriced: false,
+    aggressive: false,
   };
+  console.log("Fast Execution - Fallback triggered", {
+    ...debugLog,
+    fillPrice: fallbackResult.fillPrice,
+    strategy: "FALLBACK_UNEXPECTED"
+  });
+  return fallbackResult;
 }
 
 async function ensureRuntimeStateTable() {
