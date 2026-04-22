@@ -3656,6 +3656,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (req.path.startsWith("/api/auth")) return next();
     if (req.path === "/api/stripe/webhook") return next();
     if (req.path.startsWith("/api/debug/")) return next(); // Allow debug endpoints in production for diagnostics
+    if (req.path === "/api/trades") return next(); // Allow trades endpoint with safe fallback for unauthenticated users
     if (req.isAuthenticated?.()) return next();
     res.status(401).json({ message: "Please log in" });
   });
