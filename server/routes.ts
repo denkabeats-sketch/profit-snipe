@@ -24,6 +24,7 @@ import {
   resetSignalFlowMetrics,
   logSignalFlow,
 } from "./live-signal-rank";
+import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./memory-manager";
 import { api } from "@shared/routes";
 import {
   COND_GAMMA_MIN,
@@ -4841,6 +4842,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   }
 
+  // Initialize memory manager for leak prevention
+  initMemoryManager();
+
+  // Limit logging in production to prevent memory bloat
+  if (process.env.NODE_ENV === 'production') {
+    const originalLog = console.log;
+    console.log = (...args: any[]) => {
+      // Only allow critical logs in production
+      const msg = args.join(' ');
+      if (msg.includes('ERROR') || msg.includes('WARN') || msg.includes('CRITICAL') || msg.includes('MEMORY')) {
+        originalLog(...args);
+      }
+    };
+  }
+
   // Scan every 10s — qualifies candidates; with ranking on, enqueues into a rolling window and emits the best mature signal.
   setInterval(async () => {
     if (!isMarketOpen()) return;
@@ -6017,8 +6033,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const cached = fromCache(tradesListCache.get(cacheKey));
       if (cached) return res.json(cached);
 
-      const dbFetchLimit = Math.min(300, Math.max((offset + pageSize) * 8, 48));
+      // Reduced database fetch to prevent memory bloat
+      const dbFetchLimit = Math.min(100, Math.max((offset + pageSize) * 2, 20)); // Reduced from 300 to 100, 8x to 2x
       const trades = await storage.getLatestTrades(dbFetchLimit);
+      
+      // Log memory usage in production if high
+      if (process.env.NODE_ENV === 'production' && trades.length > 50) {
+        logMemoryStats();
+      }
       const seen: Record<string, boolean> = {};
       const unique = trades.filter((t) => {
         const key = `${t.symbol}|${t.expirationDate}|${t.strikePrice}`;

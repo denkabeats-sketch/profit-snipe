@@ -76,24 +76,24 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     return d;
   }, []);
 
-  // Live spot prices — near real-time
+  // Live spot prices - reduced polling to prevent memory pressure
   const { data: livePrices } = useQuery<Record<string, number>>({
     queryKey: ["/api/prices"],
-    refetchInterval: 5_000,
+    refetchInterval: 10_000, // Increased from 5_000
     staleTime: 0,
   });
 
-  // ORB scanner status for all symbols — near real-time
+  // ORB scanner status for all symbols - reduced polling
   const { data: orbStatus = [] } = useQuery<any[]>({
     queryKey: ["/api/orb-status"],
-    refetchInterval: 5_000,
+    refetchInterval: 15_000, // Increased from 5_000
     staleTime: 0,
   });
 
-  // Real option flow (call + put volume) from Polygon — near real-time
+  // Real option flow (call + put volume) from Polygon - reduced polling
   const { data: optionsFlow = {} } = useQuery<Record<string, { callVol: number; putVol: number }>>({
     queryKey: ["/api/options-flow"],
-    refetchInterval: 10_000,
+    refetchInterval: 20_000, // Increased from 10_000
     staleTime: 0,
   });
 

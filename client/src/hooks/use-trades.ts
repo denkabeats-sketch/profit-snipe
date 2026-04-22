@@ -1,8 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, type OptionTradesListResponse } from "@shared/routes";
 
-// Refetch every 1s so new alerts show quickly after server insert
-const POLLING_INTERVAL = 1000;
+// Reduced polling to prevent memory pressure - 3s is still responsive but much less load
+const POLLING_INTERVAL = 3000;
 
 export function useTrades(isPaused: boolean = false) {
   return useQuery({

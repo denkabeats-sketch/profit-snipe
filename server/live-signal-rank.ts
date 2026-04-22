@@ -739,8 +739,8 @@ export type BufferedLiveTrade = {
 };
 
 const LIVE_SIGNAL_BUFFER_MAX = Math.max(
-  50,
-  Math.min(100, parseInt(process.env.LIVE_SIGNAL_BUFFER_MAX ?? "75", 10) || 75),
+  25, // Reduced from 50 to prevent memory growth
+  Math.min(50, parseInt(process.env.LIVE_SIGNAL_BUFFER_MAX ?? "30", 10) || 30), // Reduced from 75-100 to 30-50
 );
 
 const liveSignalBuffer: BufferedLiveTrade[] = [];
