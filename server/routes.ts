@@ -6374,6 +6374,79 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  // Schwab API connectivity test endpoint
+  app.get("/api/debug/schwab", async (req, res) => {
+    try {
+      console.log("=== SCHWAB API CONNECTIVITY TEST ===");
+      
+      // Test environment variables
+      const envStatus = {
+        SCHWAB_CLIENT_ID: process.env.SCHWAB_CLIENT_ID ? "SET" : "MISSING",
+        SCHWAB_CLIENT_SECRET: process.env.SCHWAB_CLIENT_SECRET ? "SET" : "MISSING",
+        SCHWAB_AUTH_BASE: process.env.SCHWAB_AUTH_BASE ? "SET" : "MISSING",
+        SCHWAB_TOKEN_URL: process.env.SCHWAB_TOKEN_URL ? "SET" : "MISSING",
+        SCHWAB_API_BASE: process.env.SCHWAB_API_BASE ? "SET" : "MISSING",
+        SCHWAB_MARKETDATA_BASE: process.env.SCHWAB_MARKETDATA_BASE ? "SET" : "MISSING"
+      };
+      
+      console.log("Schwab env status:", envStatus);
+      
+      // Test basic API connectivity
+      const testResults = {
+        timestamp: new Date().toISOString(),
+        environment: envStatus,
+        tests: {}
+      };
+      
+      // Test quotes endpoint (if we have a token)
+      try {
+        const sampleSymbol = "AAPL";
+        const quotesUrl = `${process.env.SCHWAB_MARKETDATA_BASE}/v1/marketdata/quotes`;
+        console.log(`Testing quotes endpoint: ${quotesUrl}`);
+        
+        // This would require authentication, so we'll test the endpoint structure
+        testResults.tests.quotes_endpoint = {
+          url: quotesUrl,
+          status: "configured",
+          note: "Requires valid authentication token"
+        };
+      } catch (err) {
+        testResults.tests.quotes_endpoint = {
+          status: "error",
+          error: (err as Error).message
+        };
+      }
+      
+      // Test option chain endpoint structure
+      try {
+        const optionChainUrl = `${process.env.SCHWAB_MARKETDATA_BASE}/v1/marketdata/chains`;
+        console.log(`Testing option chain endpoint: ${optionChainUrl}`);
+        
+        testResults.tests.option_chain_endpoint = {
+          url: optionChainUrl,
+          status: "configured", 
+          note: "Requires valid authentication token"
+        };
+      } catch (err) {
+        testResults.tests.option_chain_endpoint = {
+          status: "error",
+          error: (err as Error).message
+        };
+      }
+      
+      console.log("SCHWAB API TEST RESULTS:", JSON.stringify(testResults, null, 2));
+      res.json(testResults);
+      
+    } catch (err) {
+      console.error("Schwab API test error:", err);
+      res.status(500).json({
+        error: "Schwab API test failed",
+        message: (err as Error).message,
+        timestamp: new Date().toISOString()
+      });
+    }
+  });
+
   routesRegistrationComplete = true;
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;

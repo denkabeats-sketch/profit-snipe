@@ -1,3 +1,6 @@
+// Load environment variables FIRST
+import 'dotenv/config';
+
 import express, { type Request, Response, NextFunction } from "express";
 import session from "express-session";
 import connectPg from "connect-pg-simple";
@@ -11,6 +14,42 @@ import { createServer } from "http";
 import { pool } from "./db";
 import "./auth";
 import { handleStripeWebhook } from "./stripe-webhook";
+
+// CRITICAL: Fail-fast environment validation
+console.log("=== ENVIRONMENT VALIDATION ===");
+console.log("NODE_ENV:", process.env.NODE_ENV);
+console.log("DATABASE_URL:", process.env.DATABASE_URL ? "SET" : "MISSING");
+console.log("POLYGON_API_KEY:", process.env.POLYGON_API_KEY ? "SET" : "MISSING");
+console.log("SCHWAB_CLIENT_ID:", process.env.SCHWAB_CLIENT_ID ? "SET" : "MISSING");
+console.log("SCHWAB_CLIENT_SECRET:", process.env.SCHWAB_CLIENT_SECRET ? "SET" : "MISSING");
+console.log("SESSION_SECRET:", process.env.SESSION_SECRET ? "SET" : "MISSING");
+
+if (!process.env.DATABASE_URL) {
+  console.error("FATAL: DATABASE_URL environment variable is required");
+  process.exit(1);
+}
+
+if (!process.env.POLYGON_API_KEY) {
+  console.error("FATAL: POLYGON_API_KEY environment variable is required");
+  process.exit(1);
+}
+
+if (!process.env.SCHWAB_CLIENT_ID) {
+  console.error("FATAL: SCHWAB_CLIENT_ID environment variable is required");
+  process.exit(1);
+}
+
+if (!process.env.SCHWAB_CLIENT_SECRET) {
+  console.error("FATAL: SCHWAB_CLIENT_SECRET environment variable is required");
+  process.exit(1);
+}
+
+if (!process.env.SESSION_SECRET) {
+  console.error("FATAL: SESSION_SECRET environment variable is required");
+  process.exit(1);
+}
+
+console.log("=== ENVIRONMENT VALIDATION PASSED ===");
 
 const app = express();
 const httpServer = createServer(app);
