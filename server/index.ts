@@ -51,6 +51,10 @@ if (!process.env.SESSION_SECRET) {
 
 console.log("=== ENVIRONMENT VALIDATION PASSED ===");
 
+// TEMPORARY FIX: Disable ranking system to restore trade pipeline
+process.env.LIVE_RANK_DISABLED = "1";
+console.log("LIVE_RANK_DISABLED temporarily enabled to restore trade pipeline");
+
 const app = express();
 const httpServer = createServer(app);
 const isProd = process.env.NODE_ENV === "production";
