@@ -6015,13 +6015,23 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   const ALERTS_VISIBLE_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
   app.get(api.trades.list.path, async (req, res) => {
     try {
+      console.log("=== FETCHING TRADES START ===");
+      
+      // Check authentication first
+      const user = req.user as { email?: string; plan?: string | null };
+      console.log("User authenticated:", !!user, "Email:", user?.email);
+      
       const plan = sessionPlanFromDb(
-        (req.user as { email?: string })?.email,
-        (req.user as { plan?: string | null })?.plan ?? null
+        user?.email,
+        user?.plan ?? null
       );
+      console.log("User plan:", plan);
+      
       const limit = plan && ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS] != null
         ? ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS]
         : 3;
+      console.log("Alert limit:", limit);
+      
       const reqLimitRaw = Number(req.query?.limit);
       const reqPageRaw = Number(req.query?.page);
       const page = Number.isFinite(reqPageRaw) && reqPageRaw > 0 ? Math.floor(reqPageRaw) : 1;
@@ -6029,18 +6039,27 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ? Math.max(1, Math.min(100, Math.floor(reqLimitRaw)))
         : Math.max(3, Math.min(100, limit));
       const offset = (page - 1) * pageSize;
+      console.log("Pagination - Page:", page, "PageSize:", pageSize, "Offset:", offset);
+      
       const cacheKey = `${plan ?? "starter"}:${page}:${pageSize}`;
       const cached = fromCache(tradesListCache.get(cacheKey));
-      if (cached) return res.json(cached);
+      if (cached) {
+        console.log("Returning cached trades, count:", cached.length);
+        return res.json(cached);
+      }
 
       // Reduced database fetch to prevent memory bloat
       const dbFetchLimit = Math.min(100, Math.max((offset + pageSize) * 2, 20)); // Reduced from 300 to 100, 8x to 2x
+      console.log("Fetching trades from storage, limit:", dbFetchLimit);
       const trades = await storage.getLatestTrades(dbFetchLimit);
+      console.log("Storage returned trades count:", trades.length);
       
       // Log memory usage in production if high
       if (process.env.NODE_ENV === 'production' && trades.length > 50) {
         logMemoryStats();
       }
+      
+      console.log("Filtering unique trades...");
       const seen: Record<string, boolean> = {};
       const unique = trades.filter((t) => {
         const key = `${t.symbol}|${t.expirationDate}|${t.strikePrice}`;
@@ -6048,11 +6067,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         seen[key] = true;
         return true;
       });
+      console.log("Unique trades count:", unique.length);
+      
       const out = unique.slice(offset, offset + pageSize);
+      console.log("Final output trades count:", out.length);
+      
       tradesListCache.set(cacheKey, { value: out, expiresAt: Date.now() + 10_000 });
+      console.log("=== FETCHING TRADES SUCCESS ===");
       res.json(out);
-    } catch {
-      res.status(500).json({ message: "Failed to fetch trades" });
+    } catch (err) {
+      console.error("=== TRADES FETCH ERROR ===");
+      console.error("Error type:", err instanceof Error ? err.constructor.name : typeof err);
+      console.error("Error message:", err instanceof Error ? err.message : String(err));
+      console.error("Error stack:", err instanceof Error ? err.stack : "No stack available");
+      console.error("=== END TRADES FETCH ERROR ===");
+      
+      res.status(500).json({ 
+        message: "Failed to fetch trades",
+        error: err instanceof Error ? err.message : String(err)
+      });
     }
   });
 
