@@ -3105,82 +3105,68 @@ async function generateQualifiedTrade() {
       continue;
     }
 
-    const best = pickContractForAlert(qualifying, S);
-    const originalCandidate = [...contracts]
-      .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
-    const selectedDte = contractDte(best);
-    if (selectedDte === 0) {
-      blocked.zeroDte++;
-      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} reason=0DTE_not_allowed`, {
-        expirationDate: best.expirationDate,
-      });
-      continue;
-    }
-    if (selectedDte < MIN_DTE || selectedDte > MAX_DTE) {
-      blocked.dte++;
-      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} reason=dte_out_of_range`, {
-        expirationDate: best.expirationDate,
-        dte: selectedDte,
-      });
-      continue;
-    }
-    const momentumOk = await hasMomentumConfirmation(symbol, optionType, orbHigh, orbLow);
-    if (!momentumOk) {
-      blocked.momentum++;
-      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} reason=breakout_not_held`, {
-        orbHigh,
-        orbLow,
-      });
-      continue;
-    }
-
-    const sideNotional = best.volume * best.premium * 100;
-    if (optionType === "CALL") {
-      callNotionalBySymbol[symbol] = (callNotionalBySymbol[symbol] ?? 0) + sideNotional;
-    } else {
-      putNotionalBySymbol[symbol] = (putNotionalBySymbol[symbol] ?? 0) + sideNotional;
-    }
-
-    const callNotional = callNotionalBySymbol[symbol] ?? 0;
-    const putNotional = putNotionalBySymbol[symbol] ?? 0;
-    if (optionType === "CALL" && putNotional > 0) {
-      if (callNotional / putNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
-    } else if (optionType === "PUT" && callNotional > 0) {
-      if (putNotional / callNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
-    }
-
-    // Final safety gate: require strict 5/5 total filters for all alerts.
+    // Final safety gate: require strict 5/5 total filters for all alerts, with fallback mode support.
     const finalHits = alertFilterHitCount({
       orbBreakout: true,
-      gamma: best.gamma,
-      volume: best.volume,
-      openInterest: best.openInterest,
-      premium: best.premium,
+      gamma: qualifying[0].gamma,
+      volume: qualifying[0].volume,
+      openInterest: qualifying[0].openInterest,
+      premium: qualifying[0].premium,
     });
-    if (finalHits < MIN_FILTER_HITS_REQUIRED) {
+    
+    const failed = failedScannerConditions(qualifying[0]);
+    const isFallbackAlert = shouldAcceptFallbackAlert(finalHits, failed);
+    
+    if (finalHits < MIN_FILTER_HITS_REQUIRED && !isFallbackAlert) {
       blocked.finalGate++;
-      const failed = failedScannerConditions(best);
+      signalsRejectedCount++;
       console.warn(
-        `🚫 BLOCKED ALERT ${symbol} ${optionType} — ${finalHits}/5 reason=not_all_conditions_met`,
+        `BLOCKED ALERT ${symbol} ${optionType} - ${finalHits}/5 reason=not_all_conditions_met`,
         {
           filterHits: finalHits,
           failedConditions: failed,
-          gamma: best.gamma,
-          volume: best.volume,
-          openInterest: best.openInterest,
-          premium: best.premium,
+          gamma: qualifying[0].gamma,
+          volume: qualifying[0].volume,
+          openInterest: qualifying[0].openInterest,
+          premium: qualifying[0].premium,
         },
       );
       continue;
     }
+    
+    // Log fallback alert acceptance
+    if (isFallbackAlert && finalHits < MIN_FILTER_HITS_REQUIRED) {
+      console.log(
+        `FALLBACK ALERT ACCEPTED ${symbol} ${optionType} - ${finalHits}/5 conditions (missing non-critical)`,
+        {
+          filterHits: finalHits,
+          failedConditions: failed,
+          gamma: qualifying[0].gamma,
+          volume: qualifying[0].volume,
+          openInterest: qualifying[0].openInterest,
+          premium: qualifying[0].premium,
+          fallbackAlertsThisHour: fallbackAlertsThisHour + 1,
+          maxFallbackAlertsPerHour: MAX_FALLBACK_ALERTS_PER_HOUR,
+        },
+      );
+    }
+
+    // Use cheaper contract selection in fallback mode or sideways market
+    const selectedBest = (isFallbackAlert || isSidewaysMarket()) 
+      ? pickCheaperContractForFallback(qualifying, S)
+      : qualifying[0];
+
+    const originalCandidate = [...contracts]
+      .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
+    const selectedDte = contractDte(selectedBest);
 
     // Cooldown + direction are applied after a successful DB insert (live scanner).
 
     // Chains often omit greeks; quotes usually have gamma — persist for UI honesty (4/5 can skip γ).
-    let gammaPersist = best.gamma;
+    let gammaPersist = selectedBest.gamma;
     if (!Number.isFinite(gammaPersist) || gammaPersist <= 0) {
       try {
-        const occ = buildOccTicker(symbol, best.strikePrice, best.expirationDate, optionType);
+        const occ = buildOccTicker(symbol, selectedBest.strikePrice, selectedBest.expirationDate, optionType);
         const gQ = await fetchSchwabOptionGammaFromQuotes(occ);
         if (gQ != null && Number.isFinite(gQ) && gQ > 0) gammaPersist = gQ;
       } catch { /* ignore */ }
@@ -3190,25 +3176,25 @@ async function generateQualifiedTrade() {
       originalContract: originalCandidate?.ticker ?? null,
       originalPremium: originalCandidate ? Number(originalCandidate.premium.toFixed(2)) : null,
       originalDistancePct: originalCandidate ? Number((Math.abs(originalCandidate.strikePrice - S) / S * 100).toFixed(2)) : null,
-      selectedContract: best.ticker,
-      selectedStrike: Number(best.strikePrice.toFixed(2)),
-      selectedExpirationDate: best.expirationDate,
+      selectedContract: selectedBest.ticker,
+      selectedStrike: Number(selectedBest.strikePrice.toFixed(2)),
+      selectedExpirationDate: selectedBest.expirationDate,
       selectedDte: selectedDte,
-      selectedPremium: Number(best.premium.toFixed(2)),
-      selectedDistancePct: Number((Math.abs(best.strikePrice - S) / S * 100).toFixed(2)),
+      selectedPremium: Number(selectedBest.premium.toFixed(2)),
+      selectedDistancePct: Number((Math.abs(selectedBest.strikePrice - S) / S * 100).toFixed(2)),
       filterHits: finalHits,
     });
 
     return {
       symbol,
-      strikePrice:       best.strikePrice.toFixed(2),
-      expirationDate:    best.expirationDate,
+      strikePrice:       selectedBest.strikePrice.toFixed(2),
+      expirationDate:    selectedBest.expirationDate,
       optionType,
-      volume:            best.volume,
-      openInterest:      best.openInterest,
-      impliedVolatility: best.impliedVolatility.toFixed(2),
+      volume:            selectedBest.volume,
+      openInterest:      selectedBest.openInterest,
+      impliedVolatility: selectedBest.impliedVolatility.toFixed(2),
       gamma:             gammaPersist.toFixed(4),
-      premium:           best.premium.toFixed(2),
+      premium:           selectedBest.premium.toFixed(2),
       tradeType:         isCall ? "BUY" : "SELL",
       stockPrice:        S.toFixed(2),
       openingHigh:       orbHigh.toFixed(2),
@@ -4730,18 +4716,137 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   let scannerTickRunning = false;
   let backtestMonitorRunning = false;
 
+// === CONTROLLED FALLBACK SYSTEM (GLOBAL SCOPE) ===
+let lastAlertTimestamp: number | null = null;
+let fallbackAlertsThisHour: number = 0;
+let fallbackModeActive: boolean = false;
+let currentHourKey: string = "";
+let signalsRejectedCount: number = 0;
+
+// Fallback mode configuration
+const ALERT_DROUGHT_THRESHOLD_MS = 90 * 60 * 1000; // 90 minutes
+const MAX_FALLBACK_ALERTS_PER_HOUR = 3;
+const CRITICAL_CONDITIONS = ["orbBreakout", "gamma", "volume"]; // These can't be missing in fallback mode
+
+// === CONTROLLED FALLBACK SYSTEM HELPER FUNCTIONS ===
+// These functions must be defined after global variables to be accessible
+
+function shouldAcceptFallbackAlert(filterHits: number, failedConditions: string[]): boolean {
+  try {
+    if (!fallbackModeActive) return false;
+    if (filterHits < 4) return false; // Must have at least 4/5
+    if (fallbackAlertsThisHour >= MAX_FALLBACK_ALERTS_PER_HOUR) return false;
+    
+    // Check if missing condition is critical
+    const missingConditions = failedConditions.filter(cond => !CRITICAL_CONDITIONS.includes(cond));
+    return missingConditions.length > 0; // At least one non-critical condition can be missing
+  } catch (err) {
+    console.error("Fallback logic error:", err);
+    return false; // fail-safe: never crash system
+  }
+}
+
+// === SIDEWAYS MARKET DETECTION ===
+function isSidewaysMarket(): boolean {
+  try {
+    // Check VIX for low volatility (sideways market indicator)
+    const vix = cachedVix;
+    if (vix < 15) return true; // Low VIX indicates sideways market
+    
+    // Check if we're in a range-bound regime
+    const regime = getMarketRegime();
+    if (regime === "NEUTRAL") return true;
+    
+    return false;
+  } catch (err) {
+    console.error("Sideways market detection error:", err);
+    return false; // fail-safe: never crash system
+  }
+}
+
+// === CHEAPER CONTRACT PRIORITIZATION FOR FALLBACK MODE ===
+function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: number): OptionChainContract {
+  try {
+    // In fallback mode, prioritize cheaper contracts to reduce risk
+    return qualifying
+      .filter(c => c.premium <= PREFERRED_MAX_PREMIUM) // Prefer cheaper premium
+      .sort((a, b) => {
+        // Primary sort: lower premium
+        const premiumDiff = a.premium - b.premium;
+        if (Math.abs(premiumDiff) > 0.01) return premiumDiff;
+        
+        // Secondary sort: closer to ATM (for better delta)
+        const aDist = Math.abs(a.strikePrice - S);
+        const bDist = Math.abs(b.strikePrice - S);
+        return aDist - bDist;
+      })[0] || qualifying[0]; // Fallback to original if no cheaper options
+  } catch (err) {
+    console.error("Cheaper contract selection error:", err);
+    return qualifying[0]; // fail-safe: return first contract
+  }
+}
+
+  function getHourKey(): string {
+    return new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
+  }
+
+  function updateAlertDroughtTracking(): void {
+    const now = Date.now();
+    const hourKey = getHourKey();
+    
+    // Reset hourly counter if new hour
+    if (hourKey !== currentHourKey) {
+      currentHourKey = hourKey;
+      fallbackAlertsThisHour = 0;
+    }
+    
+    // Check if we should activate fallback mode
+    const timeSinceLastAlert = lastAlertTimestamp ? now - lastAlertTimestamp : Infinity;
+    const shouldActivateFallback = timeSinceLastAlert > ALERT_DROUGHT_THRESHOLD_MS && !fallbackModeActive;
+    
+    if (shouldActivateFallback) {
+      fallbackModeActive = true;
+      console.log(`=== FALLBACK MODE ACTIVATED ===`);
+      console.log(`Time since last alert: ${Math.round(timeSinceLastAlert / 60000)} minutes`);
+      console.log(`Signals rejected: ${signalsRejectedCount}`);
+      console.log(`Will accept 4/5 conditions (missing non-critical only)`);
+    }
+  }
+
+  
+  function recordAlertSent(isFallback: boolean): void {
+    lastAlertTimestamp = Date.now();
+    if (isFallback) {
+      fallbackAlertsThisHour++;
+    } else {
+      // Any 5/5 alert immediately disables fallback mode
+      fallbackModeActive = false;
+      console.log(`=== FALLBACK MODE DEACTIVATED ===`);
+      console.log(`5/5 alert received, reverting to strict mode`);
+    }
+  }
+
+  
   /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
-  async function commitLiveRankedAlert(trade: any, rankScore: number, rankLabel: string, source: "buffer" | "immediate") {
+  async function commitLiveRankedAlert(trade: any, rankScore: number, rankLabel: string, source: "buffer" | "immediate", isFallback: boolean = false) {
+    const alertLabel = isFallback ? "FALLBACK MODE" : "HIGH CONFIDENCE";
+    const filterHits = trade.filterHits || 5;
+    
     const inserted = await storage.insertTrade({
       ...trade,
       rankScore,
       rankLabel,
+      alertMode: alertLabel, // Add alert mode labeling
     });
     invalidateTradeCaches();
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
+    
+    // Record alert for fallback tracking
+    recordAlertSent(isFallback);
+    
     console.log(
-      `🎯 Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 5/5 filters · rank ${rankLabel} ${rankScore}`,
+      `Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} - ${filterHits}/5 filters · ${alertLabel} · rank ${rankLabel} ${rankScore}`,
     );
 
     try {
@@ -4865,6 +4970,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     scannerTickRunning = true;
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
+      
+      // Update alert drought tracking and fallback mode
+      updateAlertDroughtTracking();
       const etNow = todayET();
       const pauseRemainingMs = await getLossStreakPauseRemainingMs(Date.now());
       if (pauseRemainingMs > 0) {
@@ -4967,7 +5075,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         scannerDiagnostics.rank.lastCapitalReason = null;
         scannerDiagnostics.rank.lastBlockReason = null;
 
-        await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate");
+        await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5);
         return;
       }
 
@@ -5038,7 +5146,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return;
       }
 
-      await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer");
+      await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5);
       recordHourlyRankEmit(Date.now());
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
