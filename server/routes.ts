@@ -20,6 +20,9 @@ import {
   getDailyCapitalLimitUsd,
   logScannerHealthSnapshot,
   ALERT_SYSTEM_VERSION,
+  getSignalFlowMetrics,
+  resetSignalFlowMetrics,
+  logSignalFlow,
 } from "./live-signal-rank";
 import { api } from "@shared/routes";
 import {
