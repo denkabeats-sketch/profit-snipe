@@ -33,6 +33,7 @@ import { format } from "date-fns";
 import { Zap, Activity, TrendingUp, TrendingDown, Radar, Loader2, BookOpen, CheckCircle2, ShieldCheck, ChevronDown, ChevronUp, Target } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { formatPriceDisplay, getBestDisplayPrice, createPricingDebugInfo, hasCompletePricingData } from "@/lib/pricing-utils";
 
 interface VolumeChartProps {
   trades: OptionTradesListResponse;
@@ -680,10 +681,47 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             </div>
             <div className="space-y-1">
               <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Premium</p>
-              <p className="text-lg font-mono font-bold leading-none text-foreground">
-                ${Number(highlightedTrade?.premium).toFixed(2)}
+              <div className="flex items-center gap-2">
+                <span className={cn(
+                  "text-xs font-bold px-1.5 py-0.5 rounded",
+                  highlightedTrade?.tradeType === "BUY" 
+                    ? "text-red-400 bg-red-400/10 border border-red-400/30" 
+                    : "text-green-400 bg-green-400/10 border border-green-400/30"
+                )}>
+                  {highlightedTrade?.tradeType === "BUY" ? "DEBIT" : "CREDIT"}
+                </span>
+                <p className="text-lg font-mono font-bold leading-none text-foreground">
+                  ${highlightedTrade ? getBestDisplayPrice({
+                    premium: Number(highlightedTrade.premium),
+                    bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
+                    askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
+                    markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,
+                    fillPrice: highlightedTrade.fillPrice ? Number(highlightedTrade.fillPrice) : null,
+                    expectedPrice: highlightedTrade.expectedPrice ? Number(highlightedTrade.expectedPrice) : null,
+                    tradeType: highlightedTrade.tradeType as "BUY" | "SELL"
+                  }).toFixed(2) : "0.00"}
+                </p>
+              </div>
+              <p className="text-[10px] text-muted-foreground font-medium italic">
+                ${highlightedTrade ? (getBestDisplayPrice({
+                  premium: Number(highlightedTrade.premium),
+                  bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
+                  askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
+                  markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,
+                  fillPrice: highlightedTrade.fillPrice ? Number(highlightedTrade.fillPrice) : null,
+                  expectedPrice: highlightedTrade.expectedPrice ? Number(highlightedTrade.expectedPrice) : null,
+                  tradeType: highlightedTrade.tradeType as "BUY" | "SELL"
+                }) * 100).toLocaleString() : "0"}/unit
+                {!highlightedTrade || !hasCompletePricingData({
+                  premium: Number(highlightedTrade.premium),
+                  bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
+                  askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
+                  markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,
+                  fillPrice: highlightedTrade.fillPrice ? Number(highlightedTrade.fillPrice) : null,
+                  expectedPrice: highlightedTrade.expectedPrice ? Number(highlightedTrade.expectedPrice) : null,
+                  tradeType: highlightedTrade.tradeType as "BUY" | "SELL"
+                }) ? " (Est.)" : ""}
               </p>
-              <p className="text-[10px] text-muted-foreground font-medium italic">${(Number(highlightedTrade?.premium) * 100).toLocaleString()}/unit</p>
             </div>
             <div className="space-y-1">
               <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Sentiment</p>
@@ -1199,6 +1237,110 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               );
             })()}
           </div>
+          
+          {/* Pricing Debug Panel */}
+          {highlightedTrade && (() => {
+            const pricingDebug = createPricingDebugInfo({
+              premium: Number(highlightedTrade.premium),
+              bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
+              askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
+              markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,
+              fillPrice: highlightedTrade.fillPrice ? Number(highlightedTrade.fillPrice) : null,
+              expectedPrice: highlightedTrade.expectedPrice ? Number(highlightedTrade.expectedPrice) : null,
+              tradeType: highlightedTrade.tradeType as "BUY" | "SELL"
+            });
+
+            const hasSlippage = pricingDebug.slippage !== null && pricingDebug.slippage !== 0;
+
+            return (
+              <div className="mt-4 p-3 bg-muted/30 rounded-lg border border-border/50">
+                <div className="flex items-center gap-2 mb-2">
+                  <Target className="w-4 h-4 text-primary" />
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-primary">Pricing Debug Data</h4>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Bid:</span>
+                    <span className={pricingDebug.bidPrice ? "text-foreground" : "text-muted-foreground/50"}>
+                      {pricingDebug.bidPrice ? `$${pricingDebug.bidPrice.toFixed(2)}` : "N/A"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Ask:</span>
+                    <span className={pricingDebug.askPrice ? "text-foreground" : "text-muted-foreground/50"}>
+                      {pricingDebug.askPrice ? `$${pricingDebug.askPrice.toFixed(2)}` : "N/A"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Mark:</span>
+                    <span className={pricingDebug.markPrice ? "text-foreground" : "text-muted-foreground/50"}>
+                      {pricingDebug.markPrice ? `$${pricingDebug.markPrice.toFixed(2)}` : "N/A"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Mid:</span>
+                    <span className={pricingDebug.midPrice ? "text-foreground" : "text-muted-foreground/50"}>
+                      {pricingDebug.midPrice ? `$${pricingDebug.midPrice.toFixed(2)}` : "N/A"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Fill:</span>
+                    <span className={pricingDebug.fillPrice ? "text-emerald-400" : "text-muted-foreground/50"}>
+                      {pricingDebug.fillPrice ? `$${pricingDebug.fillPrice.toFixed(2)}` : "N/A"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Expected:</span>
+                    <span className={pricingDebug.expectedPrice ? "text-foreground" : "text-muted-foreground/50"}>
+                      {pricingDebug.expectedPrice ? `$${pricingDebug.expectedPrice.toFixed(2)}` : "N/A"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Realistic:</span>
+                    <span className="text-blue-400 font-bold">
+                      ${pricingDebug.realisticPrice.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Type:</span>
+                    <span className={cn(
+                      "font-bold",
+                      pricingDebug.tradeType === "BUY" ? "text-red-400" : "text-green-400"
+                    )}>
+                      {pricingDebug.tradeType === "BUY" ? "DEBIT" : "CREDIT"}
+                    </span>
+                  </div>
+                </div>
+                {hasSlippage && (
+                  <div className="mt-2 pt-2 border-t border-border/50">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-muted-foreground">Slippage:</span>
+                      <span className={cn(
+                        "font-bold",
+                        pricingDebug.slippage! > 0 ? "text-red-400" : "text-green-400"
+                      )}>
+                        {pricingDebug.slippage! > 0 ? "+" : ""}{pricingDebug.slippage!.toFixed(2)}
+                        {pricingDebug.slippage! > 0 ? " (unfavorable)" : " (favorable)"}
+                      </span>
+                    </div>
+                  </div>
+                )}
+                {!hasCompletePricingData({
+                  premium: Number(highlightedTrade.premium),
+                  bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
+                  askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
+                  markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,
+                  fillPrice: highlightedTrade.fillPrice ? Number(highlightedTrade.fillPrice) : null,
+                  expectedPrice: highlightedTrade.expectedPrice ? Number(highlightedTrade.expectedPrice) : null,
+                  tradeType: highlightedTrade.tradeType as "BUY" | "SELL"
+                }) && (
+                  <div className="mt-2 text-xs text-amber-400 italic">
+                    Limited pricing data - using estimated prices
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           
           {/* Log Trade section */}
           <div className="mt-4 border-t border-white/5 pt-4">

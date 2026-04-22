@@ -32,6 +32,13 @@ export const optionTrades = pgTable("option_trades", {
   stockPrice: numeric("stock_price"),
   openingHigh: numeric("opening_high"),
   openingLow: numeric("opening_low"),
+  /** Real Schwab pricing data */
+  bidPrice: numeric("bid_price"), // Schwab bid price
+  askPrice: numeric("ask_price"), // Schwab ask price
+  markPrice: numeric("mark_price"), // Schwab mark price (if available)
+  /** Execution data */
+  fillPrice: numeric("fill_price"), // Actual fill price if executed
+  expectedPrice: numeric("expected_price"), // Expected price for slippage calculation
   /** Snapshotted at alert generation (3–5); avoids live price ORB drift vs table. */
   filterHits: integer("filter_hits"),
   /** Live rank layer only (0–100); null for legacy / backfilled rows. */

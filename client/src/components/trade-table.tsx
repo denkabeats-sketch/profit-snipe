@@ -12,6 +12,7 @@ import {
 } from "@shared/scanner-filters";
 import { Zap, Star, StarOff, Lock } from "lucide-react";
 import { useWatchlist } from "@/hooks/use-watchlist";
+import { formatPriceDisplay, getBestDisplayPrice, hasCompletePricingData } from "@/lib/pricing-utils";
 
 interface TradeTableProps {
   trades: OptionTradesListResponse;
@@ -249,7 +250,42 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                       ${Number(trade.strikePrice).toFixed(1)}
                     </td>
                     <td className="px-2 sm:px-4 py-3 text-right font-mono">
-                      ${premium.toFixed(2)}
+                      <div className="flex flex-col items-end gap-1">
+                        <div className="flex items-center gap-1">
+                          <span className={cn(
+                            "text-xs font-bold px-1 py-0.5 rounded",
+                            trade.tradeType === "BUY" 
+                              ? "text-red-400 bg-red-400/10 border border-red-400/30" 
+                              : "text-green-400 bg-green-400/10 border border-green-400/30"
+                          )}>
+                            {trade.tradeType === "BUY" ? "DEBIT" : "CREDIT"}
+                          </span>
+                          <span>
+                            ${getBestDisplayPrice({
+                              premium,
+                              bidPrice: trade.bidPrice ? Number(trade.bidPrice) : null,
+                              askPrice: trade.askPrice ? Number(trade.askPrice) : null,
+                              markPrice: trade.markPrice ? Number(trade.markPrice) : null,
+                              fillPrice: trade.fillPrice ? Number(trade.fillPrice) : null,
+                              expectedPrice: trade.expectedPrice ? Number(trade.expectedPrice) : null,
+                              tradeType: trade.tradeType as "BUY" | "SELL"
+                            }).toFixed(2)}
+                          </span>
+                        </div>
+                        {!hasCompletePricingData({
+                          premium,
+                          bidPrice: trade.bidPrice ? Number(trade.bidPrice) : null,
+                          askPrice: trade.askPrice ? Number(trade.askPrice) : null,
+                          markPrice: trade.markPrice ? Number(trade.markPrice) : null,
+                          fillPrice: trade.fillPrice ? Number(trade.fillPrice) : null,
+                          expectedPrice: trade.expectedPrice ? Number(trade.expectedPrice) : null,
+                          tradeType: trade.tradeType as "BUY" | "SELL"
+                        }) && (
+                          <span className="text-[9px] text-muted-foreground italic">
+                            Est. price
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right font-mono", cNotional && "text-emerald-300 font-bold")}>
                       {formatLargeNotional(notional)}
