@@ -7,7 +7,7 @@ import { contractPassesVolOiFilter } from "@shared/scanner-filters";
 const ALERT_GAMMA_MIN = 0.006;
 const ALERT_NOTIONAL_MIN = 90_000;
 const ALERT_BLOCK_MIN = 175;
-const ALERT_MIN_FILTER_HITS = 3;
+const ALERT_MIN_FILTER_HITS = 5;
 
 function toNum(value: unknown): number {
   const n = Number(value);
@@ -89,9 +89,19 @@ export class DatabaseStorage implements IStorage {
       if (hits < ALERT_MIN_FILTER_HITS) {
         const symbol = String(trade.symbol ?? "UNKNOWN");
         const optionType = String(trade.optionType ?? "UNKNOWN");
-        console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} — ${hits}/5 filters`, flags);
+        const failedConditions = Object.entries(flags)
+          .filter(([, ok]) => !ok)
+          .map(([name]) => name);
+        console.warn(
+          `🚫 BLOCKED ALERT ${symbol} ${optionType} — ${hits}/5 reason=not_all_conditions_met`,
+          {
+            filterHits: hits,
+            failedConditions,
+            ...flags,
+          },
+        );
         throw new Error(
-          `Alert rejected: requires at least ${ALERT_MIN_FILTER_HITS} flow filters, got ${hits}`,
+          `Alert rejected: not_all_conditions_met (requires ${ALERT_MIN_FILTER_HITS}/5, got ${hits}/5)`,
         );
       }
     }

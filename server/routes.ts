@@ -70,8 +70,8 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-// Alert quality gate: require at least 3/5 filters.
-const MIN_FILTER_HITS_REQUIRED = 3;
+// Strict quality gate: only 5/5 conditions may pass to alert persistence.
+const MIN_FILTER_HITS_REQUIRED = 5;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let tradesListCache = new Map<string, TimedCache<any[]>>();
@@ -789,6 +789,15 @@ type PaperOrder = {
   sourceAlertId: number;
 };
 
+type SmartFillResult = {
+  fillPrice: number;
+  limitPrice: number | null;
+  fillTimeMs: number;
+  slippage: number;
+  repriced: boolean;
+  aggressive: boolean;
+};
+
 const RUNTIME_STATE_TABLE = "app_runtime_state";
 const RUN_START_KEY = "backtest_run_started_at";
 const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
@@ -806,6 +815,106 @@ async function recordPaperOrder(order: PaperOrder) {
     fillPrice: String(order.fillPrice),
     sourceAlertId: order.sourceAlertId,
   } as any);
+}
+
+function quantizePrice(px: number): number {
+  return Number(px.toFixed(4));
+}
+
+function simulateSmartFill(input: {
+  side: "BUY" | "SELL";
+  orderType: "MARKET" | "LIMIT";
+  limitPrice: number | null;
+  markPrice: number;
+  bidPrice: number | null;
+  askPrice: number | null;
+}): SmartFillResult {
+  const maxFillTimeMs = 1000;
+  const step = 0.03;
+  const side = input.side;
+  const mark = Number.isFinite(input.markPrice) && input.markPrice > 0 ? input.markPrice : 0;
+  const bid = Number.isFinite(input.bidPrice) && (input.bidPrice as number) > 0 ? (input.bidPrice as number) : NaN;
+  const ask = Number.isFinite(input.askPrice) && (input.askPrice as number) > 0 ? (input.askPrice as number) : NaN;
+  const hasTwoSided = Number.isFinite(bid) && Number.isFinite(ask) && ask >= bid;
+  const mid = hasTwoSided ? (bid + ask) / 2 : mark;
+
+  if (input.orderType === "MARKET") {
+    const fill = side === "BUY"
+      ? (Number.isFinite(ask) ? ask : mid)
+      : (Number.isFinite(bid) ? bid : mid);
+    const ref = Number.isFinite(mid) && mid > 0 ? mid : fill;
+    return {
+      fillPrice: quantizePrice(fill),
+      limitPrice: null,
+      fillTimeMs: 150,
+      slippage: quantizePrice(fill - ref),
+      repriced: false,
+      aggressive: true,
+    };
+  }
+
+  if (!(Number.isFinite(mid) && mid > 0)) {
+    return {
+      fillPrice: quantizePrice(input.limitPrice ?? mark),
+      limitPrice: input.limitPrice != null ? quantizePrice(input.limitPrice) : null,
+      fillTimeMs: maxFillTimeMs,
+      slippage: 0,
+      repriced: false,
+      aggressive: false,
+    };
+  }
+
+  const seedLimit = Number.isFinite(input.limitPrice as number) && (input.limitPrice as number) > 0
+    ? (input.limitPrice as number)
+    : side === "BUY"
+      ? mid + 0.03
+      : mid - 0.03;
+
+  const passiveFills =
+    side === "BUY"
+      ? (!Number.isFinite(ask) || seedLimit >= ask)
+      : (!Number.isFinite(bid) || seedLimit <= bid);
+  if (passiveFills) {
+    const fill = side === "BUY" && Number.isFinite(ask) ? Math.min(seedLimit, ask) : side === "SELL" && Number.isFinite(bid) ? Math.max(seedLimit, bid) : seedLimit;
+    return {
+      fillPrice: quantizePrice(fill),
+      limitPrice: quantizePrice(seedLimit),
+      fillTimeMs: 350,
+      slippage: quantizePrice(fill - mid),
+      repriced: false,
+      aggressive: false,
+    };
+  }
+
+  const repricedLimit = side === "BUY" ? seedLimit + step : seedLimit - step;
+  const repricedFills =
+    side === "BUY"
+      ? (!Number.isFinite(ask) || repricedLimit >= ask)
+      : (!Number.isFinite(bid) || repricedLimit <= bid);
+  if (repricedFills) {
+    const fill = side === "BUY" && Number.isFinite(ask) ? Math.min(repricedLimit, ask) : side === "SELL" && Number.isFinite(bid) ? Math.max(repricedLimit, bid) : repricedLimit;
+    return {
+      fillPrice: quantizePrice(fill),
+      limitPrice: quantizePrice(repricedLimit),
+      fillTimeMs: maxFillTimeMs,
+      slippage: quantizePrice(fill - mid),
+      repriced: true,
+      aggressive: false,
+    };
+  }
+
+  const aggressiveLimit = side === "BUY"
+    ? (Number.isFinite(ask) ? ask : repricedLimit + step)
+    : (Number.isFinite(bid) ? bid : repricedLimit - step);
+  const aggressiveFill = aggressiveLimit;
+  return {
+    fillPrice: quantizePrice(aggressiveFill),
+    limitPrice: quantizePrice(aggressiveLimit),
+    fillTimeMs: maxFillTimeMs,
+    slippage: quantizePrice(aggressiveFill - mid),
+    repriced: true,
+    aggressive: true,
+  };
 }
 
 async function ensureRuntimeStateTable() {
@@ -923,20 +1032,43 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
     : optionType === "PUT" ? "SELL"
     : "BUY";
 
+  const syntheticBid = fill * 0.97;
+  const syntheticAsk = fill * 1.03;
+  const smartFill = simulateSmartFill({
+    side,
+    orderType: "LIMIT",
+    limitPrice: null,
+    markPrice: fill,
+    bidPrice: syntheticBid,
+    askPrice: syntheticAsk,
+  });
+
   const autoPaper: PaperOrder = {
     id: crypto.randomBytes(12).toString("hex"),
     userId: 0,
     symbol: String(alert.symbol),
     side,
     quantity: 1,
-    orderType: "MARKET",
-    limitPrice: null,
+    orderType: "LIMIT",
+    limitPrice: smartFill.limitPrice,
     status: "FILLED",
-    fillPrice: Number(fill.toFixed(4)),
+    fillPrice: smartFill.fillPrice,
     createdAt: new Date().toISOString(),
     sourceAlertId: alert.id,
   };
   await recordPaperOrder(autoPaper);
+  console.log(`PAPER_AUTO_FILL ${JSON.stringify({
+    sourceAlertId: alert.id,
+    symbol: alert.symbol,
+    side,
+    premium: Number(fill.toFixed(4)),
+    fillPrice: autoPaper.fillPrice,
+    fillTimeMs: smartFill.fillTimeMs,
+    slippage: smartFill.slippage,
+    repriced: smartFill.repriced,
+    aggressive: smartFill.aggressive,
+    at: new Date().toISOString(),
+  })}`);
 }
 
 function toPaperOrder(row: any): PaperOrder {
@@ -1260,6 +1392,7 @@ async function fetchPolygonContracts(symbol: string): Promise<ContractCache> {
   const map = json.callExpDateMap ?? {};
   for (const [expKey, byStrike] of Object.entries(map as Record<string, any>)) {
     const exp = String(expKey).split(":")[0];
+    const dteFromKey = Number(String(expKey).split(":")[1] ?? NaN);
     if (!isIsoDate(exp)) continue;
     if (!strikesByExpiry[exp]) strikesByExpiry[exp] = new Set();
     for (const strikeKey of Object.keys((byStrike ?? {}) as Record<string, any>)) {
@@ -1305,6 +1438,7 @@ interface OptionChainContract {
   ticker: string;
   strikePrice: number;
   expirationDate: string;
+  daysToExpiration: number;
   contractType: "call" | "put";
   volume: number;
   openInterest: number;
@@ -1454,6 +1588,7 @@ async function fetchPolygonOptionChain(
   const out: OptionChainContract[] = [];
   for (const [expKey, byStrike] of Object.entries(map as Record<string, any>)) {
     const exp = String(expKey).split(":")[0];
+    const dteFromKey = Number(String(expKey).split(":")[1] ?? NaN);
     if (!isIsoDate(exp)) continue;
     if (exp < expirationDateGte || exp > expirationDateLte) continue;
     if (!byStrike || typeof byStrike !== "object") continue;
@@ -1485,6 +1620,7 @@ async function fetchPolygonOptionChain(
         ticker: contractSym,
         strikePrice: strike,
         expirationDate: exp,
+        daysToExpiration: Number.isFinite(dteFromKey) ? Math.floor(dteFromKey) : Math.floor((Date.parse(`${exp}T20:00:00Z`) - Date.now()) / 86400000),
         contractType,
         volume: Number.isFinite(vol) ? vol : 0,
         openInterest: Number.isFinite(oi) ? oi : 0,
@@ -2380,10 +2516,17 @@ const MAX_ATTEMPTS = 20;
 // Quality thresholds — compromise between strict backtest settings and the
 // more active behavior you liked this morning.
 const MIN_DELTA        = 0.40;
-const MIN_DTE          = 7;
-const MAX_DTE          = 45;
+const MIN_DTE          = 3;
+const MAX_DTE          = 7;
 const MAX_IV           = 0.60;
-const MIN_PREMIUM      = 1.65;
+const MIN_PREMIUM      = 0.30;
+const MIN_PREMIUM_RELAXED = 0.25;
+const PREFERRED_MAX_PREMIUM = 1.00;
+const MAX_PREMIUM      = 1.20;
+const MIN_CONTRACT_VOLUME = 700;
+const MIN_CONTRACT_OI = 150;
+const MIN_ATM_DISTANCE = 0.01;
+const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
@@ -2462,35 +2605,97 @@ function scannerFilterHits(c: OptionChainContract): number {
   });
 }
 
-function pickContractForAlert(qualifying: OptionChainContract[], spot: number): OptionChainContract {
-  const scored = qualifying.map((c) => ({
-    c,
-    hits: scannerFilterHits(c),
-    atmDist: Math.abs((c.strikePrice - spot) / Math.max(spot, 1)),
-    notional: (c.volume ?? 0) * (c.premium ?? 0) * 100,
-  }));
-  const byHits = (h: number) => scored.filter((x) => x.hits === h);
-  const tiers = ([3, 4, 5] as const)
-    .map((h) => ({ h, rows: byHits(h) }))
-    .filter((t) => t.rows.length > 0);
-  if (tiers.length === 0) return qualifying[0];
-  // Weight lower hit tiers so 3/5 and 4/5 actually surface when present (4:2:1).
-  const weights = tiers.map((t) => (t.h === 3 ? 4 : t.h === 4 ? 2 : 1));
-  let r = Math.random() * weights.reduce((a, b) => a + b, 0);
-  let chosen = tiers[0];
-  for (let i = 0; i < tiers.length; i++) {
-    r -= weights[i];
-    if (r <= 0) {
-      chosen = tiers[i];
-      break;
-    }
+function failedScannerConditions(c: OptionChainContract): string[] {
+  const out: string[] = [];
+  if (!(c.gamma >= COND_GAMMA_MIN)) out.push("highGamma");
+  if (!contractPassesVolOiFilter(c)) out.push("highVolOI");
+  if (!((c.volume * c.premium * 100) >= COND_NOTIONAL_MIN)) out.push("highNotional");
+  if (!(c.volume >= COND_BLOCK_MIN)) out.push("blockTrade");
+  return out;
+}
+
+function dteFromNow(expirationDate: string): number {
+  const ms = Date.parse(`${expirationDate}T20:00:00Z`) - Date.now();
+  return Number.isFinite(ms) ? Math.floor(ms / 86400000) : -1;
+}
+
+function contractDte(c: OptionChainContract): number {
+  if (Number.isFinite(c.daysToExpiration)) return Math.floor(c.daysToExpiration);
+  return dteFromNow(c.expirationDate);
+}
+
+async function hasMomentumConfirmation(
+  symbol: string,
+  optionType: "CALL" | "PUT",
+  orbHigh: number,
+  orbLow: number,
+): Promise<boolean> {
+  const bars = await getRecentFiveMinuteBars(symbol, 20);
+  if (bars.length < 2) return false;
+  const last = bars[bars.length - 1];
+  const prev = bars[bars.length - 2];
+  const holdBuffer = 0.0005; // 0.05%
+  if (optionType === "CALL") {
+    const held = prev.close > orbHigh * (1 + holdBuffer) && last.close > orbHigh * (1 + holdBuffer);
+    const reversal = last.low <= orbHigh;
+    return held && !reversal;
   }
-  chosen.rows.sort((a, b) => {
+  const held = prev.close < orbLow * (1 - holdBuffer) && last.close < orbLow * (1 - holdBuffer);
+  const reversal = last.high >= orbLow;
+  return held && !reversal;
+}
+
+async function getLossStreakPauseRemainingMs(nowMs: number): Promise<number> {
+  const rows = await db
+    .select({
+      pnlPct: backtestPositions.pnlPct,
+      exitTime: backtestPositions.exitTime,
+    })
+    .from(backtestPositions)
+    .where(eq(backtestPositions.status, "CLOSED"))
+    .orderBy(desc(backtestPositions.exitTime))
+    .limit(3);
+  if (rows.length < 3) return 0;
+  const allLosses = rows.every((r) => Number(r.pnlPct) < 0 && r.exitTime);
+  if (!allLosses) return 0;
+  const latestLossMs = new Date(String(rows[0].exitTime)).getTime();
+  if (!Number.isFinite(latestLossMs) || latestLossMs <= 0) return 0;
+  return Math.max(0, 60 * 60 * 1000 - (nowMs - latestLossMs));
+}
+
+function pickContractForAlert(qualifying: OptionChainContract[], spot: number): OptionChainContract {
+  const scored = qualifying.map((c) => {
+    const hits = scannerFilterHits(c);
+    const premium = Number(c.premium ?? 0);
+    const atmDist = Math.abs((c.strikePrice - spot) / Math.max(spot, 1));
+    const premiumPenalty =
+      premium < MIN_PREMIUM ? (MIN_PREMIUM - premium) * 2 :
+      premium > MAX_PREMIUM ? (premium - MAX_PREMIUM) * 5 :
+      premium > PREFERRED_MAX_PREMIUM ? (premium - PREFERRED_MAX_PREMIUM) :
+      0;
+    const distancePenalty =
+      atmDist < MIN_ATM_DISTANCE ? (MIN_ATM_DISTANCE - atmDist) * 10 :
+      atmDist > MAX_ATM_DISTANCE ? (atmDist - MAX_ATM_DISTANCE) * 10 :
+      0;
+    return {
+      c,
+      hits,
+      premium,
+      premiumPenalty,
+      distancePenalty,
+      atmDist,
+      notional: (c.volume ?? 0) * premium * 100,
+    };
+  });
+  scored.sort((a, b) => {
+    if (a.premiumPenalty !== b.premiumPenalty) return a.premiumPenalty - b.premiumPenalty;
+    if (a.distancePenalty !== b.distancePenalty) return a.distancePenalty - b.distancePenalty;
+    if (b.hits !== a.hits) return b.hits - a.hits;
     if (Math.abs(a.atmDist - b.atmDist) > 0.0001) return a.atmDist - b.atmDist;
     if (Math.abs(a.notional - b.notional) > 1) return b.notional - a.notional;
     return (b.c.gamma ?? 0) - (a.c.gamma ?? 0);
   });
-  return chosen.rows[0].c;
+  return scored[0]?.c ?? qualifying[0];
 }
 
 async function generateQualifiedTrade() {
@@ -2536,7 +2741,36 @@ async function generateQualifiedTrade() {
   scannerRotationCursor++;
   const symbolScanOrder =
     nAct === 0 ? [] : [...sortedActive.slice(rot), ...sortedActive.slice(0, rot)];
-  const blocked = { noBar: 0, insideOrb: 0, cooldown: 0, directionLock: 0, regime: 0, minStock: 0, noContracts: 0, noQualifying: 0, imbalance: 0, finalGate: 0 };
+  const recentAlertCutoff = new Date(now - 90 * 60 * 1000);
+  let recentAlerts = 0;
+  try {
+    const [recentCount] = await db
+      .select({ c: sql<number>`count(*)::int` })
+      .from(optionTrades)
+      .where(gt(optionTrades.timestamp, recentAlertCutoff));
+    recentAlerts = Number(recentCount?.c ?? 0);
+  } catch {
+    recentAlerts = 0;
+  }
+  const dynamicMinPremium = recentAlerts < 2 ? MIN_PREMIUM_RELAXED : MIN_PREMIUM;
+  const blocked = {
+    noBar: 0,
+    insideOrb: 0,
+    cooldown: 0,
+    directionLock: 0,
+    regime: 0,
+    minStock: 0,
+    noContracts: 0,
+    noQualifying: 0,
+    imbalance: 0,
+    finalGate: 0,
+    dte: 0,
+    zeroDte: 0,
+    liquidity: 0,
+    atmDistance: 0,
+    premium: 0,
+    momentum: 0,
+  };
 
   for (const symbol of symbolScanOrder) {
 
@@ -2652,14 +2886,40 @@ async function generateQualifiedTrade() {
       console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Schwab chain)`);
     }
 
-    // Basic filters: premium, ATM, IV — tied to quality thresholds above
+    // Contract selection guardrails (signal logic unchanged): 3-7 DTE, no 0DTE, budget-friendly premium.
     const basicOk = (c: OptionChainContract) =>
-      c.premium >= MIN_PREMIUM && c.premium <= 6.00 &&
-      Math.abs(c.strikePrice - S) / S <= 0.15 &&
+      c.premium >= dynamicMinPremium && c.premium <= MAX_PREMIUM &&
+      contractDte(c) >= MIN_DTE && contractDte(c) <= MAX_DTE &&
+      Math.abs(c.strikePrice - S) / S >= MIN_ATM_DISTANCE &&
+      Math.abs(c.strikePrice - S) / S <= MAX_ATM_DISTANCE &&
+      c.volume >= MIN_CONTRACT_VOLUME &&
+      c.openInterest >= MIN_CONTRACT_OI &&
       c.impliedVolatility <= MAX_IV && c.impliedVolatility >= 0.05;
 
-    // ORB + Gamma + at least 2 of (V/OI, $$$, BLK)
+    // Keep existing condition calculation exactly the same; strict enforcement is applied at final gate.
     const qualifying = contracts.filter((c) => {
+      const dte = contractDte(c);
+      if (dte === 0) {
+        blocked.zeroDte++;
+        return false;
+      }
+      if (dte < MIN_DTE || dte > MAX_DTE) {
+        blocked.dte++;
+        return false;
+      }
+      if (c.premium < dynamicMinPremium || c.premium > MAX_PREMIUM) {
+        blocked.premium++;
+        return false;
+      }
+      const atmDist = Math.abs(c.strikePrice - S) / S;
+      if (atmDist < MIN_ATM_DISTANCE || atmDist > MAX_ATM_DISTANCE) {
+        blocked.atmDistance++;
+        return false;
+      }
+      if (c.volume < MIN_CONTRACT_VOLUME || c.openInterest < MIN_CONTRACT_OI) {
+        blocked.liquidity++;
+        return false;
+      }
       if (!basicOk(c)) return false;
       const score = {
         orb: true,
@@ -2688,6 +2948,11 @@ async function generateQualifiedTrade() {
         console.log(
           `⚠️ FLOW REJECT ${symbol} ${optionType} — ${contracts.length} contracts, 0 passed filters`,
           {
+            dteRange: `${MIN_DTE}-${MAX_DTE}`,
+            premiumTarget: `${dynamicMinPremium.toFixed(2)}-${PREFERRED_MAX_PREMIUM.toFixed(2)} hardMax=${MAX_PREMIUM.toFixed(2)}`,
+            atmDistanceRange: `${(MIN_ATM_DISTANCE * 100).toFixed(1)}%-${(MAX_ATM_DISTANCE * 100).toFixed(1)}%`,
+            minVolume: MIN_CONTRACT_VOLUME,
+            minOpenInterest: MIN_CONTRACT_OI,
             gammaMin: COND_GAMMA_MIN,
             volOIMustExceedOI: true,
             volOIMinAbsVol: COND_VOL_OI_MIN_ABS_VOL,
@@ -2705,6 +2970,33 @@ async function generateQualifiedTrade() {
     }
 
     const best = pickContractForAlert(qualifying, S);
+    const originalCandidate = [...contracts]
+      .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
+    const selectedDte = contractDte(best);
+    if (selectedDte === 0) {
+      blocked.zeroDte++;
+      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} reason=0DTE_not_allowed`, {
+        expirationDate: best.expirationDate,
+      });
+      continue;
+    }
+    if (selectedDte < MIN_DTE || selectedDte > MAX_DTE) {
+      blocked.dte++;
+      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} reason=dte_out_of_range`, {
+        expirationDate: best.expirationDate,
+        dte: selectedDte,
+      });
+      continue;
+    }
+    const momentumOk = await hasMomentumConfirmation(symbol, optionType, orbHigh, orbLow);
+    if (!momentumOk) {
+      blocked.momentum++;
+      console.warn(`🚫 BLOCKED ALERT ${symbol} ${optionType} reason=breakout_not_held`, {
+        orbHigh,
+        orbLow,
+      });
+      continue;
+    }
 
     const sideNotional = best.volume * best.premium * 100;
     if (optionType === "CALL") {
@@ -2721,7 +3013,7 @@ async function generateQualifiedTrade() {
       if (putNotional / callNotional < FLOW_IMBALANCE_MIN) { blocked.imbalance++; continue; }
     }
 
-    // Final safety gate: require at least 3/5 total filters
+    // Final safety gate: require strict 5/5 total filters for all alerts.
     const finalHits = alertFilterHitCount({
       orbBreakout: true,
       gamma: best.gamma,
@@ -2729,7 +3021,22 @@ async function generateQualifiedTrade() {
       openInterest: best.openInterest,
       premium: best.premium,
     });
-    if (finalHits < MIN_FILTER_HITS_REQUIRED) { blocked.finalGate++; continue; }
+    if (finalHits < MIN_FILTER_HITS_REQUIRED) {
+      blocked.finalGate++;
+      const failed = failedScannerConditions(best);
+      console.warn(
+        `🚫 BLOCKED ALERT ${symbol} ${optionType} — ${finalHits}/5 reason=not_all_conditions_met`,
+        {
+          filterHits: finalHits,
+          failedConditions: failed,
+          gamma: best.gamma,
+          volume: best.volume,
+          openInterest: best.openInterest,
+          premium: best.premium,
+        },
+      );
+      continue;
+    }
 
     // Cooldown + direction are applied after a successful DB insert (live scanner).
 
@@ -2742,6 +3049,19 @@ async function generateQualifiedTrade() {
         if (gQ != null && Number.isFinite(gQ) && gQ > 0) gammaPersist = gQ;
       } catch { /* ignore */ }
     }
+
+    console.log(`✅ SELECTED CONTRACT ${symbol} ${optionType}`, {
+      originalContract: originalCandidate?.ticker ?? null,
+      originalPremium: originalCandidate ? Number(originalCandidate.premium.toFixed(2)) : null,
+      originalDistancePct: originalCandidate ? Number((Math.abs(originalCandidate.strikePrice - S) / S * 100).toFixed(2)) : null,
+      selectedContract: best.ticker,
+      selectedStrike: Number(best.strikePrice.toFixed(2)),
+      selectedExpirationDate: best.expirationDate,
+      selectedDte: selectedDte,
+      selectedPremium: Number(best.premium.toFixed(2)),
+      selectedDistancePct: Number((Math.abs(best.strikePrice - S) / S * 100).toFixed(2)),
+      filterHits: finalHits,
+    });
 
     return {
       symbol,
@@ -2983,11 +3303,17 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       }
 
       const basicOkBackfill = (c: OptionChainContract) =>
-        c.premium >= 0.50 && c.premium <= 2.50 &&
-        Math.abs(c.strikePrice - S) / S <= 0.15 &&
+        c.premium >= MIN_PREMIUM && c.premium <= MAX_PREMIUM &&
+        contractDte(c) >= MIN_DTE && contractDte(c) <= MAX_DTE &&
+        Math.abs(c.strikePrice - S) / S >= MIN_ATM_DISTANCE &&
+        Math.abs(c.strikePrice - S) / S <= MAX_ATM_DISTANCE &&
+        c.volume >= MIN_CONTRACT_VOLUME &&
+        c.openInterest >= MIN_CONTRACT_OI &&
         c.impliedVolatility <= 0.90 && c.impliedVolatility >= 0.05;
 
       const qualifying = contracts.filter((c) => {
+        const dte = contractDte(c);
+        if (dte === 0 || dte < MIN_DTE || dte > MAX_DTE) return false;
         if (!basicOkBackfill(c)) return false;
         const score = {
           orb: true,
@@ -3002,8 +3328,23 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       if (pool.length === 0) continue;
 
       const best = pickContractForAlert(pool, S);
+      const originalCandidate = [...contracts]
+        .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
+      const bestDte = contractDte(best);
+      if (bestDte === 0 || bestDte < MIN_DTE || bestDte > MAX_DTE) {
+        console.warn(`🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=dte_rule`, {
+          expirationDate: best.expirationDate,
+          dte: bestDte,
+        });
+        continue;
+      }
+      const momentumOk = await hasMomentumConfirmation(symbol, isCall ? "CALL" : "PUT", orbH, orbL);
+      if (!momentumOk) {
+        console.warn(`🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=breakout_not_held`);
+        continue;
+      }
 
-      // Final safety gate for backfill too: require at least 3/5 total filters
+      // Final safety gate for backfill too: require strict 5/5 total filters.
       const finalHits = alertFilterHitCount({
         orbBreakout: true,
         gamma: best.gamma,
@@ -3011,7 +3352,31 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
         openInterest: best.openInterest,
         premium: best.premium,
       });
-      if (finalHits < MIN_FILTER_HITS_REQUIRED) continue;
+      if (finalHits < MIN_FILTER_HITS_REQUIRED) {
+        const failed = failedScannerConditions(best);
+        console.warn(
+          `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — ${finalHits}/5 reason=not_all_conditions_met`,
+          {
+            filterHits: finalHits,
+            failedConditions: failed,
+            gamma: best.gamma,
+            volume: best.volume,
+            openInterest: best.openInterest,
+            premium: best.premium,
+          },
+        );
+        continue;
+      }
+      console.log(`✅ SELECTED BACKFILL CONTRACT ${symbol} ${isCall ? "CALL" : "PUT"}`, {
+        originalContract: originalCandidate?.ticker ?? null,
+        originalPremium: originalCandidate ? Number(originalCandidate.premium.toFixed(2)) : null,
+        originalDistancePct: originalCandidate ? Number((Math.abs(originalCandidate.strikePrice - S) / S * 100).toFixed(2)) : null,
+        selectedContract: best.ticker,
+        selectedPremium: Number(best.premium.toFixed(2)),
+        selectedDistancePct: Number((Math.abs(best.strikePrice - S) / S * 100).toFixed(2)),
+        selectedDte: bestDte,
+        filterHits: finalHits,
+      });
 
       lastAlertBarTime[symbol] = barEnd;
 
@@ -3597,6 +3962,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const qty = Number(req.body?.quantity);
     const limit = req.body?.limitPrice == null ? null : Number(req.body?.limitPrice);
     const mark = Number(req.body?.markPrice);
+    const bid = req.body?.bidPrice == null ? null : Number(req.body?.bidPrice);
+    const ask = req.body?.askPrice == null ? null : Number(req.body?.askPrice);
     const sourceAlertId = Number(req.body?.sourceAlertId);
 
     if (!symbol) return res.status(400).json({ message: "symbol is required" });
@@ -3620,10 +3987,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }).from(optionTrades).where(eq(optionTrades.id, sourceAlertId)).limit(1);
     if (!alert) return res.status(404).json({ message: `Alert ${sourceAlertId} not found` });
 
-    const fillPrice = typeRaw === "LIMIT"
-      ? (limit as number)
-      : (Number.isFinite(mark) && mark > 0 ? mark : 0);
-    if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
+    const smartFill = simulateSmartFill({
+      side: sideRaw as "BUY" | "SELL",
+      orderType: typeRaw as "MARKET" | "LIMIT",
+      limitPrice: typeRaw === "LIMIT" ? (limit as number) : null,
+      markPrice: mark,
+      bidPrice: bid,
+      askPrice: ask,
+    });
+    if (!Number.isFinite(smartFill.fillPrice) || smartFill.fillPrice <= 0) {
       return res.status(400).json({ message: "markPrice is required for MARKET paper fills" });
     }
 
@@ -3634,15 +4006,37 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       side: sideRaw as "BUY" | "SELL",
       quantity: Math.round(qty),
       orderType: typeRaw as "MARKET" | "LIMIT",
-      limitPrice: typeRaw === "LIMIT" ? Number((limit as number).toFixed(4)) : null,
+      limitPrice: smartFill.limitPrice,
       status: "FILLED",
-      fillPrice: Number(fillPrice.toFixed(4)),
+      fillPrice: smartFill.fillPrice,
       createdAt: new Date().toISOString(),
       sourceAlertId,
     };
 
     await recordPaperOrder(paperOrder);
-    res.status(201).json({ mode: "paper", order: paperOrder, alert });
+    console.log(`PAPER_FILL ${JSON.stringify({
+      sourceAlertId,
+      symbol,
+      side: sideRaw,
+      fillPrice: paperOrder.fillPrice,
+      fillTimeMs: smartFill.fillTimeMs,
+      slippage: smartFill.slippage,
+      repriced: smartFill.repriced,
+      aggressive: smartFill.aggressive,
+      at: new Date().toISOString(),
+    })}`);
+    res.status(201).json({
+      mode: "paper",
+      order: paperOrder,
+      alert,
+      fillMeta: {
+        maxFillTimeMs: 1000,
+        fillTimeMs: smartFill.fillTimeMs,
+        slippage: smartFill.slippage,
+        repriced: smartFill.repriced,
+        aggressive: smartFill.aggressive,
+      },
+    });
   });
 
   app.get("/api/broker/orders", async (req, res) => {
@@ -4210,7 +4604,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
     console.log(
-      `🎯 Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 3+/5 filters · rank ${rankLabel} ${rankScore}`,
+      `🎯 Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} — 5/5 filters · rank ${rankLabel} ${rankScore}`,
     );
 
     try {
@@ -4320,6 +4714,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       const etNow = todayET();
+      const pauseRemainingMs = await getLossStreakPauseRemainingMs(Date.now());
+      if (pauseRemainingMs > 0) {
+        scannerDiagnostics.lastOutcome = "blocked";
+        scannerDiagnostics.blocked = { lossStreakPause: 1 };
+        console.warn(`🚫 SCANNER_PAUSED reason=loss_streak_3 pauseRemainingMs=${pauseRemainingMs}`);
+        return;
+      }
       if (etNow !== scannerRankDiagEtDate) {
         scannerRankDiagEtDate = etNow;
         scannerDiagnostics.rank.qualifiedCandidates = 0;
@@ -4657,7 +5058,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const HIGH_TRIGGER = 25;
       const TRAIL_PCT = 5;
       // Keep trades open across days; close only on profit exits or hard stop-loss.
-      const STOP_LOSS_PCT = -50; // hard stop at -50% option premium
+      const STOP_LOSS_PCT = -35; // tighter protection for high-probability $2k mode
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
