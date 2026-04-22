@@ -6301,6 +6301,34 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     console.log("ℹ️ Auto historical backtest disabled (set ENABLE_AUTO_BACKTEST=true to enable).");
   }
 
+  // Health check endpoint for frontend connection validation
+  app.get("/api/health", (req, res) => {
+    try {
+      // Check database connection
+      const dbStatus = pool && pool.totalCount > 0 ? "connected" : "disconnected";
+      
+      // Check memory usage
+      const memUsage = process.memoryUsage();
+      const memStatus = memUsage.heapUsed < 500 * 1024 * 1024 ? "ok" : "high"; // < 500MB
+      
+      res.json({
+        status: "ok",
+        timestamp: new Date().toISOString(),
+        database: dbStatus,
+        memory: memStatus,
+        uptime: process.uptime(),
+        version: ALERT_SYSTEM_VERSION
+      });
+    } catch (err) {
+      console.error("Health check error:", err);
+      res.status(500).json({
+        status: "error",
+        message: "Health check failed",
+        timestamp: new Date().toISOString()
+      });
+    }
+  });
+
   routesRegistrationComplete = true;
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;

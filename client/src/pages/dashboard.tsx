@@ -2,12 +2,13 @@ import React, { lazy, Suspense, useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTrades } from "@/hooks/use-trades";
 import { useWatchlist } from "@/hooks/use-watchlist";
+import { useConnectionState } from "@/hooks/use-connection-state";
 import { DashboardStats } from "@/components/dashboard-stats";
 import { TradeTable } from "@/components/trade-table";
 import { VolumeChart } from "@/components/volume-chart";
 import { Button } from "@/components/ui-elements";
 import { Link } from "wouter";
-import { Radar, Play, Pause, ListFilter, Zap, BookOpen, Star, StarOff, MoonStar, BarChart2, TrendingUp, TrendingDown, Minus } from "lucide-react";
+import { Radar, Play, Pause, ListFilter, Zap, BookOpen, Star, StarOff, MoonStar, BarChart2, TrendingUp, TrendingDown, Minus, Wifi, WifiOff, AlertCircle } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 
 const TradeJournal = lazy(async () => import("@/components/trade-journal").then((m) => ({ default: m.TradeJournal })));
@@ -47,6 +48,7 @@ function formatCountdown(secs: number): string {
 
 export function Dashboard() {
   const { user } = useAuth();
+  const { state: connectionState, lastError, isHealthy, reconnect } = useConnectionState();
   const [isPaused, setIsPaused] = useState(false);
   const [filterType, setFilterType] = useState<"ALL" | "CALL" | "PUT" | "WATCHLIST">("ALL");
   const [journalOpen, setJournalOpen] = useState(false);
@@ -140,6 +142,34 @@ export function Dashboard() {
           >
             {regimeBadge.icon}
             {regimeBadge.label}
+          </div>
+
+          {/* Connection status indicator */}
+          <div
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-bold tracking-wide ${
+              connectionState === "connected" 
+                ? "bg-green-500/10 border-green-500/30 text-green-400"
+                : connectionState === "reconnecting"
+                ? "bg-yellow-500/10 border-yellow-500/30 text-yellow-400"
+                : "bg-red-500/10 border-red-500/30 text-red-400"
+            }`}
+          >
+            {connectionState === "connected" ? (
+              <>
+                <Wifi className="w-3.5 h-3.5" />
+                Connected
+              </>
+            ) : connectionState === "reconnecting" ? (
+              <>
+                <AlertCircle className="w-3.5 h-3.5 animate-pulse" />
+                Reconnecting...
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3.5 h-3.5" />
+                {connectionState === "connecting" ? "Connecting..." : "Error"}
+              </>
+            )}
           </div>
 
           {/* Market status + time + countdown */}

@@ -50,10 +50,10 @@ app.use(
 // ── CORS: restrict to same origin (or allow list) ──────────────────────────
 const allowedOrigins = process.env.CORS_ORIGINS
   ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
-  : [];
+  : isProd ? ["https://profitsnipe.net"] : [];
 app.use(
   cors({
-    origin: allowedOrigins.length > 0 ? allowedOrigins : (isProd ? false : true),
+    origin: allowedOrigins.length > 0 ? allowedOrigins : true,
     credentials: true,
   })
 );

@@ -12,15 +12,29 @@ export async function apiRequest(
   url: string,
   data?: unknown | undefined,
 ): Promise<Response> {
-  const res = await fetch(url, {
-    method,
-    headers: data ? { "Content-Type": "application/json" } : {},
-    body: data ? JSON.stringify(data) : undefined,
-    credentials: "include",
-  });
-
-  await throwIfResNotOk(res);
-  return res;
+  // Use production URL for API calls
+  const baseUrl = import.meta.env.PROD ? "https://profitsnipe.net" : "";
+  const fullUrl = url.startsWith("http") ? url : `${baseUrl}${url}`;
+  
+  console.log("API REQUEST:", method, fullUrl);
+  
+  try {
+    const res = await fetch(fullUrl, {
+      method,
+      headers: data ? { "Content-Type": "application/json" } : {},
+      body: data ? JSON.stringify(data) : undefined,
+      credentials: "include",
+      // Add timeout to prevent hanging requests
+      signal: AbortSignal.timeout(10000), // 10 second timeout
+    });
+    
+    console.log("API RESPONSE:", res.status, res.statusText);
+    await throwIfResNotOk(res);
+    return res;
+  } catch (err) {
+    console.error("API ERROR:", err);
+    throw err;
+  }
 }
 
 type UnauthorizedBehavior = "returnNull" | "throw";
@@ -29,16 +43,31 @@ export const getQueryFn: <T>(options: {
 }) => QueryFunction<T> =
   ({ on401: unauthorizedBehavior }) =>
   async ({ queryKey }) => {
-    const res = await fetch(queryKey.join("/") as string, {
-      credentials: "include",
-    });
+    // Use production URL for API calls
+    const baseUrl = import.meta.env.PROD ? "https://profitsnipe.net" : "";
+    const url = queryKey.join("/") as string;
+    const fullUrl = url.startsWith("http") ? url : `${baseUrl}${url}`;
+    
+    console.log("QUERY REQUEST:", fullUrl);
+    
+    try {
+      const res = await fetch(fullUrl, {
+        credentials: "include",
+        signal: AbortSignal.timeout(10000), // 10 second timeout
+      });
 
-    if (unauthorizedBehavior === "returnNull" && res.status === 401) {
-      return null;
+      console.log("QUERY RESPONSE:", res.status, res.statusText);
+      
+      if (unauthorizedBehavior === "returnNull" && res.status === 401) {
+        return null;
+      }
+
+      await throwIfResNotOk(res);
+      return await res.json();
+    } catch (err) {
+      console.error("QUERY ERROR:", err);
+      throw err;
     }
-
-    await throwIfResNotOk(res);
-    return await res.json();
   };
 
 export const queryClient = new QueryClient({
