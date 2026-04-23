@@ -6205,7 +6205,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   /** Same as `ORB_ROUNDING_EPS` in storage `getFilterFlags` — without this, .toFixed(2) spot vs ORB can tie and alerts disappear from GET /api/trades while rows exist in DB. */
   const DISPLAY_ORB_EPS = 0.0005;
   const ALERTS_VISIBLE_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
-  app.get(api.trades.list.path, async (req, res) => {
+  const serveTradesList = async (req: any, res: any) => {
     try {
       console.log("=== FETCHING TRADES START ===");
       
@@ -6283,6 +6283,41 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       // Safe fallback - return empty array instead of crashing
       console.log("Returning empty array due to error - preventing crash");
       res.json([]);
+    }
+  };
+
+  app.get(api.trades.list.path, serveTradesList);
+  // Backward-compatible alias for legacy clients/diagnostics expecting this path.
+  app.get("/api/live-trades", serveTradesList);
+
+  app.get("/api/volume-distribution", async (_req, res) => {
+    try {
+      const trades = await storage.getLatestTrades(300);
+      if (!Array.isArray(trades) || trades.length === 0) return res.json([]);
+
+      const bins = new Map<string, { symbol: string; trades: number; totalVolume: number; averageVolume: number }>();
+      for (const t of trades) {
+        const symbol = String(t.symbol ?? "").trim().toUpperCase();
+        if (!symbol) continue;
+        const volume = Number(t.volume ?? 0);
+        const safeVolume = Number.isFinite(volume) && volume > 0 ? volume : 0;
+        const prev = bins.get(symbol) ?? { symbol, trades: 0, totalVolume: 0, averageVolume: 0 };
+        prev.trades += 1;
+        prev.totalVolume += safeVolume;
+        bins.set(symbol, prev);
+      }
+
+      const out = Array.from(bins.values())
+        .map((row) => ({
+          ...row,
+          averageVolume: row.trades > 0 ? Math.round((row.totalVolume / row.trades) * 100) / 100 : 0,
+        }))
+        .filter((row) => row.trades > 0)
+        .sort((a, b) => b.totalVolume - a.totalVolume);
+
+      res.json(out);
+    } catch {
+      res.status(500).json({ message: "Failed to compute volume distribution" });
     }
   });
 
