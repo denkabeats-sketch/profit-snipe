@@ -496,29 +496,61 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
   const clientId = cfg.clientId;
   const clientSecret = cfg.clientSecret;
   if (!clientId || !clientSecret) throw new Error("Schwab OAuth env vars missing");
-  const body = new URLSearchParams({
-    grant_type: "refresh_token",
-    refresh_token: old.refreshToken,
+  
+  // Try refresh token flow first if available
+  if (old.refreshToken && old.refreshToken !== "placeholder_refresh_token_here") {
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: old.refreshToken,
+    });
+    const enc = (v: string) => encodeURIComponent(v);
+    const basicRaw = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const basicEncoded = Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString("base64");
+    const attempts: Array<{ headers: Record<string, string>; body: string }> = [
+      { headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
+      { headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
+      { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
+    ];
+    for (const a of attempts) {
+      const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+      if (!resp.ok) continue;
+      const json = await resp.json() as any;
+      const accessToken = String(json?.access_token ?? "");
+      const refreshToken = String(json?.refresh_token ?? old.refreshToken);
+      const expiresInSec = Number(json?.expires_in ?? 1800);
+      if (!accessToken) continue;
+      return {
+        accessToken,
+        refreshToken,
+        expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
+        scope: typeof json?.scope === "string" ? json.scope : old.scope,
+      };
+    }
+  }
+  
+  // Fallback: try client credentials flow if refresh token is not available or fails
+  console.warn("⚠️ No valid refresh token available, attempting client credentials flow");
+  const clientBody = new URLSearchParams({
+    grant_type: "client_credentials",
   });
   const enc = (v: string) => encodeURIComponent(v);
   const basicRaw = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
   const basicEncoded = Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString("base64");
-  const attempts: Array<{ headers: Record<string, string>; body: string }> = [
-    { headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
-    { headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
-    { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
+  const clientAttempts: Array<{ headers: Record<string, string>; body: string }> = [
+    { headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" }, body: clientBody.toString() },
+    { headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" }, body: clientBody.toString() },
+    { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${clientBody.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
   ];
-  for (const a of attempts) {
+  for (const a of clientAttempts) {
     const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
     if (!resp.ok) continue;
     const json = await resp.json() as any;
     const accessToken = String(json?.access_token ?? "");
-    const refreshToken = String(json?.refresh_token ?? old.refreshToken);
     const expiresInSec = Number(json?.expires_in ?? 1800);
     if (!accessToken) continue;
     return {
       accessToken,
-      refreshToken,
+      refreshToken: old.refreshToken || "placeholder_refresh_token_here",
       expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
       scope: typeof json?.scope === "string" ? json.scope : old.scope,
     };
