@@ -2834,6 +2834,57 @@ function pickContractForAlert(qualifying: OptionChainContract[], spot: number): 
   return scored[0]?.c ?? qualifying[0];
 }
 
+// === CONTROLLED FALLBACK SYSTEM (GLOBAL SCOPE) ===
+// These variables must be defined before generateQualifiedTrade to be accessible
+
+let lastAlertTimestamp: number | null = null;
+let fallbackAlertsThisHour: number = 0;
+let fallbackModeActive: boolean = false;
+let currentHourKey: string = "";
+let signalsRejectedCount: number = 0;
+
+// Fallback mode configuration
+const ALERT_DROUGHT_THRESHOLD_MS = 90 * 60 * 1000; // 90 minutes
+const MAX_FALLBACK_ALERTS_PER_HOUR = 3;
+const CRITICAL_CONDITIONS = ["orbBreakout", "gamma", "volume"]; // These can't be missing in fallback mode
+
+function shouldAcceptFallbackAlert(filterHits: number, failedConditions: string[]): boolean {
+  try {
+    if (!fallbackModeActive) return false;
+    if (filterHits < 4) return false; // Must have at least 4/5
+    if (fallbackAlertsThisHour >= MAX_FALLBACK_ALERTS_PER_HOUR) return false;
+    
+    // Check if missing condition is critical
+    const missingConditions = failedConditions.filter(cond => !CRITICAL_CONDITIONS.includes(cond));
+    return missingConditions.length > 0; // At least one non-critical condition can be missing
+  } catch (err) {
+    console.error("Fallback logic error:", err);
+    return false; // fail-safe: never crash system
+  }
+}
+
+// === CHEAPER CONTRACT PRIORITIZATION FOR FALLBACK MODE ===
+function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: number): OptionChainContract {
+  try {
+    // In fallback mode, prioritize cheaper contracts to reduce risk
+    return qualifying
+      .filter(c => c.premium <= PREFERRED_MAX_PREMIUM) // Prefer cheaper premium
+      .sort((a, b) => {
+        // Primary sort: lower premium
+        const premiumDiff = a.premium - b.premium;
+        if (Math.abs(premiumDiff) > 0.01) return premiumDiff;
+        
+        // Secondary sort: closer to ATM (for better delta)
+        const aDist = Math.abs(a.strikePrice - S);
+        const bDist = Math.abs(b.strikePrice - S);
+        return aDist - bDist;
+      })[0] || qualifying[0]; // Fallback to original if no cheaper options
+  } catch (err) {
+    console.error("Error picking cheaper contract for fallback:", err);
+    return qualifying[0]; // fail-safe: return original
+  }
+}
+
 async function generateQualifiedTrade() {
   scannerDiagnostics.lastRunAt = Date.now();
   const now = Date.now();
