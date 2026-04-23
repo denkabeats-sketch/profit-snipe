@@ -4079,7 +4079,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/auth/schwab/callback", async (req, res) => {
     const code = String(req.query.code ?? "").trim();
     const state = String(req.query.state ?? "").trim();
-    if (!code || !state) return res.status(400).json({ message: "Missing Schwab code/state" });
+    if (!code || !state) {
+      return res.status(400).json({
+        error: "Callback route cannot be used for data requests",
+      });
+    }
     const pending = pendingSchwabStates.get(state);
     pendingSchwabStates.delete(state);
     if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
@@ -6292,31 +6296,30 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
   app.get("/api/volume-distribution", async (_req, res) => {
     try {
-      const trades = await storage.getLatestTrades(300);
-      if (!Array.isArray(trades) || trades.length === 0) return res.json([]);
+      const now = Date.now();
+      const flow =
+        Object.keys(optionsFlowCache.data).length > 0 && now - optionsFlowCache.ts < OPTIONS_FLOW_TTL
+          ? optionsFlowCache.data
+          : await fetchOptionsFlow();
 
-      const bins = new Map<string, { symbol: string; trades: number; totalVolume: number; averageVolume: number }>();
-      for (const t of trades) {
-        const symbol = String(t.symbol ?? "").trim().toUpperCase();
-        if (!symbol) continue;
-        const volume = Number(t.volume ?? 0);
-        const safeVolume = Number.isFinite(volume) && volume > 0 ? volume : 0;
-        const prev = bins.get(symbol) ?? { symbol, trades: 0, totalVolume: 0, averageVolume: 0 };
-        prev.trades += 1;
-        prev.totalVolume += safeVolume;
-        bins.set(symbol, prev);
-      }
-
-      const out = Array.from(bins.values())
-        .map((row) => ({
-          ...row,
-          averageVolume: row.trades > 0 ? Math.round((row.totalVolume / row.trades) * 100) / 100 : 0,
-        }))
-        .filter((row) => row.trades > 0)
+      const out = Object.entries(flow)
+        .map(([symbol, row]) => {
+          const callVol = Number((row as any)?.callVol ?? 0);
+          const putVol = Number((row as any)?.putVol ?? 0);
+          const totalVolume = (Number.isFinite(callVol) ? callVol : 0) + (Number.isFinite(putVol) ? putVol : 0);
+          return {
+            symbol,
+            callVolume: Number.isFinite(callVol) ? callVol : 0,
+            putVolume: Number.isFinite(putVol) ? putVol : 0,
+            totalVolume,
+          };
+        })
+        .filter((row) => row.totalVolume > 0)
         .sort((a, b) => b.totalVolume - a.totalVolume);
 
       res.json(out);
-    } catch {
+    } catch (err) {
+      console.error("Volume distribution error:", err);
       res.status(500).json({ message: "Failed to compute volume distribution" });
     }
   });
