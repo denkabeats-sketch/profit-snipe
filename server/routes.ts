@@ -3651,6 +3651,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`).catch((e) => {
     console.warn("Could not ensure option_trades.filter_hits column:", String(e));
   });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS bid_price numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.bid_price column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS ask_price numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.ask_price column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS mark_price numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.mark_price column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS fill_price numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.fill_price column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS expected_price numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.expected_price column:", String(e));
+  });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS rank_score integer`).catch((e) => {
     console.warn("Could not ensure option_trades.rank_score column:", String(e));
   });
