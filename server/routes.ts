@@ -4096,7 +4096,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const state = String(req.query.state ?? "").trim();
     if (!code || !state) {
       return res.status(400).json({
-        error: "Missing Schwab code/state. Start login from /api/auth/schwab/login",
+        message: "Use /api/auth/schwab/login to begin authentication",
       });
     }
     const pending = pendingSchwabStates.get(state);
