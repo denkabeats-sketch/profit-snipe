@@ -19,5 +19,6 @@ export function useTrades(isPaused: boolean = false) {
     refetchInterval: isPaused ? false : POLLING_INTERVAL,
     staleTime: 400,
     refetchIntervalInBackground: false,
+    placeholderData: (prev) => prev,
   });
 }

@@ -2370,10 +2370,12 @@ type SidewaysSnapshot = {
 const sidewaysBySymbolCache = new Map<string, { snapshot: SidewaysSnapshot; expiresAt: number }>();
 
 async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Promise<FiveMinBarExt[]> {
+  const normalizedSymbol = String(symbol ?? "").trim().toUpperCase();
+  if (!normalizedSymbol) return [];
   const end = Date.now();
   const start = end - 24 * 60 * 60 * 1000;
   const params = new URLSearchParams({
-    symbol: symbol.toUpperCase(),
+    symbol: normalizedSymbol,
     periodType: "day",
     period: "1",
     frequencyType: "minute",
@@ -2427,11 +2429,21 @@ function calcApproxVwap(bars: FiveMinBarExt[]): number | null {
 }
 
 async function isSidewaysMarket(symbol: string): Promise<SidewaysSnapshot> {
-  const cached = sidewaysBySymbolCache.get(symbol);
+  const normalizedSymbol = String(symbol ?? "").trim().toUpperCase();
+  if (!normalizedSymbol) {
+    return {
+      marketCondition: "TRENDING",
+      rangePct: NaN,
+      vwapDistPct: NaN,
+      orbBreakPct: NaN,
+      checkedAt: Date.now(),
+    };
+  }
+  const cached = sidewaysBySymbolCache.get(normalizedSymbol);
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.snapshot;
 
-  const bars = await getRecentFiveMinuteBars(symbol, 60);
+  const bars = await getRecentFiveMinuteBars(normalizedSymbol, 60);
   if (bars.length < 6) {
     const fallback: SidewaysSnapshot = {
       marketCondition: "TRENDING",
@@ -2440,7 +2452,7 @@ async function isSidewaysMarket(symbol: string): Promise<SidewaysSnapshot> {
       orbBreakPct: NaN,
       checkedAt: now,
     };
-    sidewaysBySymbolCache.set(symbol, { snapshot: fallback, expiresAt: now + SIDEWAYS_CACHE_TTL_MS });
+    sidewaysBySymbolCache.set(normalizedSymbol, { snapshot: fallback, expiresAt: now + SIDEWAYS_CACHE_TTL_MS });
     return fallback;
   }
 
@@ -2455,8 +2467,8 @@ async function isSidewaysMarket(symbol: string): Promise<SidewaysSnapshot> {
   const vwap = calcApproxVwap(bars);
   const vwapDistPct = vwap && vwap > 0 ? Math.abs(lastClose - vwap) / vwap : Number.POSITIVE_INFINITY;
 
-  const orbHigh = lockedOrbHigh[symbol] ?? 0;
-  const orbLow = lockedOrbLow[symbol] ?? 0;
+  const orbHigh = lockedOrbHigh[normalizedSymbol] ?? 0;
+  const orbLow = lockedOrbLow[normalizedSymbol] ?? 0;
   let orbBreakPct = 0;
   if (orbHigh > 0 && orbLow > 0) {
     for (const b of bars) {
@@ -2478,7 +2490,7 @@ async function isSidewaysMarket(symbol: string): Promise<SidewaysSnapshot> {
     orbBreakPct,
     checkedAt: now,
   };
-  sidewaysBySymbolCache.set(symbol, { snapshot, expiresAt: now + SIDEWAYS_CACHE_TTL_MS });
+  sidewaysBySymbolCache.set(normalizedSymbol, { snapshot, expiresAt: now + SIDEWAYS_CACHE_TTL_MS });
   console.log(`MARKET_CONDITION ${JSON.stringify({ symbol, ...snapshot, at: new Date(now).toISOString() })}`);
   return snapshot;
 }
@@ -6224,6 +6236,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   /** Same as `ORB_ROUNDING_EPS` in storage `getFilterFlags` — without this, .toFixed(2) spot vs ORB can tie and alerts disappear from GET /api/trades while rows exist in DB. */
   const DISPLAY_ORB_EPS = 0.0005;
   const ALERTS_VISIBLE_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
+  let lastDashboardTelemetryAt = 0;
   const serveTradesList = async (req: any, res: any) => {
     try {
       console.log("=== FETCHING TRADES START ===");
@@ -6276,18 +6289,12 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         logMemoryStats();
       }
       
-      console.log("Filtering unique trades...");
-      const seen: Record<string, boolean> = {};
-      const unique = trades.filter((t) => {
-        const key = `${t.symbol}|${t.expirationDate}|${t.strikePrice}`;
-        if (seen[key]) return false;
-        seen[key] = true;
-        return true;
-      });
-      console.log("Unique trades count:", unique.length);
-      
-      const out = unique.slice(offset, offset + pageSize);
+      const out = trades.slice(offset, offset + pageSize);
       console.log("Final output trades count:", out.length);
+      if (Date.now() - lastDashboardTelemetryAt > 30_000) {
+        lastDashboardTelemetryAt = Date.now();
+        console.warn(`DASHBOARD_FEED trades_count=${out.length} db_count=${trades.length} page=${page} page_size=${pageSize}`);
+      }
       
       tradesListCache.set(cacheKey, { value: out, expiresAt: Date.now() + 10_000 });
       console.log("=== FETCHING TRADES SUCCESS ===");
@@ -6332,6 +6339,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         .filter((row) => row.totalVolume > 0)
         .sort((a, b) => b.totalVolume - a.totalVolume);
 
+      if (Date.now() - lastDashboardTelemetryAt > 30_000) {
+        lastDashboardTelemetryAt = Date.now();
+        const jsonSize = Buffer.byteLength(JSON.stringify(out), "utf8");
+        console.warn(`DASHBOARD_FEED volume_rows=${out.length} payload_bytes=${jsonSize}`);
+      }
       res.json(out);
     } catch (err) {
       console.error("Volume distribution error:", err);

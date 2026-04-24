@@ -40,24 +40,8 @@ function formatLargeNotional(notional: number): string {
 export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableProps) {
   const { watchlist, addToWatchlist, removeFromWatchlist } = useWatchlist();
   const { visibleTrades, hiddenCount } = useMemo(() => {
-    const qualified = (t: (typeof trades)[0]) => {
-      const gamma = Number(t.gamma);
-      const volume = Number(t.volume);
-      const oi = Number(t.openInterest);
-      const premium = Number(t.premium);
-      const stockPrice = Number(t.stockPrice);
-      const orbHigh = Number(t.openingHigh);
-      const orbLow = Number(t.openingLow);
-      const isCall = t.optionType.toUpperCase() === "CALL";
-      const cOrb = stockPrice > 0 && orbHigh > 0 && orbLow > 0 && (isCall ? stockPrice > orbHigh : stockPrice < orbLow);
-      const cGamma = gamma >= COND_GAMMA_MIN;
-      const cVolOI = oi > 0 && volume / oi >= 0.8;
-      const cNotional = volume * premium * 100 >= 75_000;
-      const cBlock = volume >= 150;
-      return [cOrb, cGamma, cVolOI, cNotional, cBlock].filter(Boolean).length >= 3;
-    };
     const sorted = [...trades].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-    let filtered = sorted.filter(qualified);
+    let filtered = sorted;
     if (filterType !== "ALL") {
       filtered = filterType === "WATCHLIST"
         ? filtered.filter(t => watchlist.some(w => w.symbol === t.symbol))
@@ -137,7 +121,6 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                         premium,
                       });
                 const allFive     = totalHits === 5;
-                if (totalHits < 3) return null;
 
                 const BADGES = [
                   { key: "ORB",  pass: cOrb,      color: "text-orange-400 border-orange-400/40 bg-orange-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },

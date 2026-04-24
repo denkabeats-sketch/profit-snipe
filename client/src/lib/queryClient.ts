@@ -1,4 +1,5 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+const DEBUG_API = import.meta.env.DEV && import.meta.env.VITE_DEBUG_API === "1";
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
@@ -16,7 +17,7 @@ export async function apiRequest(
   const baseUrl = import.meta.env.PROD ? "https://profitsnipe.net" : "";
   const fullUrl = url.startsWith("http") ? url : `${baseUrl}${url}`;
   
-  console.log("API REQUEST:", method, fullUrl);
+  if (DEBUG_API) console.log("API REQUEST:", method, fullUrl);
   
   try {
     const res = await fetch(fullUrl, {
@@ -28,11 +29,11 @@ export async function apiRequest(
       signal: AbortSignal.timeout(10000), // 10 second timeout
     });
     
-    console.log("API RESPONSE:", res.status, res.statusText);
+    if (DEBUG_API) console.log("API RESPONSE:", res.status, res.statusText);
     await throwIfResNotOk(res);
     return res;
   } catch (err) {
-    console.error("API ERROR:", err);
+    if (DEBUG_API) console.error("API ERROR:", err);
     throw err;
   }
 }
@@ -48,7 +49,7 @@ export const getQueryFn: <T>(options: {
     const url = queryKey.join("/") as string;
     const fullUrl = url.startsWith("http") ? url : `${baseUrl}${url}`;
     
-    console.log("QUERY REQUEST:", fullUrl);
+    if (DEBUG_API) console.log("QUERY REQUEST:", fullUrl);
     
     try {
       const res = await fetch(fullUrl, {
@@ -56,7 +57,7 @@ export const getQueryFn: <T>(options: {
         signal: AbortSignal.timeout(10000), // 10 second timeout
       });
 
-      console.log("QUERY RESPONSE:", res.status, res.statusText);
+      if (DEBUG_API) console.log("QUERY RESPONSE:", res.status, res.statusText);
       
       if (unauthorizedBehavior === "returnNull" && res.status === 401) {
         return null;
@@ -65,7 +66,7 @@ export const getQueryFn: <T>(options: {
       await throwIfResNotOk(res);
       return await res.json();
     } catch (err) {
-      console.error("QUERY ERROR:", err);
+      if (DEBUG_API) console.error("QUERY ERROR:", err);
       throw err;
     }
   };

@@ -97,6 +97,12 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     staleTime: 0,
   });
 
+  const { data: volumeDistribution = [] } = useQuery<Array<{ symbol: string; callVolume: number; putVolume: number; totalVolume: number }>>({
+    queryKey: ["/api/volume-distribution"],
+    refetchInterval: 20_000,
+    staleTime: 0,
+  });
+
   // Real 30-day OHLC from Polygon (fetched when dialog opens)
   const { data: ohlcBars } = useQuery<any[]>({
     queryKey: ["/api/ohlc", highlightedTrade?.symbol],
@@ -239,6 +245,22 @@ export function VolumeChart({ trades }: VolumeChartProps) {
   });
 
   const chartData = useMemo(() => {
+    if (volumeDistribution.length > 0) {
+      return volumeDistribution
+        .map((r) => ({
+          symbol: r.symbol,
+          calls: Number(r.callVolume) || 0,
+          puts: Number(r.putVolume) || 0,
+          total: Number(r.totalVolume) || 0,
+          avgGamma: 0,
+          gammaCount: 1,
+          broken: true,
+        }))
+        .filter((r) => r.total > 0)
+        .sort((a, b) => b.total - a.total)
+        .slice(0, 8);
+    }
+
     const tradeMap: Record<string, { calls: number; puts: number }> = {};
     trades.forEach((t) => {
       if (!tradeMap[t.symbol]) tradeMap[t.symbol] = { calls: 0, puts: 0 };
@@ -247,7 +269,12 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       else tradeMap[t.symbol].puts += vol;
     });
 
-    const scored = orbStatus.map((o: any) => {
+    const sourceSymbols = orbStatus.length > 0
+      ? orbStatus.map((o: any) => o.symbol)
+      : Object.keys(optionsFlow);
+
+    const scored = sourceSymbols.map((symbol: string) => {
+      const o = orbStatus.find((entry: any) => entry.symbol === symbol) ?? { symbol, status: "INSIDE", distPct: 0 };
       const score = o.status !== "INSIDE"
         ? 10000 + o.distPct * 800
         : Math.max(500, 5000 - o.distPct * 900);
@@ -267,7 +294,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       }
 
       return {
-        symbol: o.symbol,
+        symbol,
         calls,
         puts,
         total: calls + puts,
@@ -278,9 +305,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     });
 
     return scored
+      .filter((row) => row.total > 0)
       .sort((a, b) => b.total - a.total)
       .slice(0, 8);
-  }, [orbStatus, trades, optionsFlow]);
+  }, [orbStatus, trades, optionsFlow, volumeDistribution]);
 
   const gammaTrendData = useMemo(() => {
     if (!highlightedTrade) return [];
