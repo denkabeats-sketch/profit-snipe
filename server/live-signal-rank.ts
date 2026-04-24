@@ -13,7 +13,7 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
 
-const { optionTrades } = schema;
+const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: alert throttle + $10k capital gate + rank floor + zero alert failsafe (bump when shipping control-plane changes). */
 export const ALERT_SYSTEM_VERSION = "v2.3";
@@ -781,6 +781,14 @@ export function estimateLiveTradeCapitalUsd(trade: LiveTradeCapitalInput): numbe
 }
 
 export async function getDailyCapitalUsedUsd(db: Db, etDate: string): Promise<number> {
+  return getDailyAllocatedCapitalUsedUsd(db, etDate);
+}
+
+function roundUsd(v: number): number {
+  return Math.round((Number.isFinite(v) ? v : 0) * 100) / 100;
+}
+
+async function getDailyAlertAllocatedUsd(db: Db, etDate: string): Promise<number> {
   const [row] = await db
     .select({
       s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
@@ -793,6 +801,31 @@ export async function getDailyCapitalUsedUsd(db: Db, etDate: string): Promise<nu
       ),
     );
   return Number(row?.s ?? 0);
+}
+
+async function getDailyOrderAllocatedUsd(db: Db, etDate: string): Promise<number> {
+  const [row] = await db
+    .select({
+      s: sql<number>`coalesce(sum(((${brokerPaperOrders.fillPrice})::numeric * (${brokerPaperOrders.quantity})::numeric * 100)), 0)::float`,
+    })
+    .from(brokerPaperOrders)
+    .where(
+      and(
+        sql`DATE(timezone('America/New_York', ${brokerPaperOrders.createdAt})) = ${etDate}`,
+        sql`upper(${brokerPaperOrders.side}) = 'BUY'`,
+        sql`upper(${brokerPaperOrders.status}) in ('FILLED','OPEN','SUBMITTED','PARTIAL_FILLED','PENDING')`,
+      ),
+    );
+  return Number(row?.s ?? 0);
+}
+
+export async function getDailyAllocatedCapitalUsedUsd(db: Db, etDate: string): Promise<number> {
+  const [alertsAllocated, ordersAllocated] = await Promise.all([
+    getDailyAlertAllocatedUsd(db, etDate),
+    getDailyOrderAllocatedUsd(db, etDate),
+  ]);
+  // Avoid double counting alert rows + linked paper fills while still honoring order ledger usage.
+  return roundUsd(Math.max(alertsAllocated, ordersAllocated));
 }
 
 export type CapitalGateResult = {
@@ -825,12 +858,62 @@ export function logAlertControlDecision(entry: {
   decision: "SENT" | "BLOCKED";
   reason?: AlertControlLogReason | string;
 }): void {
+  const dailyBudget = getDailyCapitalLimitUsd();
+  const alreadyAllocated = roundUsd(entry.dailyCapitalUsed);
+  const remainingBuyingPower = roundUsd(Math.max(0, dailyBudget - alreadyAllocated));
+  const projectedAfter = roundUsd(Math.max(0, dailyBudget - (alreadyAllocated + Math.max(0, entry.tradeCost))));
   console.log(
     `ALERT_CONTROL ${JSON.stringify({
       ...entry,
+      dailyBudgetUsd: dailyBudget,
+      alreadyAllocatedUsd: alreadyAllocated,
+      remainingBuyingPowerUsd: remainingBuyingPower,
+      projectedRemainingAfterThisTradeUsd: projectedAfter,
       at: new Date().toISOString(),
     })}`,
   );
+}
+
+const pendingCapitalReservationsUsd = new Map<string, number>();
+
+function getPendingCapitalReservationUsd(etDate: string): number {
+  return roundUsd(pendingCapitalReservationsUsd.get(etDate) ?? 0);
+}
+
+export async function reserveDailyCapitalForEmit(
+  db: Db,
+  etDate: string,
+  tradeCostUsd: number,
+): Promise<
+  | { ok: true; dailyBudgetUsd: number; alreadyAllocatedUsd: number; pendingReservedUsd: number; remainingBuyingPowerUsd: number }
+  | { ok: false; reason: "capital_limit" | "invalid_cost"; dailyBudgetUsd: number; alreadyAllocatedUsd: number; pendingReservedUsd: number; remainingBuyingPowerUsd: number }
+> {
+  const dailyBudgetUsd = getDailyCapitalLimitUsd();
+  const cost = roundUsd(tradeCostUsd);
+  const alreadyAllocatedUsd = await getDailyAllocatedCapitalUsedUsd(db, etDate);
+  const pendingReservedUsd = getPendingCapitalReservationUsd(etDate);
+  const remainingBuyingPowerUsd = roundUsd(Math.max(0, dailyBudgetUsd - alreadyAllocatedUsd - pendingReservedUsd));
+  if (!Number.isFinite(cost) || cost <= 0) {
+    return { ok: false, reason: "invalid_cost", dailyBudgetUsd, alreadyAllocatedUsd, pendingReservedUsd, remainingBuyingPowerUsd };
+  }
+  if (cost > remainingBuyingPowerUsd) {
+    return { ok: false, reason: "capital_limit", dailyBudgetUsd, alreadyAllocatedUsd, pendingReservedUsd, remainingBuyingPowerUsd };
+  }
+  pendingCapitalReservationsUsd.set(etDate, roundUsd(pendingReservedUsd + cost));
+  return {
+    ok: true,
+    dailyBudgetUsd,
+    alreadyAllocatedUsd,
+    pendingReservedUsd: roundUsd(pendingReservedUsd + cost),
+    remainingBuyingPowerUsd: roundUsd(Math.max(0, dailyBudgetUsd - alreadyAllocatedUsd - pendingReservedUsd - cost)),
+  };
+}
+
+export function releaseDailyCapitalReservation(etDate: string, tradeCostUsd: number): void {
+  const current = getPendingCapitalReservationUsd(etDate);
+  const next = roundUsd(Math.max(0, current - roundUsd(tradeCostUsd)));
+  if (next <= 0) pendingCapitalReservationsUsd.delete(etDate);
+  else pendingCapitalReservationsUsd.set(etDate, next);
 }
 
 export function getDailyCapitalLimitUsd(): number {

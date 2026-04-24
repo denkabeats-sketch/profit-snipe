@@ -16,6 +16,8 @@ import {
   estimateLiveTradeCapitalUsd,
   countRankedAlertsEtDate,
   getDailyCapitalUsedUsd,
+  reserveDailyCapitalForEmit,
+  releaseDailyCapitalReservation,
   logAlertControlDecision,
   getDailyCapitalLimitUsd,
   logScannerHealthSnapshot,
@@ -5189,7 +5191,26 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         scannerDiagnostics.rank.lastCapitalReason = null;
         scannerDiagnostics.rank.lastBlockReason = null;
 
-        await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5);
+        const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
+        if (!reservation.ok) {
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: ev.tradeCost,
+            dailyCapitalUsed: reservation.alreadyAllocatedUsd + reservation.pendingReservedUsd,
+            alertsSentToday: ev.alertsSentToday,
+            decision: "BLOCKED",
+            reason: "capital_limit",
+          });
+          scannerDiagnostics.lastOutcome = "capital_blocked";
+          return;
+        }
+        try {
+          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5);
+        } finally {
+          releaseDailyCapitalReservation(etNow, ev.tradeCost);
+        }
         return;
       }
 
@@ -5260,7 +5281,26 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         return;
       }
 
-      await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5);
+      const reservation = await reserveDailyCapitalForEmit(db, etNow, selected.capital.cost);
+      if (!reservation.ok) {
+        logAlertControlDecision({
+          symbol: selected.trade.symbol,
+          score: selected.score,
+          label: selected.label,
+          tradeCost: selected.capital.cost,
+          dailyCapitalUsed: reservation.alreadyAllocatedUsd + reservation.pendingReservedUsd,
+          alertsSentToday: tctx.sentToday,
+          decision: "BLOCKED",
+          reason: "capital_limit",
+        });
+        scannerDiagnostics.lastOutcome = "capital_blocked";
+        return;
+      }
+      try {
+        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5);
+      } finally {
+        releaseDailyCapitalReservation(etNow, selected.capital.cost);
+      }
       recordHourlyRankEmit(Date.now());
     } catch (err) {
       console.error("Error inserting qualified trade:", err);

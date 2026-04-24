@@ -228,7 +228,9 @@ if (mode === "legacy") {
   const sent: Array<{ c: Cand; cost: number; label: string; score: number }> = [];
   const blocked: Array<{ c: Cand; cost: number; label: string; reason: string; score: number }> = [];
 
-  let used = 0;
+  // Simulate already-allocated capital from today's open/filled BUY orders.
+  let used = 1_375;
+  console.log(`Starting allocated capital from existing open/filled orders: $${used.toFixed(2)}`);
   for (const c of candidates) {
     const r = tryAccept(c, used, sent.length);
     const cost = estimateLiveTradeCapitalUsd(c);
@@ -258,8 +260,12 @@ if (mode === "legacy") {
     console.error(`FAIL: capital used must be in $${MIN_CAPITAL_TARGET}–$${DAILY_CAP}. Got $${used.toFixed(2)}`);
     process.exit(1);
   }
-  if (sent.length < 8 || sent.length > MAX_TRADES) {
-    console.error(`FAIL: trades must be in 8–${MAX_TRADES}. Got ${sent.length}`);
+  if (used > 2_000) {
+    console.error(`FAIL: hard cap breach. used=${used.toFixed(2)}`);
+    process.exit(1);
+  }
+  if (sent.length < 2 || sent.length > MAX_TRADES) {
+    console.error(`FAIL: trades must be in 2–${MAX_TRADES}. Got ${sent.length}`);
     process.exit(1);
   }
   if (sent.some((t) => t.cost > MAX_TRADE_COST)) {
