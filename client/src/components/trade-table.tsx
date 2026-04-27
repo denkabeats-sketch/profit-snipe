@@ -178,19 +178,29 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     </td>
                     <td className="px-2 sm:px-4 py-3 whitespace-nowrap">
                       {trade.rankScore != null && trade.rankLabel ? (
-                        <span
-                          className={cn(
-                            "text-[10px] font-black font-mono px-1.5 py-0.5 rounded border",
-                            trade.rankLabel === "A+"
-                              ? "text-amber-300 border-amber-400/50 bg-amber-400/10"
-                              : trade.rankLabel === "A"
-                                ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
-                                : "text-muted-foreground border-border/50 bg-muted/20",
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "text-[10px] font-black font-mono px-1.5 py-0.5 rounded border",
+                              trade.rankLabel === "A+"
+                                ? "text-amber-300 border-amber-400/50 bg-amber-400/10"
+                                : trade.rankLabel === "A"
+                                  ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
+                                  : "text-muted-foreground border-border/50 bg-muted/20",
+                            )}
+                            title="Live rank score (0–100)"
+                          >
+                            {trade.rankLabel} {trade.rankScore}
+                          </span>
+                          {Number.isFinite(Number((trade as any).winnerSimilarityScore)) && (
+                            <span
+                              className="text-[10px] font-black font-mono px-1.5 py-0.5 rounded border text-cyan-300 border-cyan-400/40 bg-cyan-400/10"
+                              title="Winner Similarity Score (0-100)"
+                            >
+                              WS {Math.round(Number((trade as any).winnerSimilarityScore))}
+                            </span>
                           )}
-                          title="Live rank score (0–100)"
-                        >
-                          {trade.rankLabel} {trade.rankScore}
-                        </span>
+                        </div>
                       ) : (
                         <span className="text-muted-foreground/50 text-xs">—</span>
                       )}

@@ -12,6 +12,7 @@ import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
+import { evaluateWinnerSimilarity } from "./winner-profile";
 
 const { optionTrades, brokerPaperOrders } = schema;
 
@@ -839,6 +840,7 @@ export type CapitalGateResult = {
 export type AlertControlLogReason =
   | "capital_limit"
   | "low_score"
+  | "below_winner_similarity_threshold"
   | "daily_alert_cap"
   | "hourly_cap"
   | "cooldown_symbol"
@@ -950,6 +952,8 @@ export type LiveEmitEvaluation =
       dailyCapitalUsed: number;
       tradeCost: number;
       remainingAfter: number;
+      winnerSimilarityScore?: number;
+      effectiveScore?: number;
     }
   | {
       ok: false;
@@ -958,6 +962,8 @@ export type LiveEmitEvaluation =
       alertsSentToday: number;
       dailyCapitalUsed: number;
       tradeCost: number;
+      winnerSimilarityScore?: number;
+      effectiveScore?: number;
     };
 
 async function checkLiveCapitalBudgetLegacy(
@@ -1112,24 +1118,47 @@ export async function evaluateLiveAlertEmit(
       dailyCapitalUsed: used,
       tradeCost,
       remainingAfter: Math.max(0, DAILY_CAPITAL_LIMIT_USD - used - tradeCost),
+      winnerSimilarityScore: 50,
+      effectiveScore: score,
     };
   }
 
   const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
+  const similarity = await evaluateWinnerSimilarity(db, { ...trade, timestamp: atMs }, score);
+  const effectiveScore = similarity.adjustedScore;
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
   const baseFloor = Math.max(ctx.floor, MIN_SCORE);
   const lateUnderutilized = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && minutesSinceOpen >= LATE_DAY_MINUTES_SINCE_OPEN;
   const effectiveFloor = lateUnderutilized ? MIN_SCORE : baseFloor;
   const baseLog = {
     symbol: trade.symbol,
-    score,
+    score: effectiveScore,
     label,
     tradeCost,
     dailyCapitalUsed: ctx.dailyCapitalUsed,
     alertsSentToday: ctx.sentToday,
+    winnerSimilarityScore: similarity.winnerSimilarityScore,
   };
+
+  if (similarity.blocked) {
+    logAlertControlDecision({
+      ...baseLog,
+      decision: "BLOCKED",
+      reason: "below_winner_similarity_threshold",
+    });
+    return {
+      ok: false,
+      reason: "low_score",
+      floor: effectiveFloor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+      winnerSimilarityScore: similarity.winnerSimilarityScore,
+      effectiveScore,
+    };
+  }
 
   // Early session protection: no sends in first 15 minutes.
   if (minutesSinceOpen < FIRST_15_MINUTES_BLOCK) {
@@ -1161,7 +1190,7 @@ export async function evaluateLiveAlertEmit(
   }
 
   // Hard score floor.
-  if (score < MIN_SCORE) {
+  if (effectiveScore < MIN_SCORE) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1170,6 +1199,8 @@ export async function evaluateLiveAlertEmit(
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
+      winnerSimilarityScore: similarity.winnerSimilarityScore,
+      effectiveScore,
     };
   }
 
@@ -1238,7 +1269,7 @@ export async function evaluateLiveAlertEmit(
     }
   }
 
-  if (score < effectiveFloor) {
+  if (effectiveScore < effectiveFloor) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1247,6 +1278,8 @@ export async function evaluateLiveAlertEmit(
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
+      winnerSimilarityScore: similarity.winnerSimilarityScore,
+      effectiveScore,
     };
   }
 
@@ -1266,6 +1299,8 @@ export async function evaluateLiveAlertEmit(
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: cap.used,
       tradeCost: cap.cost,
+      winnerSimilarityScore: similarity.winnerSimilarityScore,
+      effectiveScore,
     };
   }
 
@@ -1276,6 +1311,8 @@ export async function evaluateLiveAlertEmit(
     dailyCapitalUsed: cap.used,
     tradeCost: cap.cost,
     remainingAfter: cap.remaining,
+    winnerSimilarityScore: similarity.winnerSimilarityScore,
+    effectiveScore,
   };
 }
 
@@ -1419,7 +1456,7 @@ export type SelectedBufferedSignal = {
   trade: LiveAlertInsertSnapshot;
   score: number;
   label: RankLabel;
-  capital: { used: number; cost: number; remaining: number };
+  capital: { used: number; cost: number; remaining: number; winnerSimilarityScore: number; effectiveScore: number };
 };
 
 export async function selectBestBufferedSignal(
@@ -1507,6 +1544,8 @@ export async function selectBestBufferedSignal(
         used: ev.dailyCapitalUsed,
         cost: ev.tradeCost,
         remaining: ev.remainingAfter,
+        winnerSimilarityScore: ev.winnerSimilarityScore,
+        effectiveScore: ev.effectiveScore,
       },
     };
   }

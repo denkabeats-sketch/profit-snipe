@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useState, useEffect, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTrades } from "@/hooks/use-trades";
 import { useWatchlist } from "@/hooks/use-watchlist";
 import { DashboardStats } from "@/components/dashboard-stats";
@@ -9,6 +9,7 @@ import { Button } from "@/components/ui-elements";
 import { Link } from "wouter";
 import { Radar, Play, Pause, ListFilter, Zap, BookOpen, Star, StarOff, MoonStar, BarChart2, TrendingUp, TrendingDown, Minus } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
+import { apiRequest, queryClient } from "@/lib/queryClient";
 
 const TradeJournal = lazy(async () => import("@/components/trade-journal").then((m) => ({ default: m.TradeJournal })));
 const BacktestReport = lazy(async () => import("@/components/backtest-report").then((m) => ({ default: m.BacktestReport })));
@@ -68,6 +69,25 @@ export function Dashboard() {
     queryKey: ["/api/prices"],
     refetchInterval: marketStatus?.open === true ? 5_000 : marketStatus?.open === false ? 120_000 : 10_000,
     staleTime: marketStatus?.open === true ? 0 : 120_000,
+  });
+  const { data: winnerProfileSummary } = useQuery<{
+    enabled: boolean;
+    threshold: number;
+    winnerCount: number;
+    loserCount: number;
+  }>({
+    queryKey: ["/api/winner-profile/summary"],
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+  });
+  const toggleWinnerProfile = useMutation({
+    mutationFn: async (enabled: boolean) => {
+      const res = await apiRequest("POST", "/api/winner-profile/toggle", { enabled });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/winner-profile/summary"] });
+    },
   });
 
   const { data: trades = [], isLoading, isError, error } = useTrades(isPaused);
@@ -141,6 +161,27 @@ export function Dashboard() {
             {regimeBadge.icon}
             {regimeBadge.label}
           </div>
+
+          {winnerProfileSummary?.enabled && (
+            <div
+              data-testid="badge-winner-similarity"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-bold tracking-wide bg-cyan-500/10 border-cyan-500/30 text-cyan-300"
+              title={`Winner/Loser samples: ${winnerProfileSummary.winnerCount}/${winnerProfileSummary.loserCount}`}
+            >
+              WS ≥ {winnerProfileSummary.threshold}
+            </div>
+          )}
+          {isAdmin && (
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="button-toggle-winner-profile"
+              onClick={() => toggleWinnerProfile.mutate(!(winnerProfileSummary?.enabled ?? true))}
+              className="gap-2 shrink-0"
+            >
+              {winnerProfileSummary?.enabled ? "Disable" : "Enable"} Winner Filter
+            </Button>
+          )}
 
           
           {/* Market status + time + countdown */}
