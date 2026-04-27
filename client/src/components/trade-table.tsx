@@ -12,7 +12,7 @@ import {
 } from "@shared/scanner-filters";
 import { Zap, Star, StarOff, Lock } from "lucide-react";
 import { useWatchlist } from "@/hooks/use-watchlist";
-import { formatPriceDisplay, getBestDisplayPrice, hasCompletePricingData } from "@/lib/pricing-utils";
+import { getBestDisplayPrice } from "@/lib/pricing-utils";
 
 interface TradeTableProps {
   trades: OptionTradesListResponse;
@@ -178,29 +178,19 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     </td>
                     <td className="px-2 sm:px-4 py-3 whitespace-nowrap">
                       {trade.rankScore != null && trade.rankLabel ? (
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={cn(
-                              "text-[10px] font-black font-mono px-1.5 py-0.5 rounded border",
-                              trade.rankLabel === "A+"
-                                ? "text-amber-300 border-amber-400/50 bg-amber-400/10"
-                                : trade.rankLabel === "A"
-                                  ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
-                                  : "text-muted-foreground border-border/50 bg-muted/20",
-                            )}
-                            title="Live rank score (0–100)"
-                          >
-                            {trade.rankLabel} {trade.rankScore}
-                          </span>
-                          {Number.isFinite(Number((trade as any).winnerSimilarityScore)) && (
-                            <span
-                              className="text-[10px] font-black font-mono px-1.5 py-0.5 rounded border text-cyan-300 border-cyan-400/40 bg-cyan-400/10"
-                              title="Winner Similarity Score (0-100)"
-                            >
-                              WS {Math.round(Number((trade as any).winnerSimilarityScore))}
-                            </span>
+                        <span
+                          className={cn(
+                            "text-[10px] font-black font-mono px-1.5 py-0.5 rounded border",
+                            trade.rankLabel === "A+"
+                              ? "text-amber-300 border-amber-400/50 bg-amber-400/10"
+                              : trade.rankLabel === "A"
+                                ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
+                                : "text-muted-foreground border-border/50 bg-muted/20",
                           )}
-                        </div>
+                          title="Live rank score (0–100)"
+                        >
+                          {trade.rankLabel} {trade.rankScore}
+                        </span>
                       ) : (
                         <span className="text-muted-foreground/50 text-xs">—</span>
                       )}
@@ -244,21 +234,8 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     </td>
                     <td className="px-2 sm:px-4 py-3 text-right font-mono">
                       <div className="flex flex-col items-end gap-1">
-                        <div className="flex items-center gap-1">
-                          <span className="text-[10px] text-muted-foreground uppercase tracking-wider">Premium</span>
-                          <span>
-                            ${getBestDisplayPrice({
-                              premium,
-                              bidPrice: trade.bidPrice ? Number(trade.bidPrice) : null,
-                              askPrice: trade.askPrice ? Number(trade.askPrice) : null,
-                              markPrice: trade.markPrice ? Number(trade.markPrice) : null,
-                              fillPrice: trade.fillPrice ? Number(trade.fillPrice) : null,
-                              expectedPrice: trade.expectedPrice ? Number(trade.expectedPrice) : null,
-                              tradeType: trade.tradeType as "BUY" | "SELL"
-                            }).toFixed(2)}
-                          </span>
-                        </div>
-                        {!hasCompletePricingData({
+                        <div>
+                          ${getBestDisplayPrice({
                           premium,
                           bidPrice: trade.bidPrice ? Number(trade.bidPrice) : null,
                           askPrice: trade.askPrice ? Number(trade.askPrice) : null,
@@ -266,11 +243,8 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                           fillPrice: trade.fillPrice ? Number(trade.fillPrice) : null,
                           expectedPrice: trade.expectedPrice ? Number(trade.expectedPrice) : null,
                           tradeType: trade.tradeType as "BUY" | "SELL"
-                        }) && (
-                          <span className="text-[9px] text-muted-foreground italic">
-                            Est. price
-                          </span>
-                        )}
+                        }).toFixed(2)}
+                        </div>
                       </div>
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right font-mono", cNotional && "text-emerald-300 font-bold")}>
