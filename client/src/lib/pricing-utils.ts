@@ -1,5 +1,5 @@
 /**
- * Pricing utilities for displaying real Schwab data with proper debit/credit handling
+ * Pricing utilities for displaying user-friendly alert pricing.
  */
 
 export interface PricingData {
@@ -12,26 +12,24 @@ export interface PricingData {
   tradeType: "BUY" | "SELL";
 }
 
-export interface TradeType {
-  type: "DEBIT" | "CREDIT";
+export interface AlertPriceDisplay {
+  label: "Premium";
   displayPrice: number;
 }
 
+export function normalizeAlertPrice(value: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.abs(n);
+}
+
 /**
- * Determines if a trade is a debit or credit and returns proper display values
- * Debit = money paid (always positive display)
- * Credit = money received (always positive display)
+ * Unified alert pricing display: always show positive premium values to users.
  */
-export function getTradeType(pricing: PricingData): TradeType {
-  const displayPrice = Math.abs(Number(pricing.premium));
-  
-  // BUY trades are debits (paying money)
-  // SELL trades are credits (receiving money)
-  const type = pricing.tradeType === "BUY" ? "DEBIT" : "CREDIT";
-  
+export function getAlertPriceDisplay(pricing: PricingData): AlertPriceDisplay {
   return {
-    type,
-    displayPrice,
+    label: "Premium",
+    displayPrice: normalizeAlertPrice(pricing.premium),
   };
 }
 
@@ -41,30 +39,30 @@ export function getTradeType(pricing: PricingData): TradeType {
 export function getRealisticFillPrice(pricing: PricingData): number {
   // If we have actual fill data, use it
   if (pricing.fillPrice && Number.isFinite(pricing.fillPrice)) {
-    return Number(pricing.fillPrice);
+    return normalizeAlertPrice(Number(pricing.fillPrice));
   }
   
   // For BUY orders, use ask price (what we pay)
   if (pricing.tradeType === "BUY") {
     if (pricing.askPrice && Number.isFinite(pricing.askPrice)) {
-      return Number(pricing.askPrice);
+      return normalizeAlertPrice(Number(pricing.askPrice));
     }
   }
   
   // For SELL orders, use bid price (what we receive)
   if (pricing.tradeType === "SELL") {
     if (pricing.bidPrice && Number.isFinite(pricing.bidPrice)) {
-      return Number(pricing.bidPrice);
+      return normalizeAlertPrice(Number(pricing.bidPrice));
     }
   }
   
   // Fallback to mark price if available
   if (pricing.markPrice && Number.isFinite(pricing.markPrice)) {
-    return Number(pricing.markPrice);
+    return normalizeAlertPrice(Number(pricing.markPrice));
   }
   
   // Final fallback to premium (shouldn't happen with proper data)
-  return Math.abs(Number(pricing.premium));
+  return normalizeAlertPrice(Number(pricing.premium));
 }
 
 /**
@@ -93,15 +91,15 @@ export function calculateSlippage(pricing: PricingData): number | null {
 export function formatPriceDisplay(pricing: PricingData): {
   label: string;
   price: string;
-  type: "DEBIT" | "CREDIT";
+  type: "BUY" | "SELL";
 } {
-  const tradeType = getTradeType(pricing);
+  const alertPrice = getAlertPriceDisplay(pricing);
   const realisticPrice = getRealisticFillPrice(pricing);
   
   return {
-    label: tradeType.type,
+    label: alertPrice.label,
     price: `$${realisticPrice.toFixed(2)}`,
-    type: tradeType.type,
+    type: pricing.tradeType,
   };
 }
 
@@ -145,20 +143,20 @@ export function hasCompletePricingData(pricing: PricingData): boolean {
 export function getBestDisplayPrice(pricing: PricingData): number {
   // Priority: fillPrice > bid/ask based on tradeType > markPrice > premium
   if (pricing.fillPrice && Number.isFinite(pricing.fillPrice)) {
-    return Number(pricing.fillPrice);
+    return normalizeAlertPrice(Number(pricing.fillPrice));
   }
   
   if (pricing.tradeType === "BUY" && pricing.askPrice && Number.isFinite(pricing.askPrice)) {
-    return Number(pricing.askPrice);
+    return normalizeAlertPrice(Number(pricing.askPrice));
   }
   
   if (pricing.tradeType === "SELL" && pricing.bidPrice && Number.isFinite(pricing.bidPrice)) {
-    return Number(pricing.bidPrice);
+    return normalizeAlertPrice(Number(pricing.bidPrice));
   }
   
   if (pricing.markPrice && Number.isFinite(pricing.markPrice)) {
-    return Number(pricing.markPrice);
+    return normalizeAlertPrice(Number(pricing.markPrice));
   }
   
-  return Math.abs(Number(pricing.premium));
+  return normalizeAlertPrice(Number(pricing.premium));
 }

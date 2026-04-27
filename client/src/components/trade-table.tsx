@@ -245,14 +245,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     <td className="px-2 sm:px-4 py-3 text-right font-mono">
                       <div className="flex flex-col items-end gap-1">
                         <div className="flex items-center gap-1">
-                          <span className={cn(
-                            "text-xs font-bold px-1 py-0.5 rounded",
-                            trade.tradeType === "BUY" 
-                              ? "text-red-400 bg-red-400/10 border border-red-400/30" 
-                              : "text-green-400 bg-green-400/10 border border-green-400/30"
-                          )}>
-                            {trade.tradeType === "BUY" ? "DEBIT" : "CREDIT"}
-                          </span>
+                          <span className="text-[10px] text-muted-foreground uppercase tracking-wider">Premium</span>
                           <span>
                             ${getBestDisplayPrice({
                               premium,

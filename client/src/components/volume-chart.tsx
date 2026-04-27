@@ -710,14 +710,6 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             <div className="space-y-1">
               <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Premium</p>
               <div className="flex items-center gap-2">
-                <span className={cn(
-                  "text-xs font-bold px-1.5 py-0.5 rounded",
-                  highlightedTrade?.tradeType === "BUY" 
-                    ? "text-red-400 bg-red-400/10 border border-red-400/30" 
-                    : "text-green-400 bg-green-400/10 border border-green-400/30"
-                )}>
-                  {highlightedTrade?.tradeType === "BUY" ? "DEBIT" : "CREDIT"}
-                </span>
                 <p className="text-lg font-mono font-bold leading-none text-foreground">
                   ${highlightedTrade ? getBestDisplayPrice({
                     premium: Number(highlightedTrade.premium),
@@ -1102,7 +1094,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               const boughtLeg = hasRealData && optionsChain.creditBoughtLeg
                 ? midOf(optionsChain.creditBoughtLeg) ?? prem * 0.38
                 : prem * 0.38;
-              const netCredit = soldLeg - boughtLeg;
+              const netCredit = Math.abs(soldLeg - boughtLeg);
               const creditMaxProfit = netCredit * 100;
               const creditMaxLoss = (5 - netCredit) * 100;
 
@@ -1112,7 +1104,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               const debitSellLeg = hasRealData && optionsChain.debitSoldLeg
                 ? midOf(optionsChain.debitSoldLeg) ?? prem * 0.72 * 0.38
                 : prem * 0.72 * 0.38;
-              const netDebit = debitBuyLeg - debitSellLeg;
+              const netDebit = Math.abs(debitBuyLeg - debitSellLeg);
               const debitMaxRisk = netDebit * 100;
               const debitMaxProfit = (5 - netDebit) * 100;
               const priceLabel = hasRealData ? "Mid" : "Est";
@@ -1123,8 +1115,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               const creditExpiryDate = optionsChain?.creditExpiry;
 
               // Spread name labels
-              const creditName = isBullish ? 'Bull Put Credit Spread' : 'Bear Call Credit Spread';
-              const debitName  = isBullish ? 'Bull Call Debit Spread'  : 'Bear Put Debit Spread';
+              const creditName = isBullish ? 'Bull Put Spread' : 'Bear Call Spread';
+              const debitName  = isBullish ? 'Bull Call Spread'  : 'Bear Put Spread';
               const creditDir  = isBullish ? 'above' : 'below';
 
               return (
@@ -1170,10 +1162,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     </p>
                   </div>
 
-                  {/* ── Choice 2: Credit Spread ── */}
+                  {/* ── Choice 2: Spread Strategy ── */}
                   <div className="p-3 rounded-xl border-2 border-blue-500/20 bg-blue-500/5 flex flex-col gap-1.5 shadow-sm">
                     <div className="flex justify-between items-center border-b border-blue-500/10 pb-1.5">
-                      <span className="text-[11px] font-black text-blue-400 uppercase tracking-wider">Choice 2: Credit Spread</span>
+                      <span className="text-[11px] font-black text-blue-400 uppercase tracking-wider">Choice 2: Spread Strategy</span>
                       <div className="flex items-center gap-1.5">
                         {creditExpiryDate && (
                           <Badge className="bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] border-none font-mono">
@@ -1201,7 +1193,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       ) : (
                         <>
                           <div>
-                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Credit</p>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Price</p>
                             <p className="text-base font-mono font-bold text-emerald-400">${netCredit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${creditMaxProfit.toFixed(0)} max profit)</span></p>
                           </div>
                           <div>
@@ -1216,10 +1208,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     </p>
                   </div>
 
-                  {/* ── Choice 3: Debit Spread ── */}
+                  {/* ── Choice 3: Spread Strategy ── */}
                   <div className="p-3 rounded-xl border-2 border-purple-500/20 bg-purple-500/5 flex flex-col gap-1.5 shadow-sm">
                     <div className="flex justify-between items-center border-b border-purple-500/10 pb-1.5">
-                      <span className="text-[11px] font-black text-purple-400 uppercase tracking-wider">Choice 3: Debit Spread</span>
+                      <span className="text-[11px] font-black text-purple-400 uppercase tracking-wider">Choice 3: Spread Strategy</span>
                       <div className="flex items-center gap-1.5">
                         {debitExpiry && (
                           <Badge className="bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] border-none font-mono">
@@ -1247,7 +1239,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       ) : (
                         <>
                           <div>
-                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Debit</p>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Price</p>
                             <p className="text-base font-mono font-bold text-rose-400">${netDebit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${debitMaxRisk.toFixed(0)} max risk)</span></p>
                           </div>
                           <div>
@@ -1330,12 +1322,12 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-muted-foreground">Type:</span>
+                    <span className="text-muted-foreground">Order Side:</span>
                     <span className={cn(
                       "font-bold",
                       pricingDebug.tradeType === "BUY" ? "text-red-400" : "text-green-400"
                     )}>
-                      {pricingDebug.tradeType === "BUY" ? "DEBIT" : "CREDIT"}
+                      {pricingDebug.tradeType === "BUY" ? "BUY" : "SELL"}
                     </span>
                   </div>
                 </div>
