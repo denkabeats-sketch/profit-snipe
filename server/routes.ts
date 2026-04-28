@@ -76,8 +76,8 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-// Strict quality gate: only 5/5 conditions may pass to alert persistence.
-const MIN_FILTER_HITS_REQUIRED = 5;
+// Baseline quality gate: require at least 3/5 conditions (original intended behavior).
+const MIN_FILTER_HITS_REQUIRED = 3;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let tradesListCache = new Map<string, TimedCache<any[]>>();
@@ -6513,7 +6513,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       const expiration = todayET(); // yyyy-mm-dd
       const strike = "100.00";
       const optionType: "CALL" | "PUT" = "CALL";
-      const entryPremium = "1.23";
+      const entryPremium = "3.50";
 
       const inserted = await storage.insertTrade({
         // minimal InsertOptionTrade shape
@@ -6521,8 +6521,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         strikePrice: strike,
         expirationDate: expiration,
         optionType,
-        volume: 1,
-        openInterest: 1,
+        volume: 300,
+        openInterest: 100,
         impliedVolatility: "0.30",
         gamma: "0.0100",
         premium: entryPremium,
