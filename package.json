@@ -9,7 +9,6 @@
     "start": "cross-env NODE_ENV=production node dist/index.cjs",
     "check": "tsc",
     "validate:alert-control": "tsx script/validate-alert-control-day.ts",
-    "validate:winner-profile": "tsx script/winner-profile-backtest.ts",
     "validate:stability": "tsx script/validate-system-stability.ts",
     "loadtest:runtime": "tsx script/load-test-runtime.ts",
     "verify:tracker": "node script/verify-tracker-pricing.mjs",

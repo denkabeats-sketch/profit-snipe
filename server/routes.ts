@@ -50,7 +50,6 @@ import {
 } from "@shared/backtest-performance";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
 import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-options-book-snapshot";
-import { getWinnerProfileSummary, setWinnerProfileEnabled } from "./winner-profile";
 
 // Live alert symbol universe — mirrors historical-backtest.ts exactly.
 // Per-symbol direction filters and parameter tuning are in historical-backtest.ts.
@@ -4955,9 +4954,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       rankLabel,
       alertMode: alertLabel, // Add alert mode labeling
     });
-    if (Number.isFinite(Number(trade?.winnerSimilarityScore))) {
-      winnerSimilarityByAlertId.set(inserted.id, Number(trade.winnerSimilarityScore));
-    }
     invalidateTradeCaches();
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -5211,7 +5207,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           return;
         }
         try {
-          (trade as any).winnerSimilarityScore = ev.winnerSimilarityScore;
           await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
@@ -5302,7 +5297,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         return;
       }
       try {
-        (selected.trade as any).winnerSimilarityScore = selected.capital.winnerSimilarityScore;
         await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5);
       } finally {
         releaseDailyCapitalReservation(etNow, selected.capital.cost);
@@ -6283,7 +6277,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   const DISPLAY_ORB_EPS = 0.0005;
   const ALERTS_VISIBLE_LIMITS = { starter: 3, pro: 10, premium: 999 } as const;
   let lastDashboardTelemetryAt = 0;
-  const winnerSimilarityByAlertId = new Map<number, number>();
   const serveTradesList = async (req: any, res: any) => {
     try {
       console.log("=== FETCHING TRADES START ===");
@@ -6336,10 +6329,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         logMemoryStats();
       }
       
-      const out = trades.slice(offset, offset + pageSize).map((t: any) => ({
-        ...t,
-        winnerSimilarityScore: winnerSimilarityByAlertId.get(Number(t.id)) ?? null,
-      }));
+      const out = trades.slice(offset, offset + pageSize);
       console.log("Final output trades count:", out.length);
       if (Date.now() - lastDashboardTelemetryAt > 30_000) {
         lastDashboardTelemetryAt = Date.now();
@@ -6716,27 +6706,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         message: (err as Error).message,
         timestamp: new Date().toISOString()
       });
-    }
-  });
-
-  app.get("/api/winner-profile/summary", async (_req, res) => {
-    try {
-      const summary = await getWinnerProfileSummary(db);
-      res.json(summary);
-    } catch (err) {
-      console.error("Winner profile summary error:", err);
-      res.status(500).json({ message: "Failed to get winner profile summary" });
-    }
-  });
-
-  app.post("/api/winner-profile/toggle", async (req, res) => {
-    try {
-      const enabled = !!req.body?.enabled;
-      setWinnerProfileEnabled(enabled);
-      const summary = await getWinnerProfileSummary(db);
-      res.json({ ok: true, ...summary });
-    } catch (err) {
-      res.status(500).json({ message: "Failed to update winner profile toggle" });
     }
   });
 
