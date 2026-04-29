@@ -3374,9 +3374,23 @@ function simulateIntradayExit(
 // ---------------------------------------------------------------------------
 // Backfill today's alerts — replay 5-min bars and insert all qualifying breakouts
 // ---------------------------------------------------------------------------
-async function fetchTodayFiveMinBars(symbol: string): Promise<Array<{ t: number; o: number; h: number; l: number; c: number }>> {
-  const end = Date.now();
-  const start = end - 24 * 60 * 60 * 1000;
+function etSessionWindowMs(etDate: string): { start: number; end: number } {
+  const m = String(etDate ?? "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) {
+    const end = Date.now();
+    return { start: end - 24 * 60 * 60 * 1000, end };
+  }
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  // 9:30–16:00 ET as UTC (DST-aware enough for current deployment windows).
+  const start = Date.UTC(y, mo - 1, d, 13, 30, 0, 0);
+  const end = Date.UTC(y, mo - 1, d, 20, 0, 0, 0);
+  return { start, end };
+}
+
+async function fetchTodayFiveMinBars(symbol: string, etDate: string): Promise<Array<{ t: number; o: number; h: number; l: number; c: number }>> {
+  const { start, end } = etSessionWindowMs(etDate);
   const params = new URLSearchParams({
     symbol: symbol.toUpperCase(),
     periodType: "day",
@@ -3401,21 +3415,44 @@ async function fetchTodayFiveMinBars(symbol: string): Promise<Array<{ t: number;
     .filter((b) => Number.isFinite(b.t) && Number.isFinite(b.o) && Number.isFinite(b.h) && Number.isFinite(b.l) && Number.isFinite(b.c));
 }
 
-async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: string[] }> {
+type BackfillResult = {
+  inserted: number;
+  errors: string[];
+  insertedByDate: Record<string, number>;
+  skippedByCapitalCap: number;
+};
+
+async function getBackfillAllocatedByDate(etDate: string): Promise<number> {
+  const [row] = await db
+    .select({
+      s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
+    })
+    .from(optionTrades)
+    .where(sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`);
+  return Number(row?.s ?? 0);
+}
+
+async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResult> {
   const errors: string[] = [];
   const inserted: Array<{ symbol: string; optionType: string; barTime: number }> = [];
+  const insertedByDate: Record<string, number> = {};
+  let skippedByCapitalCap = 0;
+  const dailyCapitalUsed = new Map<string, number>();
+
+  const etDate = targetEtDate && /^\d{4}-\d{2}-\d{2}$/.test(targetEtDate) ? targetEtDate : getOrbFetchDate();
+  dailyCapitalUsed.set(etDate, await getBackfillAllocatedByDate(etDate));
 
   if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
   if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
   const hasSchwabToken = schwabTokensByUserId.size > 0 || schwabPaperTokensByUserId.size > 0;
   if (!hasSchwabToken) {
-    return { inserted: 0, errors: ["Schwab tokens not connected"] };
+    return { inserted: 0, errors: ["Schwab tokens not connected"], insertedByDate: {}, skippedByCapitalCap: 0 };
   }
 
   // 1. Fetch 5-min bars for all symbols
   const barsBySymbol: Record<string, Array<{ t: number; o: number; h: number; l: number; c: number }>> = {};
   for (const symbol of SYMBOLS) {
-    barsBySymbol[symbol] = await fetchTodayFiveMinBars(symbol);
+    barsBySymbol[symbol] = await fetchTodayFiveMinBars(symbol, etDate);
     await sleep(120);
   }
 
@@ -3610,12 +3647,23 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
       }
 
       try {
+        const tradeDate = etDate;
+        const tradeCost = Number(best.premium) * 100;
+        const alreadyUsed = dailyCapitalUsed.get(tradeDate) ?? 0;
+        if (alreadyUsed + tradeCost > 2_000) {
+          skippedByCapitalCap++;
+          console.warn(`🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=capital_limit used=${alreadyUsed.toFixed(2)} cost=${tradeCost.toFixed(2)} limit=2000`);
+          continue;
+        }
+
         // Skip if an identical alert already exists (symbol + expiry + strike)
         const existing = await db.select({ id: optionTrades.id }).from(optionTrades).where(
           and(
             eq(optionTrades.symbol, symbol),
             eq(optionTrades.expirationDate, best.expirationDate),
             eq(optionTrades.strikePrice, String(best.strikePrice.toFixed(2))),
+            eq(optionTrades.optionType, isCall ? "CALL" : "PUT"),
+            eq(optionTrades.timestamp, new Date(barEnd)),
           ),
         ).limit(1);
         if (existing.length > 0) continue;
@@ -3640,6 +3688,39 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
         } as any);
         if (row) {
           await maybeAutoPaperOrderFromAlert({ id: row.id, symbol, premium: String(best.premium.toFixed(2)) });
+          const existsOpen = await db.select({ id: backtestPositions.id })
+            .from(backtestPositions)
+            .where(and(
+              eq(backtestPositions.status, "OPEN"),
+              eq(backtestPositions.symbol, symbol),
+              eq(backtestPositions.optionType, isCall ? "CALL" : "PUT"),
+              eq(backtestPositions.strikePrice, String(best.strikePrice.toFixed(2))),
+              eq(backtestPositions.expirationDate, best.expirationDate),
+            ))
+            .limit(1);
+          if (existsOpen.length === 0) {
+            await storage.insertBacktestPosition({
+              alertId: row.id,
+              symbol,
+              direction: "LONG",
+              strategy: "SINGLE",
+              strikePrice: String(best.strikePrice.toFixed(2)),
+              optionIV: String(best.impliedVolatility.toFixed(2)),
+              expirationDate: best.expirationDate,
+              optionType: isCall ? "CALL" : "PUT",
+              stockEntryPrice: String(S.toFixed(2)),
+              entryPrice: String(best.premium.toFixed(2)),
+              currentPrice: String(best.premium.toFixed(2)),
+              exitPrice: null,
+              exitTime: null,
+              exitReason: null,
+              pnlPct: "0",
+              status: "OPEN",
+              tradeDate,
+            } as any);
+          }
+          dailyCapitalUsed.set(tradeDate, alreadyUsed + tradeCost);
+          insertedByDate[tradeDate] = (insertedByDate[tradeDate] ?? 0) + 1;
           inserted.push({ symbol, optionType: isCall ? "CALL" : "PUT", barTime: barEnd });
         }
       } catch (e) {
@@ -3648,7 +3729,7 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
     }
   }
 
-  return { inserted: inserted.length, errors };
+  return { inserted: inserted.length, errors, insertedByDate, skippedByCapitalCap };
 }
 
 // ---------------------------------------------------------------------------
@@ -6492,14 +6573,36 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   // Backfill today's alerts — replay 5-min bars from last trading day, insert qualifying breakouts
   app.post("/api/backfill-todays-alerts", async (_req, res) => {
     try {
-      const etDate = getOrbFetchDate();
+      const etDate = selectedBacktestDate((_req as any)?.query?.date);
       console.log(`📥 Backfill starting — fetching 5-min bars for ${etDate} (last trading day)`);
-      const result = await backfillTodaysAlerts();
+      const result = await backfillTodaysAlerts(etDate);
       console.log(`📥 Backfill done: ${result.inserted} alerts inserted${result.errors.length ? `, ${result.errors.length} errors` : ""}`);
       res.json({ ...result, message: `Inserted ${result.inserted} alerts from ${etDate}` });
     } catch (e) {
       console.error("Backfill error:", e);
       res.status(500).json({ message: "Backfill failed", error: String(e) });
+    }
+  });
+
+  app.get("/api/backfill/stats", async (req, res) => {
+    try {
+      const daysRaw = Number(req.query?.days ?? 7);
+      const days = Number.isFinite(daysRaw) ? Math.max(1, Math.min(60, Math.floor(daysRaw))) : 7;
+      const startEt = etDateOffset(-(days - 1));
+      const rows = await db.execute(sql`
+        SELECT
+          DATE(timezone('America/New_York', ${optionTrades.timestamp}))::text AS trade_date,
+          COUNT(*)::int AS alerts,
+          COALESCE(SUM((${optionTrades.premium})::numeric * 100), 0)::float AS deployed_usd
+        FROM ${optionTrades}
+        WHERE DATE(timezone('America/New_York', ${optionTrades.timestamp})) >= ${startEt}
+        GROUP BY 1
+        ORDER BY 1 DESC
+      `);
+      const stats = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
+      res.json({ days, startEt, stats });
+    } catch (err) {
+      res.status(500).json({ message: "Failed to load backfill stats", error: String(err) });
     }
   });
 

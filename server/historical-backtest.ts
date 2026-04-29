@@ -420,18 +420,46 @@ export interface HistoricalBacktestResult {
   minTradesRequiredPerSymbol: number;
   backtestSampleValid: boolean;
   symbolsBelowMinimum: string[];
+  dailyCapitalCapUsd: number;
+  cappedSkippedTrades: number;
+}
+
+const DAILY_BACKTEST_CAP_USD = 2_000;
+
+function applyDailyCapitalCap(trades: HistoricalTrade[]): { kept: HistoricalTrade[]; skipped: number } {
+  const spentByDate = new Map<string, number>();
+  const kept: HistoricalTrade[] = [];
+  let skipped = 0;
+  const ordered = [...trades].sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    return a.symbol.localeCompare(b.symbol);
+  });
+  for (const t of ordered) {
+    const d = String(t.date ?? "").trim();
+    const used = spentByDate.get(d) ?? 0;
+    const cost = Math.max(0, Number(t.entryPrice) * 100);
+    if (used + cost > DAILY_BACKTEST_CAP_USD) {
+      skipped++;
+      continue;
+    }
+    spentByDate.set(d, used + cost);
+    kept.push(t);
+  }
+  return { kept, skipped };
 }
 
 
 function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromStr:string, toStr:string, monthsBack:number): HistoricalBacktestResult {
+  const capped = applyDailyCapitalCap(allTrades);
+  const effectiveTrades = capped.kept;
   const agg = summarizeBacktestPnlRows(
-    allTrades.map((t) => ({
+    effectiveTrades.map((t) => ({
       pnlPct: t.pnlPct,
       entryPrice: t.entryPrice,
       tradeDate: t.date,
     })),
   );
-  const eodFlat = allTrades.filter(
+  const eodFlat = effectiveTrades.filter(
     (t) =>
       (t.exitReason === "MAX_HOLD" && Math.abs(t.pnlPct) <= 1) ||
       (t.pnlPct <= 0 && t.pnlPct >= BACKTEST_LOSS_THRESHOLD_PCT),
@@ -440,10 +468,10 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
   const avgWinPct = agg.avgWinPct;
   const avgLossPct = agg.avgLossPct;
   const profitFactor = agg.profitFactor;
-  const totalDollarPnl = allTrades.reduce((s,t) => s + (t.pnlPct/100) * t.entryPrice * 100, 0);
-  const totalInvestedDollar = allTrades.reduce((s, t) => s + t.entryPrice * 100, 0);
+  const totalDollarPnl = effectiveTrades.reduce((s,t) => s + (t.pnlPct/100) * t.entryPrice * 100, 0);
+  const totalInvestedDollar = effectiveTrades.reduce((s, t) => s + t.entryPrice * 100, 0);
   const investedByDate: Record<string, number> = {};
-  for (const t of allTrades) {
+  for (const t of effectiveTrades) {
     const d = String(t.date ?? "").trim();
     if (!d) continue;
     investedByDate[d] = (investedByDate[d] ?? 0) + t.entryPrice * 100;
@@ -451,7 +479,7 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
 
   // ── Per-symbol breakdown ──────────────────────────────────────────────────
   const symMap: Record<string, { trades:number; wins:number; losses:number; flat:number; sumWin:number }> = {};
-  for (const t of allTrades) {
+  for (const t of effectiveTrades) {
     if (!symMap[t.symbol]) symMap[t.symbol] = { trades:0, wins:0, losses:0, flat:0, sumWin:0 };
     const e = symMap[t.symbol];
     e.trades++;
@@ -485,8 +513,8 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
   );
 
   return {
-    trades: allTrades,
-    totalTrades: allTrades.length,
+    trades: effectiveTrades,
+    totalTrades: effectiveTrades.length,
     wins: agg.wins,
     losses: agg.losses,
     eodFlat: eodFlat.length,
@@ -500,6 +528,8 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
     minTradesRequiredPerSymbol: MIN_TRADES_TARGET,
     backtestSampleValid: symbolsBelowMinimum.length === 0,
     symbolsBelowMinimum,
+    dailyCapitalCapUsd: DAILY_BACKTEST_CAP_USD,
+    cappedSkippedTrades: capped.skipped,
   };
 }
 
