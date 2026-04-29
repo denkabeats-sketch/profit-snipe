@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: alert throttle + $10k capital gate + rank floor + zero alert failsafe (bump when shipping control-plane changes). */
-export const ALERT_SYSTEM_VERSION = "v2.3";
+export const ALERT_SYSTEM_VERSION = "v2.4";
 
 // Zero Alert Failsafe System
 type SignalFlowMetrics = {
