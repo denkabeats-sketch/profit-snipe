@@ -1622,7 +1622,8 @@ const SCHWAB_OPTIONS_DEBUG = false;
 function toQuoteNum(v: unknown): number {
   if (typeof v === "number" && Number.isFinite(v)) return v;
   if (typeof v === "string" && v.trim() !== "") {
-    const n = Number(v);
+    const normalized = v.replace(/[$,\s]/g, "");
+    const n = Number(normalized);
     return Number.isFinite(n) ? n : NaN;
   }
   return NaN;
@@ -1721,11 +1722,12 @@ function schwabOptionVolumeAndOi(row: any, quote: any): { vol: number; oi: numbe
   const q = quote && typeof quote === "object" ? quote : {};
   const vol = toQuoteNum(
     row.totalVolume ?? row.TotalVolume ?? row.volume ?? row.tradeVolume ?? row.tradeVolumeInDouble
-      ?? row.dayVolume ?? row.dayTradingVolume ?? q.totalVolume ?? q.volume ?? q.tradeVolume,
+      ?? row.totalVolumeInDouble ?? row.dayVolume ?? row.dayTradingVolume ?? row.dayTradingVolumeInDouble
+      ?? q.totalVolume ?? q.TotalVolume ?? q.volume ?? q.tradeVolume ?? q.tradeVolumeInDouble,
   );
   const oi = toQuoteNum(
     row.openInterest ?? row.OpenInterest ?? row.open_interest
-      ?? q.openInterest ?? q.OpenInterest,
+      ?? row.openInterestInDouble ?? q.openInterest ?? q.OpenInterest ?? q.openInterestInDouble,
   );
   return {
     vol: Number.isFinite(vol) && vol >= 0 ? vol : 0,
@@ -2698,15 +2700,15 @@ const MAX_ATTEMPTS = 20;
 // Quality thresholds — compromise between strict backtest settings and the
 // more active behavior you liked this morning.
 const MIN_DELTA        = 0.40;
-const MIN_DTE          = 3;
-const MAX_DTE          = 7;
+const MIN_DTE          = 1;
+const MAX_DTE          = 14;
 const MAX_IV           = 0.60;
-const MIN_PREMIUM      = 0.30;
-const MIN_PREMIUM_RELAXED = 0.25;
-const PREFERRED_MAX_PREMIUM = 1.00;
-const MAX_PREMIUM      = 1.20;
-const MIN_CONTRACT_VOLUME = 700;
-const MIN_CONTRACT_OI = 150;
+const MIN_PREMIUM      = 0.10;
+const MIN_PREMIUM_RELAXED = 0.08;
+const PREFERRED_MAX_PREMIUM = 2.50;
+const MAX_PREMIUM      = 5.00;
+const MIN_CONTRACT_VOLUME = 100;
+const MIN_CONTRACT_OI = 25;
 const MIN_ATM_DISTANCE = 0.01;
 const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
@@ -3557,9 +3559,13 @@ async function backfillTodaysAlerts(): Promise<{ inserted: number; errors: strin
         });
         continue;
       }
-      const momentumOk = await hasMomentumConfirmation(symbol, isCall ? "CALL" : "PUT", orbH, orbL);
+      // Backfill runs on replayed bars; use the replay bar itself for momentum confirmation
+      // instead of live "latest bars" checks that can invalidate historical signals.
+      const momentumOk = isCall
+        ? (bar.c > orbH && (bar.c >= bar.o || bar.h > orbH * 1.001))
+        : (bar.c < orbL && (bar.c <= bar.o || bar.l < orbL * 0.999));
       if (!momentumOk) {
-        console.warn(`🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=breakout_not_held`);
+        console.warn(`🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=breakout_momentum_fail`);
         continue;
       }
 
@@ -3754,6 +3760,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (req.path.startsWith("/api/auth")) return next();
     if (req.path === "/api/stripe/webhook") return next();
     if (req.path.startsWith("/api/debug/")) return next(); // Allow debug endpoints in production for diagnostics
+    if (process.env.NODE_ENV === "development" && req.path === "/api/backfill-todays-alerts") return next();
     if (req.path === "/api/trades") return next(); // Allow trades endpoint with safe fallback for unauthenticated users
     if (req.isAuthenticated?.()) return next();
     res.status(401).json({ message: "Please log in" });
@@ -6668,7 +6675,18 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   app.get("/api/debug/scanner", (req, res) => {
     try {
       const now = new Date();
-      const etNow = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+      const etParts = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).formatToParts(now);
+      const get = (t: string) => etParts.find((p) => p.type === t)?.value ?? "00";
+      const etIso = `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}-04:00`;
       const minutesSinceOpen = getMarketMinutesSinceOpen();
       const isMarketOpenNow = isMarketOpen();
       
@@ -6678,7 +6696,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       
       const scannerState = {
         timestamp: now.toISOString(),
-        etTime: etNow.toISOString(),
+        etTime: etIso,
         minutesSinceMarketOpen: minutesSinceOpen,
         isMarketOpen: isMarketOpenNow,
         symbols: {

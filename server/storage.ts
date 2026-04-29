@@ -5,8 +5,8 @@ import { desc, eq, and } from "drizzle-orm";
 import { contractPassesVolOiFilter } from "@shared/scanner-filters";
 
 const ALERT_GAMMA_MIN = 0.006;
-const ALERT_NOTIONAL_MIN = 90_000;
-const ALERT_BLOCK_MIN = 175;
+const ALERT_NOTIONAL_MIN = 25_000;
+const ALERT_BLOCK_MIN = 75;
 const ALERT_MIN_FILTER_HITS = 3;
 
 function toNum(value: unknown): number {
