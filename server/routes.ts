@@ -78,6 +78,7 @@ const SYMBOLS = [
 
 // Baseline quality gate: require at least 3/5 conditions (original intended behavior).
 const MIN_FILTER_HITS_REQUIRED = 3;
+const LIVE_ALERT_FILTER_HITS_REQUIRED = 5;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let tradesListCache = new Map<string, TimedCache<any[]>>();
@@ -3380,57 +3381,34 @@ async function generateQualifiedTrade() {
       continue;
     }
 
-    // Final safety gate: require strict 5/5 total filters for all alerts, with fallback mode support.
-    const finalHits = alertFilterHitCount({
-      orbBreakout: true,
-      gamma: qualifying[0].gamma,
-      volume: qualifying[0].volume,
-      openInterest: qualifying[0].openInterest,
-      premium: qualifying[0].premium,
-    });
-    
-    const failed = failedScannerConditions(qualifying[0]);
-    const isFallbackAlert = shouldAcceptFallbackAlert(finalHits, failed);
-    
-    if (finalHits < MIN_FILTER_HITS_REQUIRED && !isFallbackAlert) {
+    // Hard live-alert requirement: public/live alerts must be 5/5 only.
+    const withHits = qualifying.map((c) => ({
+      c,
+      hits: alertFilterHitCount({
+        orbBreakout: true,
+        gamma: c.gamma,
+        volume: c.volume,
+        openInterest: c.openInterest,
+        premium: c.premium,
+      }),
+    }));
+    const fiveHits = withHits.filter((x) => x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED);
+    if (fiveHits.length === 0) {
       blocked.finalGate++;
       signalsRejectedCount++;
-      console.warn(
-        `BLOCKED ALERT ${symbol} ${optionType} - ${finalHits}/5 reason=not_all_conditions_met`,
-        {
-          filterHits: finalHits,
-          failedConditions: failed,
-          gamma: qualifying[0].gamma,
-          volume: qualifying[0].volume,
-          openInterest: qualifying[0].openInterest,
-          premium: qualifying[0].premium,
-        },
-      );
+      const bestHits = withHits.reduce((m, x) => Math.max(m, x.hits), 0);
+      console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_5_of_5 got_best=${bestHits}/5`);
       continue;
     }
-    
-    // Log fallback alert acceptance
-    if (isFallbackAlert && finalHits < MIN_FILTER_HITS_REQUIRED) {
-      console.log(
-        `FALLBACK ALERT ACCEPTED ${symbol} ${optionType} - ${finalHits}/5 conditions (missing non-critical)`,
-        {
-          filterHits: finalHits,
-          failedConditions: failed,
-          gamma: qualifying[0].gamma,
-          volume: qualifying[0].volume,
-          openInterest: qualifying[0].openInterest,
-          premium: qualifying[0].premium,
-          fallbackAlertsThisHour: fallbackAlertsThisHour + 1,
-          maxFallbackAlertsPerHour: MAX_FALLBACK_ALERTS_PER_HOUR,
-        },
-      );
-    }
-
-    // Use cheaper contract selection in fallback mode or sideways market
-    const sidewaysSnapshot = await isSidewaysMarket(symbol);
-    const selectedBest = (isFallbackAlert || sidewaysSnapshot.marketCondition === "SIDEWAYS") 
-      ? pickCheaperContractForFallback(qualifying, S)
-      : qualifying[0];
+    // Too-strict fallback within 5/5-only model: use the cheapest liquid 5/5 contract.
+    const selectedBest = [...fiveHits]
+      .sort((a, b) => {
+        if (a.c.premium !== b.c.premium) return a.c.premium - b.c.premium;
+        const liqA = Math.min(a.c.volume, a.c.openInterest);
+        const liqB = Math.min(b.c.volume, b.c.openInterest);
+        return liqB - liqA;
+      })[0].c;
+    const finalHits = LIVE_ALERT_FILTER_HITS_REQUIRED;
 
     const originalCandidate = [...contracts]
       .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
@@ -5205,6 +5183,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   
   /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
   async function commitLiveRankedAlert(trade: any, rankScore: number, rankLabel: string, source: "buffer" | "immediate", isFallback: boolean = false) {
+    const strictHits = Number(trade?.filterHits ?? 0);
+    if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
+      console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
+      return;
+    }
     const alertLabel = isFallback ? "FALLBACK MODE" : "HIGH CONFIDENCE";
     const filterHits = trade.filterHits || 5;
     
@@ -6083,6 +6066,36 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
       const priced = Object.keys(prices).length;
       const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
+      const flow = getSignalFlowMetrics();
+      const etDate = todayET();
+      const [tradesSavedToday, fiveOfFiveSavedToday, alertsSentToday] = await Promise.all([
+        db
+          .select({ c: sql<number>`count(*)::int` })
+          .from(optionTrades)
+          .where(sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`)
+          .then((rows) => Number(rows[0]?.c ?? 0)),
+        db
+          .select({ c: sql<number>`count(*)::int` })
+          .from(optionTrades)
+          .where(and(
+            sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+            sql`coalesce(${optionTrades.filterHits}, 0) >= 5`,
+          ))
+          .then((rows) => Number(rows[0]?.c ?? 0)),
+        countRankedAlertsEtDate(db, etDate),
+      ]);
+      const rowsRenderedHint = await storage.getLatestTrades(50).then((rows) => rows.length).catch(() => 0);
+      const volumeRowsUsed = await storage.getLatestTrades(600).then((rows) => {
+        const set = new Set<string>();
+        for (const r of rows) {
+          const symbol = String((r as any).symbol ?? "").toUpperCase();
+          if (!symbol) continue;
+          const vol = Number((r as any).volume ?? 0);
+          if (vol > 0) set.add(symbol);
+        }
+        return set.size;
+      }).catch(() => 0);
+      const latestTrade = await storage.getLatestTrades(1).then((rows) => rows[0] ?? null).catch(() => null);
       const out = {
         ok: true,
         marketOpen: isMarketOpen(),
@@ -6090,6 +6103,20 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         orbLockedSymbols: locked,
         connectedSchwabUsers: connectedUsers,
         diagnostics: scannerDiagnostics,
+        debug: {
+          signalsScannedToday: flow.signalsGenerated,
+          fiveOfFiveCandidatesFound: fiveOfFiveSavedToday,
+          alertsSent: flow.alertsSent,
+          rankedAlertsSentToday: alertsSentToday,
+          duplicatesBlocked: scannerDiagnostics.rank.blockedByRank,
+          tradesSaved: tradesSavedToday,
+          tradesReturnedByApi: rowsRenderedHint,
+          volumeRowsUsed,
+          uiRowsRenderedHint: rowsRenderedHint,
+          lastTradeSymbol: latestTrade?.symbol ?? null,
+          lastTradeTime: latestTrade?.timestamp ?? null,
+          activeTab: "ALL/CALLS/PUTS",
+        },
       };
       scannerHealthCache = { value: out, expiresAt: Date.now() + 5_000 };
       res.json(out);
