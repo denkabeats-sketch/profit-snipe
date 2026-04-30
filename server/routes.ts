@@ -3502,7 +3502,12 @@ async function generateQualifiedTrade() {
 }
 
 // ---------------------------------------------------------------------------
-// Simulate intraday exit from 5-min bars (profit +15%, stop -20%)
+// Simulate intraday exit from 5-min bars using the live position management
+// rules (locked):
+//   STOP_LOSS at -50% from entry premium (uses unfavorable bar price)
+//   trailing stop activates once peak profit >= +25%
+//   exit when close price retraces 5pp from peak after trail activated
+//   no fixed take-profit
 // ---------------------------------------------------------------------------
 function simulateIntradayExit(
   symbol: string,
@@ -3514,11 +3519,12 @@ function simulateIntradayExit(
   expiry: string,
   entryPremium: number,
   isCall: boolean
-): { exitPremium: number; pnlPct: number; exitReason: "PROFIT_TARGET" | "MAX_HOLD"; exitBarTime: number } {
+): { exitPremium: number; pnlPct: number; exitReason: "STOP_LOSS" | "PROFIT_TARGET" | "MAX_HOLD"; exitBarTime: number } {
   const symBars = barBySymAndT[symbol];
-  const BASE_TARGET = 0.20;   // 20% take profit
   const HIGH_TRIGGER = 0.25;  // 25% — switch to trailing
-  const TRAIL_PCT = 0.05;     // exit when drops 5% from peak
+  const TRAIL_PCT = 0.05;     // exit when drops 5pp from peak
+  const STOP_LOSS_PCT = -0.50; // hard stop at -50% from entry
+  const EPS = 1e-9;            // floating-point tolerance on boundary comparisons
   const expMs = new Date(expiry + "T16:00:00").getTime();
 
   const subsequentTs = sortedTs.filter(t => t > entryBarTime);
@@ -3532,29 +3538,33 @@ function simulateIntradayExit(
       if (!bar) continue;
       lastBarTime = t;
       const favorablePrice = isCall ? bar.h : bar.l;
+      const unfavorablePrice = isCall ? bar.l : bar.h;
       const favPnl = (Math.max(0.01, favorablePrice - entryPremium) - entryPremium) / entryPremium;
+      const unfavPnl = (Math.max(0.01, unfavorablePrice) - entryPremium) / entryPremium;
       if (favPnl > peakPnl) peakPnl = favPnl;
 
       lastClosePremium = Math.max(0.01, bar.c);
       const closePnl = (lastClosePremium - entryPremium) / entryPremium;
 
-      if (peakPnl >= HIGH_TRIGGER) {
-        if (closePnl <= peakPnl - TRAIL_PCT) {
-          const exitPnl = Math.max(BASE_TARGET, peakPnl - TRAIL_PCT);
-          const exitVal = entryPremium * (1 + exitPnl);
-          return { exitPremium: exitVal, pnlPct: exitPnl * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
-        }
-        continue;
+      // Hard stop at -50% from entry. Use unfavorable price (low for CALL,
+      // high for PUT) so a single bar that traverses the stop counts.
+      if (unfavPnl <= STOP_LOSS_PCT + EPS) {
+        const exitVal = entryPremium * (1 + STOP_LOSS_PCT);
+        return { exitPremium: exitVal, pnlPct: STOP_LOSS_PCT * 100, exitReason: "STOP_LOSS", exitBarTime: t };
       }
-      if (favPnl >= BASE_TARGET) {
-        const exitVal = entryPremium * (1 + BASE_TARGET);
-        return { exitPremium: exitVal, pnlPct: BASE_TARGET * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
+
+      // Trailing stop: only after peak >= +25%, and only when close retraces
+      // 5pp below peak. No fixed take-profit; let winners run.
+      if (peakPnl + EPS >= HIGH_TRIGGER && closePnl <= peakPnl - TRAIL_PCT + EPS) {
+        const exitPnl = peakPnl - TRAIL_PCT;
+        const exitVal = entryPremium * (1 + exitPnl);
+        return { exitPremium: exitVal, pnlPct: exitPnl * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
       }
-      // no intraday stop-loss: allow losers to run until end-of-day
     }
   }
 
-  // EOD: close at last bar; can go to near-zero (no stop cap)
+  // EOD: close at last bar; can go to near-zero. Stop-loss/-50% has already
+  // been enforced inside the loop, so EOD is just a forced close at last close.
   const eodPnl = (lastClosePremium - entryPremium) / entryPremium;
   const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = eodPnl >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
   const exitPremium = lastClosePremium;
@@ -5795,11 +5805,19 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       const now = new Date();
       const etToday = todayET();
-      const BASE_TARGET = 20;
+      // Position management rules (locked):
+      //   STOP_LOSS_PCT = -50  hard stop on premium drop from entry
+      //   HIGH_TRIGGER  = +25  activate trailing stop once peak profit >= +25%
+      //   TRAIL_PCT     =   5  exit when current pnl <= peak - 5pp
+      //   No fixed take-profit. Winners run indefinitely after +25%.
       const HIGH_TRIGGER = 25;
       const TRAIL_PCT = 5;
-      // Keep trades open across days; close only on profit exits or hard stop-loss.
-      const STOP_LOSS_PCT = -35; // tighter protection for high-probability $2k mode
+      const STOP_LOSS_PCT = -50;
+      // Epsilon-tolerant comparison: pnlPct = ((cur-entry)/entry)*100 has FP
+      // noise up to ~1e-13. Without epsilon, peak=41.999... and pnl=37.000...007
+      // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
+      // price granularity but absorbs the FP error.
+      const EPS = 1e-9;
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
@@ -5826,7 +5844,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
         peakPnlByPosId[pos.id] = peak;
 
-        if (pnlPct <= STOP_LOSS_PCT) {
+        if (pnlPct <= STOP_LOSS_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
@@ -5854,7 +5872,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             exitPremium: Number(currentPremium),
           });
           console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
-        } else if (peak >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT) {
+        } else if (peak + EPS >= HIGH_TRIGGER && pnlPct <= peak - TRAIL_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
@@ -5882,35 +5900,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             exitPremium: Number(currentPremium),
           });
           console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
-        } else if (pnlPct >= BASE_TARGET && peak < HIGH_TRIGGER) {
-          delete peakPnlByPosId[pos.id];
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            exitPrice: currentPremium.toFixed(2),
-            exitTime: now,
-            exitReason: "PROFIT_TARGET",
-            pnlPct: pnlPct.toFixed(2),
-            status: "CLOSED",
-          });
-          void fillExitOnSheet({
-            symbol: pos.symbol,
-            expiration: pos.expirationDate as string,
-            strike: pos.strikePrice as string,
-            entryPrice: pos.entryPrice as string,
-            entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: currentPremium.toFixed(2),
-            exitTime: now.toISOString(),
-            pnlPct: pnlPct.toFixed(2),
-            optionType: pos.optionType as string,
-            alertId: pos.alertId ?? null,
-          });
-          await recordPaperCloseFromPosition({
-            sourceAlertId: Number(pos.alertId ?? 0),
-            symbol: String(pos.symbol),
-            exitPremium: Number(currentPremium),
-          });
-          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: +${pnlPct.toFixed(1)}% (target ${BASE_TARGET}%)`);
         } else {
+          // No fixed take-profit: winners run; peak watermark continues to climb.
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
             pnlPct: pnlPct.toFixed(2),
