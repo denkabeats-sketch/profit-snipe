@@ -561,6 +561,8 @@ export type RankThrottleContext = {
   dailyBlocked: boolean;
   /** Sum of capital allocated for ranked alerts this ET date (see `estimateLiveTradeCapitalUsd`). */
   dailyCapitalUsed: number;
+  /** Latest ranked alert timestamp for this ET day (null when no alerts yet). */
+  lastAlertAtMs: number | null;
 };
 
 /**
@@ -578,6 +580,7 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
       sentToday: 0,
       dailyBlocked: false,
       dailyCapitalUsed: 0,
+      lastAlertAtMs: null,
     };
   }
 
@@ -585,6 +588,7 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
 
   const sentToday = await countRankedAlertsEtDate(db, etToday);
   const dailyCapitalUsed = await getDailyCapitalUsedUsd(db, etToday);
+  const lastAlertAtMs = await getLatestRankedAlertAtMsEtDate(db, etToday);
 
   if (sentToday >= LEGACY_MAX_PER_DAY) {
     return {
@@ -595,6 +599,7 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
       sentToday,
       dailyBlocked: true,
       dailyCapitalUsed,
+      lastAlertAtMs,
     };
   }
 
@@ -607,9 +612,11 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
   baseFloor = Math.max(44, Math.min(94, baseFloor));
 
   const pressure = LEGACY_DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / LEGACY_DAILY_CAPITAL_LIMIT_USD : 0;
-  const capitalBoost = underCapitalTarget
-    ? Math.min(22, Math.round(pressure * 11))
-    : Math.min(22, Math.round(pressure * 22));
+  const capitalBoost = dailyCapitalUsed < 1_000
+    ? 0
+    : (underCapitalTarget
+      ? Math.min(22, Math.round(pressure * 11))
+      : Math.min(22, Math.round(pressure * 22)));
   baseFloor = Math.max(44, Math.min(94, baseFloor + capitalBoost));
 
   let floor = baseFloor;
@@ -632,6 +639,7 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
     sentToday,
     dailyBlocked: false,
     dailyCapitalUsed,
+    lastAlertAtMs,
   };
 }
 
@@ -646,6 +654,7 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
       sentToday: 0,
       dailyBlocked: false,
       dailyCapitalUsed: 0,
+      lastAlertAtMs: null,
     };
   }
 
@@ -653,6 +662,7 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
 
   const sentToday = await countRankedAlertsEtDate(db, etToday);
   const dailyCapitalUsed = await getDailyCapitalUsedUsd(db, etToday);
+  const lastAlertAtMs = await getLatestRankedAlertAtMsEtDate(db, etToday);
 
   if (sentToday >= MAX_PER_DAY) {
     return {
@@ -663,6 +673,7 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
       sentToday,
       dailyBlocked: true,
       dailyCapitalUsed,
+      lastAlertAtMs,
     };
   }
 
@@ -675,9 +686,11 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
   baseFloor = Math.max(44, Math.min(94, baseFloor));
 
   const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
-  const capitalBoost = underCapitalTarget
-    ? Math.min(22, Math.round(pressure * 11))
-    : Math.min(22, Math.round(pressure * 22));
+  const capitalBoost = dailyCapitalUsed < 1_000
+    ? 0
+    : (underCapitalTarget
+      ? Math.min(22, Math.round(pressure * 11))
+      : Math.min(22, Math.round(pressure * 22)));
   baseFloor = Math.max(44, Math.min(94, baseFloor + capitalBoost));
 
   let floor = baseFloor;
@@ -700,7 +713,22 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
     sentToday,
     dailyBlocked: false,
     dailyCapitalUsed,
+    lastAlertAtMs,
   };
+}
+
+async function getLatestRankedAlertAtMsEtDate(db: Db, etDate: string): Promise<number | null> {
+  const [row] = await db
+    .select({ ts: sql<Date | string | null>`max(${optionTrades.timestamp})` })
+    .from(optionTrades)
+    .where(
+      and(
+        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+        isNotNull(optionTrades.rankScore),
+      ),
+    );
+  const raw = row?.ts ? new Date(row.ts as any).getTime() : NaN;
+  return Number.isFinite(raw) ? raw : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -857,6 +885,9 @@ export function logAlertControlDecision(entry: {
   alertsSentToday: number;
   decision: "SENT" | "BLOCKED";
   reason?: AlertControlLogReason | string;
+  threshold?: number;
+  baseThreshold?: number;
+  thresholdReason?: string;
 }): void {
   const dailyBudget = getDailyCapitalLimitUsd();
   const alreadyAllocated = roundUsd(entry.dailyCapitalUsed);
@@ -1121,14 +1152,53 @@ export async function evaluateLiveAlertEmit(
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
   const baseFloor = Math.max(ctx.floor, MIN_SCORE);
   const lateUnderutilized = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && minutesSinceOpen >= LATE_DAY_MINUTES_SINCE_OPEN;
-  const effectiveFloor = lateUnderutilized ? MIN_SCORE : baseFloor;
+  let effectiveFloor = lateUnderutilized ? MIN_SCORE : baseFloor;
+  const isAfterThirtyMinutes = minutesSinceOpen >= 30;
+  const isFirstAlertDeadlock = ctx.sentToday === 0 && isAfterThirtyMinutes;
+  const noAlertInLastHour = ctx.lastAlertAtMs != null && (atMs - ctx.lastAlertAtMs) >= 60 * 60 * 1000;
+  const initialFlowWindow = ctx.sentToday < 3;
+  if (ctx.dailyCapitalUsed <= 0) {
+    // No budget pressure before first deployment.
+    effectiveFloor = Math.min(effectiveFloor, ctx.baseFloor);
+  }
+  if (initialFlowWindow) {
+    // First 3 alerts get a slight entry relaxation to establish flow.
+    effectiveFloor = Math.min(effectiveFloor, Math.max(50, ctx.baseFloor - 5));
+  }
+  if (isFirstAlertDeadlock) {
+    // Zero-alert failsafe after 30 minutes from open.
+    effectiveFloor = Math.min(effectiveFloor, Math.max(50, ctx.baseFloor - 10));
+  }
+  if (noAlertInLastHour) {
+    // Drought failsafe until one alert gets through.
+    effectiveFloor = Math.min(effectiveFloor, Math.max(50, effectiveFloor - 5));
+  }
+  let adjustedScore = score;
+  const filterHits = Number((trade as any)?.filterHits ?? 0);
+  const volume = Number((trade as any)?.volume ?? 0);
+  const openInterest = Number((trade as any)?.openInterest ?? 0);
+  const premium = Number((trade as any)?.premium ?? 0);
+  const goodLiquidity = Number.isFinite(volume) && Number.isFinite(openInterest) && volume >= 500 && openInterest >= 150;
+  const premiumInRange = Number.isFinite(premium) && premium > 0 && premium <= 20;
+  if (filterHits >= 5 && goodLiquidity && premiumInRange) {
+    adjustedScore = Math.min(100, score + 5);
+  }
   const baseLog = {
     symbol: trade.symbol,
-    score,
+    score: adjustedScore,
     label,
     tradeCost,
     dailyCapitalUsed: ctx.dailyCapitalUsed,
     alertsSentToday: ctx.sentToday,
+    threshold: effectiveFloor,
+    baseThreshold: ctx.baseFloor,
+    thresholdReason: isFirstAlertDeadlock
+      ? "zero_alert_failsafe"
+      : noAlertInLastHour
+        ? "hourly_drought_failsafe"
+        : initialFlowWindow
+          ? "first_three_relax"
+          : "normal",
   };
 
   // Early session protection: no sends in first 15 minutes.
@@ -1161,7 +1231,7 @@ export async function evaluateLiveAlertEmit(
   }
 
   // Hard score floor.
-  if (score < MIN_SCORE) {
+  if (adjustedScore < Math.max(50, MIN_SCORE - 20)) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1238,7 +1308,7 @@ export async function evaluateLiveAlertEmit(
     }
   }
 
-  if (score < effectiveFloor) {
+  if (adjustedScore < effectiveFloor) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1250,7 +1320,7 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
-  const cap = await checkLiveCapitalBudget(db, etToday, trade, score, { precomputedUsed: ctx.dailyCapitalUsed });
+  const cap = await checkLiveCapitalBudget(db, etToday, trade, adjustedScore, { precomputedUsed: ctx.dailyCapitalUsed });
   if (!cap.ok) {
     const reason: AlertControlLogReason = cap.reason === "low_score" ? "low_score" : "capital_limit";
     logAlertControlDecision({
