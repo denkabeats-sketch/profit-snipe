@@ -97,12 +97,6 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     staleTime: 0,
   });
 
-  const { data: volumeDistribution = [] } = useQuery<Array<{ symbol: string; callVolume: number; putVolume: number; totalVolume: number }>>({
-    queryKey: ["/api/volume-distribution"],
-    refetchInterval: 20_000,
-    staleTime: 0,
-  });
-
   // Real 30-day OHLC from Polygon (fetched when dialog opens)
   const { data: ohlcBars } = useQuery<any[]>({
     queryKey: ["/api/ohlc", highlightedTrade?.symbol],
@@ -244,71 +238,59 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     onError: () => toast({ title: "Failed to log trade", variant: "destructive" }),
   });
 
-  const chartData = useMemo(() => {
-    if (volumeDistribution.length > 0) {
-      return volumeDistribution
-        .map((r) => ({
-          symbol: r.symbol,
-          calls: Number(r.callVolume) || 0,
-          puts: Number(r.putVolume) || 0,
-          total: Number(r.totalVolume) || 0,
-          avgGamma: 0,
-          gammaCount: 1,
-          broken: true,
-        }))
-        .filter((r) => r.total > 0)
-        .sort((a, b) => b.total - a.total)
-        .slice(0, 8);
+  const distribution = useMemo(() => {
+    const byTicker: Record<string, { calls: number; puts: number }> = {};
+    let callsTotal = 0;
+    let putsTotal = 0;
+    let parsedCallRows = 0;
+    let parsedPutRows = 0;
+
+    for (const row of trades) {
+      const ticker = String((row as any).symbol ?? (row as any).ticker ?? "").toUpperCase().trim();
+      if (!ticker) continue;
+      if (!byTicker[ticker]) byTicker[ticker] = { calls: 0, puts: 0 };
+
+      const volume = Number((row as any).volume ?? 0);
+      if (!Number.isFinite(volume) || volume <= 0) continue;
+
+      const explicitSide = String((row as any).optionType ?? (row as any).side ?? "").toUpperCase();
+      const contractSymbol = String((row as any).contractSymbol ?? (row as any).contract ?? (row as any).optionSymbol ?? "").toUpperCase();
+      const inferredSide = contractSymbol.includes("C") ? "CALL" : contractSymbol.includes("P") ? "PUT" : "";
+      const side = explicitSide || inferredSide;
+
+      if (side === "CALL") {
+        byTicker[ticker].calls += volume;
+        callsTotal += volume;
+        parsedCallRows += 1;
+      } else if (side === "PUT") {
+        byTicker[ticker].puts += volume;
+        putsTotal += volume;
+        parsedPutRows += 1;
+      }
     }
 
-    const tradeMap: Record<string, { calls: number; puts: number }> = {};
-    trades.forEach((t) => {
-      if (!tradeMap[t.symbol]) tradeMap[t.symbol] = { calls: 0, puts: 0 };
-      const vol = Number(t.volume) || 0;
-      if (t.optionType.toUpperCase() === "CALL") tradeMap[t.symbol].calls += vol;
-      else tradeMap[t.symbol].puts += vol;
-    });
-
-    const sourceSymbols = orbStatus.length > 0
-      ? orbStatus.map((o: any) => o.symbol)
-      : Object.keys(optionsFlow);
-
-    const scored = sourceSymbols.map((symbol: string) => {
-      const o = orbStatus.find((entry: any) => entry.symbol === symbol) ?? { symbol, status: "INSIDE", distPct: 0 };
-      const score = o.status !== "INSIDE"
-        ? 10000 + o.distPct * 800
-        : Math.max(500, 5000 - o.distPct * 900);
-      const isPut  = PUT_ONLY.has(o.symbol);
-      const isCall = CALL_ONLY.has(o.symbol);
-
-      // 1) Real Polygon option flow (preferred)
-      const flow = optionsFlow[o.symbol];
-      let calls = 0;
-      let puts = 0;
-      if (flow && (flow.callVol > 0 || flow.putVol > 0)) {
-        calls = flow.callVol;
-        puts  = flow.putVol;
-      } else if (tradeMap[o.symbol]) {
-        calls = tradeMap[o.symbol].calls;
-        puts  = tradeMap[o.symbol].puts;
-      }
-
-      return {
+    const chartData = Object.entries(byTicker)
+      .map(([symbol, agg]) => ({
         symbol,
-        calls,
-        puts,
-        total: calls + puts,
-        avgGamma: 0,
-        gammaCount: 1,
-        broken: o.status !== "INSIDE",
-      };
-    });
-
-    return scored
-      .filter((row) => row.total > 0)
+        calls: agg.calls,
+        puts: agg.puts,
+        total: agg.calls + agg.puts,
+      }))
       .sort((a, b) => b.total - a.total)
       .slice(0, 8);
-  }, [orbStatus, trades, optionsFlow, volumeDistribution]);
+
+    return {
+      chartData,
+      debug: {
+        rows: trades.length,
+        tickers: Object.keys(byTicker).length,
+        callsTotal,
+        putsTotal,
+        parsedCallRows,
+        parsedPutRows,
+      },
+    };
+  }, [trades]);
 
   const gammaTrendData = useMemo(() => {
     if (!highlightedTrade) return [];
@@ -400,9 +382,9 @@ export function VolumeChart({ trades }: VolumeChartProps) {
           )}
         </div>
         <div className="flex-1 w-full min-h-[250px]">
-          {chartData.length > 0 ? (
+          {distribution.debug.rows > 0 ? (
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
+              <BarChart data={distribution.chartData} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
                 <XAxis 
                   dataKey="symbol" 
                   axisLine={false} 
@@ -418,7 +400,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 />
                 <Tooltip cursor={{ fill: 'hsl(var(--muted)/0.5)' }} content={<CustomTooltip />} />
                 <Bar dataKey="calls" stackId="a" fill="hsl(var(--success))" radius={[0, 0, 4, 4]}>
-                  {chartData.map((entry, index) => (
+                  {distribution.chartData.map((entry, index) => (
                     <Cell 
                       key={`cell-${index}`} 
                       fill={highlightedTrade?.symbol === entry.symbol ? 'hsl(var(--primary))' : 'hsl(var(--success))'} 
@@ -426,7 +408,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                   ))}
                 </Bar>
                 <Bar dataKey="puts" stackId="a" fill="hsl(var(--danger))" radius={[4, 4, 0, 0]}>
-                  {chartData.map((entry, index) => (
+                  {distribution.chartData.map((entry, index) => (
                     <Cell 
                       key={`cell-${index}`} 
                       fill={highlightedTrade?.symbol === entry.symbol ? 'hsl(var(--primary)/0.8)' : 'hsl(var(--danger))'} 
@@ -440,6 +422,9 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               Insufficient data
             </div>
           )}
+        </div>
+        <div className="mt-2 text-[10px] text-muted-foreground font-mono">
+          rows:{distribution.debug.rows} · tickers:{distribution.debug.tickers} · calls total:{distribution.debug.callsTotal.toLocaleString()} · puts total:{distribution.debug.putsTotal.toLocaleString()} · parsed call rows:{distribution.debug.parsedCallRows} · parsed put rows:{distribution.debug.parsedPutRows}
         </div>
       </Card>
 
