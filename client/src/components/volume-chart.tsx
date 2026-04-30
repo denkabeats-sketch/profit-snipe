@@ -245,6 +245,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     let parsedCallRows = 0;
     let parsedPutRows = 0;
 
+    // Primary source: live persisted alerts (same rows as Live Order Flow table)
     for (const row of trades) {
       const ticker = String((row as any).symbol ?? (row as any).ticker ?? "").toUpperCase().trim();
       if (!ticker) continue;
@@ -266,6 +267,23 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         byTicker[ticker].puts += volume;
         putsTotal += volume;
         parsedPutRows += 1;
+      }
+    }
+
+    // Secondary source: Polygon real-time option flow — fills chart when alert DB is sparse
+    if (callsTotal === 0 && putsTotal === 0) {
+      for (const [sym, flow] of Object.entries(optionsFlow)) {
+        if (!flow) continue;
+        const calls = Number(flow.callVol ?? 0);
+        const puts = Number(flow.putVol ?? 0);
+        if (calls <= 0 && puts <= 0) continue;
+        if (!byTicker[sym]) byTicker[sym] = { calls: 0, puts: 0 };
+        byTicker[sym].calls += calls;
+        byTicker[sym].puts += puts;
+        callsTotal += calls;
+        putsTotal += puts;
+        parsedCallRows += calls > 0 ? 1 : 0;
+        parsedPutRows += puts > 0 ? 1 : 0;
       }
     }
 
@@ -291,7 +309,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         parsedPutRows,
       },
     };
-  }, [trades]);
+  }, [trades, optionsFlow]);
 
   const gammaTrendData = useMemo(() => {
     if (!highlightedTrade) return [];

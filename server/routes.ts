@@ -1346,8 +1346,8 @@ const ticksBelowOrb: Record<string, number> = {};
 const lastAlertTime: Record<string, number> = {};
 /** Per-symbol min gap between alerts — was 30m and starved the feed; 10m matches typical scan cadence. */
 const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
-const SYMBOL_DUPLICATE_COOLDOWN_MS = 25 * 60 * 1000;
-const CONTRACT_DUPLICATE_COOLDOWN_MS = 45 * 60 * 1000;
+const SYMBOL_DUPLICATE_COOLDOWN_MS = 10 * 60 * 1000;
+const CONTRACT_DUPLICATE_COOLDOWN_MS = 10 * 60 * 1000;
 const SIGNATURE_WINDOW_MS = 90 * 60 * 1000;
 let duplicateAlertsBlockedCount = 0;
 
