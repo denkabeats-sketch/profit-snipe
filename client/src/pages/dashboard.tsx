@@ -374,7 +374,7 @@ export function Dashboard() {
                   <li className="flex items-start gap-1.5"><span className="text-green-400 font-bold mt-0.5">$$$</span> Notional ≥ $90k</li>
                   <li className="flex items-start gap-1.5"><span className="text-purple-400 font-bold mt-0.5">BLK</span> Block ≥ 175 contracts</li>
                 </ul>
-                <p className="text-[10px] text-muted-foreground/60 mt-2">Requires at least 3 of 5 filters (ORB, Gamma, V/OI, $$$, BLK) to fire.</p>
+                <p className="text-[10px] text-muted-foreground/60 mt-2">Requires all 5 of 5 filters (ORB, Gamma, V/OI, $$$, BLK) to fire.</p>
               </div>
             </div>
           </div>

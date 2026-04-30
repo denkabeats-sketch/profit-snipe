@@ -76,8 +76,6 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-// Baseline quality gate: require at least 3/5 conditions (original intended behavior).
-const MIN_FILTER_HITS_REQUIRED = 3;
 const LIVE_ALERT_FILTER_HITS_REQUIRED = 5;
 
 type TimedCache<T> = { value: T; expiresAt: number };
@@ -1349,8 +1347,9 @@ const lastAlertTime: Record<string, number> = {};
 /** Per-symbol min gap between alerts — was 30m and starved the feed; 10m matches typical scan cadence. */
 const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 const SYMBOL_DUPLICATE_COOLDOWN_MS = 25 * 60 * 1000;
-const CONTRACT_DUPLICATE_COOLDOWN_MS = 60 * 60 * 1000;
+const CONTRACT_DUPLICATE_COOLDOWN_MS = 45 * 60 * 1000;
 const SIGNATURE_WINDOW_MS = 90 * 60 * 1000;
+let duplicateAlertsBlockedCount = 0;
 
 /** Same order of magnitude as storage `ORB_ROUNDING_EPS` — live spot vs locked ORB can tie at 2 decimals. */
 const SCANNER_ORB_LIVE_EPS = 0.0005;
@@ -2284,9 +2283,16 @@ function getMarketMinutesSinceOpen(): number {
 }
 
 function todayET(): string {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(new Date()).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const yyyy = parts.find((p) => p.type === "year")?.value ?? "0000";
+  const mm = parts.find((p) => p.type === "month")?.value ?? "01";
+  const dd = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function etDateOffset(daysOffset: number): string {
@@ -3765,7 +3771,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
         openInterest: best.openInterest,
         premium: best.premium,
       });
-      if (finalHits < MIN_FILTER_HITS_REQUIRED) {
+      if (finalHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
         const failed = failedScannerConditions(best);
         console.warn(
           `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — ${finalHits}/5 reason=not_all_conditions_met`,
@@ -5430,6 +5436,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
         const duplicateGateImmediate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
         if (duplicateGateImmediate.blocked) {
+          duplicateAlertsBlockedCount += 1;
           scannerDiagnostics.rank.lastBlockReason = duplicateGateImmediate.reason ?? "duplicate";
           scannerDiagnostics.lastOutcome = "rank_blocked";
           scannerDiagnostics.rank.blockedByRank += 1;
@@ -5534,6 +5541,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       const duplicateGateBuffered = await evaluateDuplicateAlertGate(selected.trade as any, selected.score, nowMs);
       if (duplicateGateBuffered.blocked) {
+        duplicateAlertsBlockedCount += 1;
         scannerDiagnostics.rank.lastBlockReason = duplicateGateBuffered.reason ?? "duplicate";
         scannerDiagnostics.lastOutcome = "rank_blocked";
         scannerDiagnostics.rank.blockedByRank += 1;
@@ -6108,7 +6116,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           fiveOfFiveCandidatesFound: fiveOfFiveSavedToday,
           alertsSent: flow.alertsSent,
           rankedAlertsSentToday: alertsSentToday,
-          duplicatesBlocked: scannerDiagnostics.rank.blockedByRank,
+          duplicatesBlocked: duplicateAlertsBlockedCount,
           tradesSaved: tradesSavedToday,
           tradesReturnedByApi: rowsRenderedHint,
           volumeRowsUsed,
@@ -6671,12 +6679,16 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         if (!symbol) continue;
         const ts = new Date((t as any).timestamp as any);
         if (Number.isNaN(ts.getTime())) continue;
-        const tsEt = new Intl.DateTimeFormat("en-CA", {
+        const parts = new Intl.DateTimeFormat("en-US", {
           timeZone: "America/New_York",
           year: "numeric",
           month: "2-digit",
           day: "2-digit",
-        }).format(ts);
+        }).formatToParts(ts);
+        const yyyy = parts.find((p) => p.type === "year")?.value ?? "";
+        const mm = parts.find((p) => p.type === "month")?.value ?? "";
+        const dd = parts.find((p) => p.type === "day")?.value ?? "";
+        const tsEt = `${yyyy}-${mm}-${dd}`;
         if (tsEt !== today) continue;
         const vol = Number((t as any).volume ?? 0);
         if (!Number.isFinite(vol) || vol <= 0) continue;

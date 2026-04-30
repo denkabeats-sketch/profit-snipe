@@ -221,7 +221,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                         <span
                           className={cn(
                             "text-[9px] font-black font-mono px-1.5 py-0.5 rounded border",
-                            totalHits >= 3
+                            totalHits >= 5
                               ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
                               : "text-red-300 border-red-400/40 bg-red-400/10",
                           )}

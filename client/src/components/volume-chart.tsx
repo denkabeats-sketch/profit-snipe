@@ -848,7 +848,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                   </h4>
                   <span className={cn(
                     "text-[10px] font-black font-mono px-2 py-0.5 rounded border",
-                    passCount >= 3
+                    passCount >= 5
                       ? "text-[hsl(var(--warning))] border-[hsl(var(--warning))]/40 bg-[hsl(var(--warning))]/10"
                       : "text-muted-foreground border-muted/30"
                   )}>
