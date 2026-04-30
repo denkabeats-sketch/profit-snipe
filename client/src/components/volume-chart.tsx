@@ -276,6 +276,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         puts: agg.puts,
         total: agg.calls + agg.puts,
       }))
+      .filter((r) => r.total > 0)
       .sort((a, b) => b.total - a.total)
       .slice(0, 8);
 
@@ -382,7 +383,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
           )}
         </div>
         <div className="flex-1 w-full min-h-[250px]">
-          {distribution.debug.rows > 0 ? (
+          {distribution.chartData.length > 0 ? (
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={distribution.chartData} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
                 <XAxis 
@@ -419,7 +420,9 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             </ResponsiveContainer>
           ) : (
             <div className="w-full h-full flex items-center justify-center text-muted-foreground text-sm">
-              Insufficient data
+              {distribution.debug.rows > 0
+                ? `${distribution.debug.rows} row${distribution.debug.rows === 1 ? "" : "s"} — awaiting call/put volume`
+                : "Waiting for live alerts…"}
             </div>
           )}
         </div>
