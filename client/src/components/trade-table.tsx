@@ -39,16 +39,31 @@ function formatLargeNotional(notional: number): string {
 
 export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableProps) {
   const { watchlist, addToWatchlist, removeFromWatchlist } = useWatchlist();
-  const { visibleTrades, hiddenCount } = useMemo(() => {
-    const sorted = [...trades].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  const { visibleTrades, hiddenCount, receivedCount, filteredCount, firstSymbol } = useMemo(() => {
+    const normalized = (trades ?? []).map((t: any) => ({
+      ...t,
+      symbol: t.symbol ?? t.ticker ?? "",
+      optionType: t.optionType ?? t.option_type ?? "",
+      rankScore: t.rankScore ?? t.rank_score ?? t.rank ?? null,
+      openInterest: t.openInterest ?? t.open_interest ?? t.oi ?? 0,
+      impliedVolatility: t.impliedVolatility ?? t.implied_volatility ?? t.iv ?? 0,
+      timestamp: t.timestamp ?? t.created_at ?? t.createdAt ?? new Date().toISOString(),
+    }));
+    const sorted = [...normalized].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
     let filtered = sorted;
     if (filterType !== "ALL") {
       filtered = filterType === "WATCHLIST"
         ? filtered.filter(t => watchlist.some(w => w.symbol === t.symbol))
-        : filtered.filter(t => t.optionType.toUpperCase() === filterType);
+        : filtered.filter(t => String(t.optionType ?? "").toUpperCase() === filterType);
     }
     const limit = PLAN_LIMITS[plan].alertsVisible;
-    return { visibleTrades: filtered.slice(0, limit), hiddenCount: Math.max(0, filtered.length - limit) };
+    return {
+      visibleTrades: filtered.slice(0, limit),
+      hiddenCount: Math.max(0, filtered.length - limit),
+      receivedCount: sorted.length,
+      filteredCount: filtered.length,
+      firstSymbol: sorted[0]?.symbol ?? "n/a",
+    };
   }, [trades, filterType, watchlist, plan]);
 
   const isWatched = (symbol: string) => watchlist.some(w => w.symbol === symbol);
@@ -101,7 +116,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const stockPrice  = Number(trade.stockPrice);
                 const orbHigh   = Number(trade.openingHigh);
                 const orbLow    = Number(trade.openingLow);
-                const isCall    = trade.optionType.toUpperCase() === "CALL";
+                const isCall    = String(trade.optionType ?? "").toUpperCase() === "CALL";
 
                 // 5-condition scoring — UI thresholds mirror server COND_* values
                 const cOrb        = stockPrice > 0 && orbHigh > 0 && orbLow > 0 && (isCall ? stockPrice > orbHigh : stockPrice < orbLow);
@@ -230,7 +245,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                       </div>
                     </td>
                     <td className="px-2 sm:px-4 py-3 text-right font-medium">
-                      ${Number(trade.strikePrice).toFixed(1)}
+                      ${Number(trade.strikePrice ?? 0).toFixed(1)}
                     </td>
                     <td className="px-2 sm:px-4 py-3 text-right font-mono">
                       <div className="flex flex-col items-end gap-1">
@@ -242,7 +257,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                           markPrice: trade.markPrice ? Number(trade.markPrice) : null,
                           fillPrice: trade.fillPrice ? Number(trade.fillPrice) : null,
                           expectedPrice: trade.expectedPrice ? Number(trade.expectedPrice) : null,
-                          tradeType: trade.tradeType as "BUY" | "SELL"
+                          tradeType: String(trade.tradeType ?? "BUY").toUpperCase() === "SELL" ? "SELL" : "BUY"
                         }).toFixed(2)}
                         </div>
                       </div>
@@ -283,6 +298,11 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                   </td>
                 </tr>
               )}
+              <tr>
+                <td colSpan={11} className="px-4 py-2 text-[10px] text-muted-foreground/70 border-t border-border/30">
+                  rows received: {receivedCount} | rows after filter: {filteredCount} | active tab: {filterType} | first symbol: {firstSymbol}
+                </td>
+              </tr>
               </>
             )}
           </tbody>
