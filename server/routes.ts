@@ -6325,6 +6325,352 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     }
   });
 
+  // -------------------- PROFITABILITY + CAPITAL EFFICIENCY --------------------
+  // Read-only analytics endpoints over optionTrades JOIN backtestPositions.
+  // Do NOT change emit policy, sizing, or core scoring without explicit data evidence.
+
+  let pnlSummaryCache: { value: any; expiresAt: number } | null = null;
+  app.get("/api/pnl-summary", async (req, res) => {
+    try {
+      if (pnlSummaryCache && pnlSummaryCache.expiresAt > Date.now()) {
+        return res.json(pnlSummaryCache.value);
+      }
+      const reqDays = Number(req.query?.days);
+      const days = Number.isFinite(reqDays) && reqDays > 0 ? Math.min(60, Math.floor(reqDays)) : 5;
+
+      // Per-alert P/L join. backtest_positions.alert_id → option_trades.id.
+      // hold_minutes is NULL while OPEN; computed on close.
+      // Using existing columns only — no MFE/peak persistence in this iteration.
+      const rows: any = await db.execute(sql`
+        SELECT
+          DATE(timezone('America/New_York', ${optionTrades.timestamp}))::text  AS et_date,
+          ${optionTrades.id}                                                   AS alert_id,
+          ${optionTrades.symbol}                                               AS symbol,
+          ${optionTrades.optionType}                                           AS option_type,
+          ${optionTrades.rankScore}::numeric                                   AS score,
+          ${optionTrades.rankLabel}                                            AS label,
+          ${optionTrades.timestamp}                                            AS alerted_at,
+          bp.entry_price::numeric                                              AS entry_premium,
+          bp.exit_price::numeric                                               AS exit_premium,
+          bp.pnl_pct::numeric                                                  AS pnl_pct,
+          bp.exit_reason                                                       AS exit_reason,
+          bp.status                                                            AS status,
+          bp.entry_time                                                        AS entry_time,
+          bp.exit_time                                                         AS exit_time,
+          CASE WHEN bp.exit_time IS NOT NULL AND bp.entry_time IS NOT NULL
+               THEN EXTRACT(EPOCH FROM (bp.exit_time - bp.entry_time)) / 60.0
+               ELSE NULL END                                                   AS hold_minutes
+        FROM ${optionTrades}
+        LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
+        WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND DATE(timezone('America/New_York', ${optionTrades.timestamp}))
+              >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
+        ORDER BY ${optionTrades.timestamp} DESC
+      `).then((r: any) => r.rows ?? r);
+
+      type Row = {
+        et_date: string;
+        alert_id: number;
+        symbol: string;
+        option_type: string;
+        score: string | number | null;
+        label: string | null;
+        alerted_at: string;
+        entry_premium: string | number | null;
+        exit_premium: string | number | null;
+        pnl_pct: string | number | null;
+        exit_reason: string | null;
+        status: string | null;
+        entry_time: string | null;
+        exit_time: string | null;
+        hold_minutes: string | number | null;
+      };
+      const items: Row[] = rows ?? [];
+      const num = (v: any): number | null => {
+        if (v == null) return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
+
+      // Per-day rollup
+      const byDate = new Map<string, Row[]>();
+      for (const r of items) {
+        if (!byDate.has(r.et_date)) byDate.set(r.et_date, []);
+        byDate.get(r.et_date)!.push(r);
+      }
+      const sessions = [...byDate.entries()]
+        .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+        .map(([date, rs]) => {
+          const closed = rs.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+          const wins = closed.filter((r) => (num(r.pnl_pct) ?? 0) > 0);
+          const losses = closed.filter((r) => (num(r.pnl_pct) ?? 0) < 0);
+          const flats = closed.length - wins.length - losses.length;
+          const open = rs.filter((r) => (r.status ?? "") === "OPEN").length;
+          const sumPnl = closed.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0);
+          const avgPnlPct = closed.length ? sumPnl / closed.length : null;
+          const avgWinPct = wins.length
+            ? wins.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / wins.length
+            : null;
+          const avgLossPct = losses.length
+            ? losses.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / losses.length
+            : null;
+          const avgHoldMin = closed.length
+            ? closed.reduce((a, r) => a + (num(r.hold_minutes) ?? 0), 0) / closed.length
+            : null;
+          return {
+            date,
+            alerts: rs.length,
+            closed: closed.length,
+            open,
+            wins: wins.length,
+            losses: losses.length,
+            flats,
+            winRatePct: closed.length ? Math.round((wins.length / closed.length) * 1000) / 10 : null,
+            avgPnlPct: avgPnlPct != null ? Math.round(avgPnlPct * 10) / 10 : null,
+            avgWinPct: avgWinPct != null ? Math.round(avgWinPct * 10) / 10 : null,
+            avgLossPct: avgLossPct != null ? Math.round(avgLossPct * 10) / 10 : null,
+            avgHoldMin: avgHoldMin != null ? Math.round(avgHoldMin * 10) / 10 : null,
+          };
+        });
+
+      // Top-line + tails
+      const allClosed = items.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+      const sortedByPnl = [...allClosed].sort((a, b) => (num(b.pnl_pct) ?? 0) - (num(a.pnl_pct) ?? 0));
+      const top = sortedByPnl.slice(0, 5).map((r) => ({
+        date: r.et_date,
+        symbol: r.symbol,
+        optionType: r.option_type,
+        score: num(r.score),
+        label: r.label,
+        entryPremium: num(r.entry_premium),
+        exitPremium: num(r.exit_premium),
+        pnlPct: num(r.pnl_pct),
+        holdMin: num(r.hold_minutes),
+        exitReason: r.exit_reason,
+      }));
+      const worst = [...sortedByPnl].reverse().slice(0, 5).map((r) => ({
+        date: r.et_date,
+        symbol: r.symbol,
+        optionType: r.option_type,
+        score: num(r.score),
+        label: r.label,
+        entryPremium: num(r.entry_premium),
+        exitPremium: num(r.exit_premium),
+        pnlPct: num(r.pnl_pct),
+        holdMin: num(r.hold_minutes),
+        exitReason: r.exit_reason,
+      }));
+
+      const out = {
+        ok: true,
+        days,
+        totals: {
+          alerts: items.length,
+          closed: allClosed.length,
+          open: items.filter((r) => (r.status ?? "") === "OPEN").length,
+          wins: allClosed.filter((r) => (num(r.pnl_pct) ?? 0) > 0).length,
+          losses: allClosed.filter((r) => (num(r.pnl_pct) ?? 0) < 0).length,
+          winRatePct: allClosed.length
+            ? Math.round((allClosed.filter((r) => (num(r.pnl_pct) ?? 0) > 0).length / allClosed.length) * 1000) / 10
+            : null,
+          avgPnlPct: allClosed.length
+            ? Math.round((allClosed.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / allClosed.length) * 10) / 10
+            : null,
+        },
+        sessions,
+        topProfitOpportunities: top,
+        worstPerformers: worst,
+        sampleSizeWarning: allClosed.length < 30
+          ? `n=${allClosed.length} closed trades; statistical confidence is low until n≥30. Treat as directional only.`
+          : null,
+      };
+      pnlSummaryCache = { value: out, expiresAt: Date.now() + 30_000 };
+      res.json(out);
+    } catch (err) {
+      console.error("pnl-summary error:", err);
+      res.status(500).json({ ok: false, message: "pnl summary failed", error: String(err) });
+    }
+  });
+
+  let scoreBucketsCache: { value: any; expiresAt: number } | null = null;
+  app.get("/api/score-buckets", async (req, res) => {
+    try {
+      if (scoreBucketsCache && scoreBucketsCache.expiresAt > Date.now()) {
+        return res.json(scoreBucketsCache.value);
+      }
+      const reqDays = Number(req.query?.days);
+      const days = Number.isFinite(reqDays) && reqDays > 0 ? Math.min(60, Math.floor(reqDays)) : 5;
+
+      // optionTrades.timestamp is `timestamp without time zone` storing UTC wall-clock;
+      // convert via AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York' so HOUR/DOW are
+      // ET-local (e.g. 14:17 UTC trade -> ET hour 10).
+      const rows: any = await db.execute(sql`
+        SELECT
+          ${optionTrades.symbol}                                              AS symbol,
+          ${optionTrades.rankLabel}                                           AS label,
+          ${optionTrades.rankScore}::numeric                                  AS score,
+          ${optionTrades.timestamp}                                           AS alerted_at,
+          EXTRACT(DOW  FROM (${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::int AS dow,
+          EXTRACT(HOUR FROM (${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::int AS hour_et,
+          bp.pnl_pct::numeric                                                 AS pnl_pct,
+          bp.status                                                           AS status
+        FROM ${optionTrades}
+        LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
+        WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
+              >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
+      `).then((r: any) => r.rows ?? r);
+
+      const num = (v: any): number | null => {
+        if (v == null) return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
+      type R = { symbol: string; label: string | null; score: any; dow: number; hour_et: number; pnl_pct: any; status: string | null };
+      const items: R[] = rows ?? [];
+
+      const closed = items.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+      function bucketStats(filter: (r: R) => boolean) {
+        const subset = closed.filter(filter);
+        const wins = subset.filter((r) => (num(r.pnl_pct) ?? 0) > 0);
+        const losses = subset.filter((r) => (num(r.pnl_pct) ?? 0) < 0);
+        const totalAlerts = items.filter(filter).length;
+        const sum = subset.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0);
+        return {
+          alerts: totalAlerts,
+          closed: subset.length,
+          wins: wins.length,
+          losses: losses.length,
+          winRatePct: subset.length ? Math.round((wins.length / subset.length) * 1000) / 10 : null,
+          avgPnlPct: subset.length ? Math.round((sum / subset.length) * 10) / 10 : null,
+        };
+      }
+
+      const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const out = {
+        ok: true,
+        days,
+        byLabel: {
+          "A+": bucketStats((r) => r.label === "A+"),
+          A: bucketStats((r) => r.label === "A"),
+        },
+        bySymbol: [...new Set(items.map((r) => r.symbol))]
+          .map((sym) => ({ symbol: sym, ...bucketStats((r) => r.symbol === sym) }))
+          .sort((a, b) => b.alerts - a.alerts),
+        byWeekday: [0, 1, 2, 3, 4, 5, 6]
+          .map((dow) => ({ dow, name: dayNames[dow]!, ...bucketStats((r) => r.dow === dow) }))
+          .filter((d) => d.alerts > 0),
+        byHourEt: Array.from({ length: 24 }, (_, h) => h)
+          .map((hr) => ({ hour: hr, ...bucketStats((r) => r.hour_et === hr) }))
+          .filter((h) => h.alerts > 0),
+        sampleSizeWarning: closed.length < 30
+          ? `n=${closed.length} closed trades; per-bucket win rates are advisory only until n≥30 per bucket.`
+          : null,
+      };
+      scoreBucketsCache = { value: out, expiresAt: Date.now() + 30_000 };
+      res.json(out);
+    } catch (err) {
+      console.error("score-buckets error:", err);
+      res.status(500).json({ ok: false, message: "score buckets failed", error: String(err) });
+    }
+  });
+
+  // Sizing recommendation derived from real per-label win rate. Returns multipliers,
+  // never modifies the live emit/order path. Honors current MAX_TRADE_COST and DAILY_CAPITAL.
+  app.get("/api/sizing-recommendation", async (req, res) => {
+    try {
+      const reqDays = Number(req.query?.days);
+      const days = Number.isFinite(reqDays) && reqDays > 0 ? Math.min(60, Math.floor(reqDays)) : 10;
+
+      const rows: any = await db.execute(sql`
+        SELECT
+          ${optionTrades.rankLabel}     AS label,
+          bp.pnl_pct::numeric           AS pnl_pct,
+          bp.entry_price::numeric       AS entry_premium,
+          bp.status                     AS status
+        FROM ${optionTrades}
+        LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
+        WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND DATE(timezone('America/New_York', ${optionTrades.timestamp}))
+              >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
+      `).then((r: any) => r.rows ?? r);
+
+      const dailyCapUsd = getDailyCapitalLimitUsd();
+      const num = (v: any): number | null => {
+        if (v == null) return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
+      const items = (rows ?? []) as Array<{ label: string; pnl_pct: any; entry_premium: any; status: string | null }>;
+      const closed = items.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+      function bucket(label: "A+" | "A") {
+        const subset = closed.filter((r) => r.label === label);
+        const wins = subset.filter((r) => (num(r.pnl_pct) ?? 0) > 0).length;
+        const winRate = subset.length ? wins / subset.length : null;
+        const avg = subset.length
+          ? subset.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / subset.length
+          : null;
+        const expectancy = avg; // average % per closed trade in this bucket
+        return { label, n: subset.length, winRate, expectancy };
+      }
+      const aPlus = bucket("A+");
+      const a = bucket("A");
+
+      // Multiplier policy:
+      //  - Default 1.0 when sample is too small (n<30 per bucket).
+      //  - When sample sufficient and expectancy positive, scale up to a cap.
+      //  - Never propose >2.0x (hard ceiling for safety even with great data).
+      const SAMPLE_FLOOR = 30;
+      const HARD_CEIL = 2.0;
+      function multiplier(b: { n: number; winRate: number | null; expectancy: number | null }): number {
+        if (b.n < SAMPLE_FLOOR) return 1.0;
+        const wr = b.winRate ?? 0;
+        const ex = b.expectancy ?? 0;
+        if (ex <= 0 || wr <= 0.5) return 1.0;
+        // scale: 1.0 baseline; +0.25 per +5pp winRate above 50%; +0.25 per +10% expectancy above 0
+        let mult = 1.0 + Math.max(0, (wr - 0.5) / 0.05) * 0.25 + Math.max(0, ex / 10) * 0.25;
+        if (mult > HARD_CEIL) mult = HARD_CEIL;
+        return Math.round(mult * 100) / 100;
+      }
+
+      const aPlusMult = multiplier(aPlus);
+      const aMult = multiplier(a);
+
+      // Project capital usage if recommended sizing applied and fully consumed daily cap.
+      // We do NOT change anything on the live path — this is advisory output.
+      const out = {
+        ok: true,
+        days,
+        dailyCapUsd,
+        buckets: {
+          "A+": {
+            sampleSize: aPlus.n,
+            winRatePct: aPlus.winRate != null ? Math.round(aPlus.winRate * 1000) / 10 : null,
+            avgPnlPct: aPlus.expectancy != null ? Math.round(aPlus.expectancy * 10) / 10 : null,
+            sizingMultiplier: aPlusMult,
+          },
+          A: {
+            sampleSize: a.n,
+            winRatePct: a.winRate != null ? Math.round(a.winRate * 1000) / 10 : null,
+            avgPnlPct: a.expectancy != null ? Math.round(a.expectancy * 10) / 10 : null,
+            sizingMultiplier: aMult,
+          },
+        },
+        applied: false,
+        applyNote:
+          "Advisory only. The live emit and paper-order paths are unchanged. " +
+          "Recommendation requires n>=30 closed trades per bucket before any code change.",
+        sampleSizeWarning: closed.length < SAMPLE_FLOOR
+          ? `n=${closed.length} closed trades total; per-bucket multipliers are pinned to 1.0 until n>=${SAMPLE_FLOOR} per bucket.`
+          : null,
+      };
+      res.json(out);
+    } catch (err) {
+      console.error("sizing-recommendation error:", err);
+      res.status(500).json({ ok: false, message: "sizing recommendation failed", error: String(err) });
+    }
+  });
+
   app.get("/api/debug/system-proof", async (_req, res) => {
     if (process.env.NODE_ENV !== "development") {
       return res.status(403).json({ message: "Debug endpoint is development-only" });

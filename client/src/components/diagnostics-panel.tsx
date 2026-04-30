@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Card } from "./ui-elements";
-import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Timer } from "lucide-react";
+import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Target, Timer, TrendingUp } from "lucide-react";
 
 interface DailySession {
   date: string;
@@ -27,6 +27,41 @@ interface DailySummaryResponse {
     aPlus: number;
     a: number;
   };
+}
+
+interface PnlSummaryResponse {
+  ok: boolean;
+  days: number;
+  totals: {
+    alerts: number;
+    closed: number;
+    open: number;
+    wins: number;
+    losses: number;
+    winRatePct: number | null;
+    avgPnlPct: number | null;
+  };
+  topProfitOpportunities: Array<{
+    date: string; symbol: string; optionType: string; label: string | null;
+    score: number | null; pnlPct: number | null; holdMin: number | null; exitReason: string | null;
+  }>;
+  worstPerformers: Array<{
+    date: string; symbol: string; optionType: string; label: string | null;
+    score: number | null; pnlPct: number | null; holdMin: number | null; exitReason: string | null;
+  }>;
+  sampleSizeWarning: string | null;
+}
+
+interface SizingRecommendationResponse {
+  ok: boolean;
+  dailyCapUsd: number;
+  buckets: {
+    "A+": { sampleSize: number; winRatePct: number | null; avgPnlPct: number | null; sizingMultiplier: number };
+    A: { sampleSize: number; winRatePct: number | null; avgPnlPct: number | null; sizingMultiplier: number };
+  };
+  applied: boolean;
+  applyNote: string;
+  sampleSizeWarning: string | null;
 }
 
 interface ScannerHealthResponse {
@@ -104,6 +139,16 @@ export function DiagnosticsPanel() {
     queryKey: ["/api/daily-summary?days=5"],
     refetchInterval: 60_000,
     staleTime: 30_000,
+  });
+  const { data: pnl } = useQuery<PnlSummaryResponse>({
+    queryKey: ["/api/pnl-summary?days=5"],
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+  const { data: sizing } = useQuery<SizingRecommendationResponse>({
+    queryKey: ["/api/sizing-recommendation?days=10"],
+    refetchInterval: 5 * 60_000,
+    staleTime: 60_000,
   });
 
   const rank = data?.diagnostics?.rank;
@@ -225,6 +270,108 @@ export function DiagnosticsPanel() {
           <span className="font-bold text-emerald-400">
             {debug.lastTradeSymbol} · {formatRelative(debug.lastTradeTime)}
           </span>
+        </div>
+      )}
+
+      {/* P/L summary */}
+      {pnl?.totals && (
+        <div className="mt-2 p-2 rounded-md bg-background/40 border border-border/30">
+          <div className="flex items-center gap-1.5 mb-1.5">
+            <TrendingUp className="w-3 h-3 text-emerald-400" />
+            <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">
+              P/L (last {pnl.days}d)
+            </span>
+            {pnl.sampleSizeWarning && (
+              <span className="ml-auto text-[8px] text-amber-400" title={pnl.sampleSizeWarning}>
+                n={pnl.totals.closed} (low)
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-[10px] font-mono">
+            <div className="flex flex-col">
+              <span className="text-[8px] text-muted-foreground uppercase">Closed</span>
+              <span className="font-bold text-foreground">
+                {pnl.totals.closed} <span className="text-muted-foreground/70">+ {pnl.totals.open} open</span>
+              </span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-[8px] text-muted-foreground uppercase">Win Rate</span>
+              <span className={"font-bold " + ((pnl.totals.winRatePct ?? 0) >= 50 ? "text-emerald-400" : "text-amber-400")}>
+                {pnl.totals.winRatePct != null ? `${pnl.totals.winRatePct}%` : "—"}
+              </span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-[8px] text-muted-foreground uppercase">Avg PnL</span>
+              <span className={"font-bold " + ((pnl.totals.avgPnlPct ?? 0) >= 0 ? "text-emerald-400" : "text-red-400")}>
+                {pnl.totals.avgPnlPct != null ? `${pnl.totals.avgPnlPct > 0 ? "+" : ""}${pnl.totals.avgPnlPct}%` : "—"}
+              </span>
+            </div>
+          </div>
+          {pnl.topProfitOpportunities.length > 0 && (
+            <div className="mt-1.5 pt-1.5 border-t border-border/30">
+              <div className="text-[8px] text-emerald-400 uppercase tracking-widest mb-0.5">Top Profit</div>
+              {pnl.topProfitOpportunities.slice(0, 3).map((t, i) => (
+                <div key={`top-${i}`} className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-muted-foreground truncate">
+                    {t.symbol} {t.optionType.slice(0, 1)} {t.label}{t.score}
+                  </span>
+                  <span className="text-emerald-400 font-bold ml-2">
+                    {t.pnlPct != null ? `+${t.pnlPct.toFixed(1)}%` : "—"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {pnl.worstPerformers.length > 0 && pnl.worstPerformers.some((w) => (w.pnlPct ?? 0) < 0) && (
+            <div className="mt-1.5 pt-1.5 border-t border-border/30">
+              <div className="text-[8px] text-red-400 uppercase tracking-widest mb-0.5">Worst</div>
+              {pnl.worstPerformers.slice(0, 3).filter((w) => (w.pnlPct ?? 0) < 0).map((t, i) => (
+                <div key={`worst-${i}`} className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-muted-foreground truncate">
+                    {t.symbol} {t.optionType.slice(0, 1)} {t.label}{t.score}
+                  </span>
+                  <span className="text-red-400 font-bold ml-2">
+                    {t.pnlPct != null ? `${t.pnlPct.toFixed(1)}%` : "—"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sizing recommendation */}
+      {sizing && (
+        <div className="mt-2 p-2 rounded-md bg-background/40 border border-border/30">
+          <div className="flex items-center gap-1.5 mb-1.5">
+            <Target className="w-3 h-3 text-blue-400" />
+            <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">
+              Sizing (advisory)
+            </span>
+            {!sizing.applied && (
+              <span className="ml-auto text-[8px] text-muted-foreground">not applied</span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[10px] font-mono">
+            {(["A+", "A"] as const).map((label) => {
+              const b = sizing.buckets[label];
+              const recommended = b.sizingMultiplier;
+              return (
+                <div key={label} className="flex flex-col p-1.5 rounded bg-background/50">
+                  <span className="text-[8px] text-muted-foreground uppercase">{label} band</span>
+                  <span className="font-bold text-foreground">
+                    {recommended.toFixed(2)}× <span className="text-muted-foreground/70 text-[9px]">size</span>
+                  </span>
+                  <span className="text-[8px] text-muted-foreground">
+                    n={b.sampleSize} · win {b.winRatePct ?? "—"}% · avg {b.avgPnlPct != null ? `${b.avgPnlPct > 0 ? "+" : ""}${b.avgPnlPct}%` : "—"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+          {sizing.sampleSizeWarning && (
+            <div className="mt-1 text-[8px] text-amber-400 leading-relaxed">{sizing.sampleSizeWarning}</div>
+          )}
         </div>
       )}
 
