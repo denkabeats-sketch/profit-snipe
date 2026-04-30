@@ -1347,6 +1347,9 @@ const ticksBelowOrb: Record<string, number> = {};
 const lastAlertTime: Record<string, number> = {};
 /** Per-symbol min gap between alerts — was 30m and starved the feed; 10m matches typical scan cadence. */
 const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+const SYMBOL_DUPLICATE_COOLDOWN_MS = 25 * 60 * 1000;
+const CONTRACT_DUPLICATE_COOLDOWN_MS = 60 * 60 * 1000;
+const SIGNATURE_WINDOW_MS = 90 * 60 * 1000;
 
 /** Same order of magnitude as storage `ORB_ROUNDING_EPS` — live spot vs locked ORB can tie at 2 decimals. */
 const SCANNER_ORB_LIVE_EPS = 0.0005;
@@ -1356,6 +1359,176 @@ const SCANNER_ORB_LIVE_EPS = 0.0005;
 // (e.g., DIS CALL at 6:49 PM then DIS PUT at 6:52 PM — that was today's primary loss pattern).
 const lastAlertDirection: Record<string, "CALL" | "PUT"> = {};
 const DIRECTION_LOCK_MS = 15 * 60 * 1000;
+
+function etTimeBucketKey(atMs: number, bucketMinutes = 30): string {
+  const d = new Date(atMs);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const y = get("year");
+  const m = get("month");
+  const day = get("day");
+  const hour = Number(get("hour"));
+  const minute = Number(get("minute"));
+  const bucketMin = Number.isFinite(minute) ? Math.floor(minute / bucketMinutes) * bucketMinutes : 0;
+  return `${y}-${m}-${day} ${String(hour).padStart(2, "0")}:${String(bucketMin).padStart(2, "0")}`;
+}
+
+function buildAlertSignature(trade: any, atMs: number): string {
+  const symbol = String(trade.symbol ?? "").toUpperCase();
+  const expiration = String(trade.expirationDate ?? "");
+  const strike = Number(trade.strikePrice ?? 0).toFixed(2);
+  const callPut = String(trade.optionType ?? "").toUpperCase();
+  const direction = callPut === "CALL" ? "BREAKOUT_UP" : "BREAKOUT_DOWN";
+  const bucket = etTimeBucketKey(atMs, 30);
+  return `${symbol}_${expiration}_${strike}_${callPut}_${bucket}_${direction}`;
+}
+
+function breakoutExtensionPct(row: any): number {
+  const stock = Number(row?.stockPrice ?? 0);
+  const high = Number(row?.openingHigh ?? 0);
+  const low = Number(row?.openingLow ?? 0);
+  const t = String(row?.optionType ?? "").toUpperCase();
+  if (!Number.isFinite(stock) || stock <= 0) return 0;
+  if (t === "CALL" && Number.isFinite(high) && high > 0) return Math.max(0, (stock - high) / high);
+  if (t === "PUT" && Number.isFinite(low) && low > 0) return Math.max(0, (low - stock) / low);
+  return 0;
+}
+
+function hasMaterialImprovement(current: any, previous: any, currentScore: number, previousScore: number): boolean {
+  const scoreDiff = currentScore - previousScore;
+  if (scoreDiff >= 10) return true;
+  const prevVol = Number(previous?.volume ?? 0);
+  const curVol = Number(current?.volume ?? 0);
+  if (prevVol > 0 && curVol > prevVol * 1.3) return true;
+  const prevGamma = Number(previous?.gamma ?? 0);
+  const curGamma = Number(current?.gamma ?? 0);
+  if (Number.isFinite(prevGamma) && Number.isFinite(curGamma) && curGamma > prevGamma + Math.max(0.002, prevGamma * 0.2)) return true;
+  const extDiff = breakoutExtensionPct(current) - breakoutExtensionPct(previous);
+  if (extDiff >= 0.0015) return true;
+  const prevDir = String(previous?.optionType ?? "").toUpperCase();
+  const curDir = String(current?.optionType ?? "").toUpperCase();
+  if (prevDir && curDir && prevDir !== curDir) return true;
+  return false;
+}
+
+async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: number): Promise<{ blocked: boolean; reason?: string }> {
+  const symbol = String(trade.symbol ?? "").toUpperCase();
+  const expirationDate = String(trade.expirationDate ?? "");
+  const strikePrice = Number(trade.strikePrice ?? 0).toFixed(2);
+  const optionType = String(trade.optionType ?? "").toUpperCase();
+  const signature = buildAlertSignature(trade, atMs);
+
+  const contractCutoff = new Date(atMs - CONTRACT_DUPLICATE_COOLDOWN_MS);
+  const symbolCutoff = new Date(atMs - SYMBOL_DUPLICATE_COOLDOWN_MS);
+  const signatureCutoff = new Date(atMs - SIGNATURE_WINDOW_MS);
+
+  const [recentContract, recentSymbol] = await Promise.all([
+    db.select({
+      symbol: optionTrades.symbol,
+      expirationDate: optionTrades.expirationDate,
+      strikePrice: optionTrades.strikePrice,
+      optionType: optionTrades.optionType,
+      volume: optionTrades.volume,
+      gamma: optionTrades.gamma,
+      stockPrice: optionTrades.stockPrice,
+      openingHigh: optionTrades.openingHigh,
+      openingLow: optionTrades.openingLow,
+      rankScore: optionTrades.rankScore,
+      timestamp: optionTrades.timestamp,
+    })
+      .from(optionTrades)
+      .where(and(
+        eq(optionTrades.symbol, symbol),
+        eq(optionTrades.expirationDate, expirationDate),
+        eq(optionTrades.strikePrice, strikePrice),
+        eq(optionTrades.optionType, optionType),
+        gt(optionTrades.timestamp, contractCutoff),
+      ))
+      .orderBy(desc(optionTrades.timestamp))
+      .limit(1),
+    db.select({
+      symbol: optionTrades.symbol,
+      expirationDate: optionTrades.expirationDate,
+      strikePrice: optionTrades.strikePrice,
+      optionType: optionTrades.optionType,
+      volume: optionTrades.volume,
+      gamma: optionTrades.gamma,
+      stockPrice: optionTrades.stockPrice,
+      openingHigh: optionTrades.openingHigh,
+      openingLow: optionTrades.openingLow,
+      rankScore: optionTrades.rankScore,
+      timestamp: optionTrades.timestamp,
+    })
+      .from(optionTrades)
+      .where(and(
+        eq(optionTrades.symbol, symbol),
+        gt(optionTrades.timestamp, symbolCutoff),
+      ))
+      .orderBy(desc(optionTrades.timestamp))
+      .limit(1),
+  ]);
+
+  const candidateRows = await db.select({
+    symbol: optionTrades.symbol,
+    expirationDate: optionTrades.expirationDate,
+    strikePrice: optionTrades.strikePrice,
+    optionType: optionTrades.optionType,
+    timestamp: optionTrades.timestamp,
+    rankScore: optionTrades.rankScore,
+    volume: optionTrades.volume,
+    gamma: optionTrades.gamma,
+    stockPrice: optionTrades.stockPrice,
+    openingHigh: optionTrades.openingHigh,
+    openingLow: optionTrades.openingLow,
+  })
+    .from(optionTrades)
+    .where(and(eq(optionTrades.symbol, symbol), gt(optionTrades.timestamp, signatureCutoff)))
+    .orderBy(desc(optionTrades.timestamp))
+    .limit(12);
+
+  const hasSignatureDuplicate = candidateRows.some((r) => buildAlertSignature(r, new Date(r.timestamp as any).getTime()) === signature);
+  if (hasSignatureDuplicate) {
+    const prev = candidateRows[0];
+    const prevScore = Number(prev?.rankScore ?? 0);
+    const scoreDiff = score - prevScore;
+    const prevVol = Number(prev?.volume ?? 0);
+    const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
+    console.warn(`REPEAT_BLOCK ticker=${symbol} reason=duplicate_signature lastAlertTime=${new Date(prev?.timestamp as any).toISOString()} scoreDiff=${scoreDiff.toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
+    return { blocked: true, reason: "duplicate_signature" };
+  }
+
+  if (recentContract.length > 0) {
+    const prev = recentContract[0];
+    const prevScore = Number(prev?.rankScore ?? 0);
+    if (!hasMaterialImprovement(trade, prev, score, prevScore)) {
+      const prevVol = Number(prev?.volume ?? 0);
+      const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
+      console.warn(`REPEAT_BLOCK ticker=${symbol} reason=contract_cooldown lastAlertTime=${new Date(prev.timestamp as any).toISOString()} scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
+      return { blocked: true, reason: "contract_cooldown" };
+    }
+  }
+
+  if (recentSymbol.length > 0) {
+    const prev = recentSymbol[0];
+    const prevScore = Number(prev?.rankScore ?? 0);
+    if (!hasMaterialImprovement(trade, prev, score, prevScore)) {
+      const prevVol = Number(prev?.volume ?? 0);
+      const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
+      console.warn(`REPEAT_BLOCK ticker=${symbol} reason=symbol_cooldown lastAlertTime=${new Date(prev.timestamp as any).toISOString()} scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
+      return { blocked: true, reason: "symbol_cooldown" };
+    }
+  }
+
+  return { blocked: false };
+}
 
 /** Rotate who is "first" among symbols tied on cooldown so every ticker gets regular priority. */
 let scannerRotationCursor = 0;
@@ -5272,6 +5445,14 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           return;
         }
 
+        const duplicateGateImmediate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
+        if (duplicateGateImmediate.blocked) {
+          scannerDiagnostics.rank.lastBlockReason = duplicateGateImmediate.reason ?? "duplicate";
+          scannerDiagnostics.lastOutcome = "rank_blocked";
+          scannerDiagnostics.rank.blockedByRank += 1;
+          return;
+        }
+
         scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
         scannerDiagnostics.rank.capitalRemainingUsd = ev.remainingAfter;
         scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
@@ -5363,6 +5544,14 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           reason: `sideways_filter:${sidewaysSelected.reason}`,
         });
         scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sidewaysSelected.reason}`;
+        scannerDiagnostics.lastOutcome = "rank_blocked";
+        scannerDiagnostics.rank.blockedByRank += 1;
+        return;
+      }
+
+      const duplicateGateBuffered = await evaluateDuplicateAlertGate(selected.trade as any, selected.score, nowMs);
+      if (duplicateGateBuffered.blocked) {
+        scannerDiagnostics.rank.lastBlockReason = duplicateGateBuffered.reason ?? "duplicate";
         scannerDiagnostics.lastOutcome = "rank_blocked";
         scannerDiagnostics.rank.blockedByRank += 1;
         return;
@@ -6445,21 +6634,38 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
   app.get("/api/volume-distribution", async (_req, res) => {
     try {
-      const now = Date.now();
-      const flow =
-        Object.keys(optionsFlowCache.data).length > 0 && now - optionsFlowCache.ts < OPTIONS_FLOW_TTL
-          ? optionsFlowCache.data
-          : await fetchOptionsFlow();
+      // Use the same persisted live-trade feed that drives dashboard/backtest so
+      // volume distribution cannot drift onto stale/deprecated flow snapshots.
+      const today = todayET();
+      const trades = await storage.getLatestTrades(600);
+      const bySymbol: Record<string, { callVolume: number; putVolume: number }> = {};
+      for (const t of trades) {
+        const symbol = String((t as any).symbol ?? "").toUpperCase();
+        if (!symbol) continue;
+        const ts = new Date((t as any).timestamp as any);
+        if (Number.isNaN(ts.getTime())) continue;
+        const tsEt = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "America/New_York",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).format(ts);
+        if (tsEt !== today) continue;
+        const vol = Number((t as any).volume ?? 0);
+        if (!Number.isFinite(vol) || vol <= 0) continue;
+        if (!bySymbol[symbol]) bySymbol[symbol] = { callVolume: 0, putVolume: 0 };
+        const side = String((t as any).optionType ?? "").toUpperCase();
+        if (side === "CALL") bySymbol[symbol].callVolume += vol;
+        else if (side === "PUT") bySymbol[symbol].putVolume += vol;
+      }
 
-      const out = Object.entries(flow)
+      const out = Object.entries(bySymbol)
         .map(([symbol, row]) => {
-          const callVol = Number((row as any)?.callVol ?? 0);
-          const putVol = Number((row as any)?.putVol ?? 0);
-          const totalVolume = (Number.isFinite(callVol) ? callVol : 0) + (Number.isFinite(putVol) ? putVol : 0);
+          const totalVolume = row.callVolume + row.putVolume;
           return {
             symbol,
-            callVolume: Number.isFinite(callVol) ? callVol : 0,
-            putVolume: Number.isFinite(putVol) ? putVol : 0,
+            callVolume: row.callVolume,
+            putVolume: row.putVolume,
             totalVolume,
           };
         })
