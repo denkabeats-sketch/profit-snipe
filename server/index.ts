@@ -59,24 +59,24 @@ if (!process.env.POLYGON_API_KEY) {
   process.exit(1);
 }
 
-if (!process.env.BASE_URL) {
-  console.error("FATAL: BASE_URL environment variable is required");
-  process.exit(1);
+if (!process.env.BASE_URL && !process.env.APP_URL) {
+  process.env.BASE_URL = "https://profitsnipe.net";
+  process.env.APP_URL = process.env.BASE_URL;
+  console.warn("WARN: BASE_URL/APP_URL not set; defaulting to https://profitsnipe.net");
 }
 
-if (!process.env.SCHWAB_API_KEY) {
-  console.error("FATAL: SCHWAB_API_KEY environment variable is required");
-  throw new Error("Missing Schwab API config");
-}
-
-if (!process.env.SCHWAB_SECRET) {
-  console.error("FATAL: SCHWAB_SECRET environment variable is required");
+const hasSchwabConfig = Boolean(
+  (process.env.SCHWAB_API_KEY && process.env.SCHWAB_SECRET) ||
+  (process.env.SCHWAB_CLIENT_ID && process.env.SCHWAB_CLIENT_SECRET),
+);
+if (!hasSchwabConfig) {
+  console.error("FATAL: Missing Schwab API config (SCHWAB_API_KEY/SCHWAB_SECRET or SCHWAB_CLIENT_ID/SCHWAB_CLIENT_SECRET)");
   throw new Error("Missing Schwab API config");
 }
 
 if (!process.env.SCHWAB_REFRESH_TOKEN) {
-  console.error("FATAL: SCHWAB_REFRESH_TOKEN environment variable is required");
-  throw new Error("Missing Schwab API config");
+  // Not fatal: this system primarily hydrates per-user refresh tokens from DB runtime state.
+  console.warn("WARN: SCHWAB_REFRESH_TOKEN not set in env; relying on stored user tokens from app runtime state.");
 }
 
 if (!process.env.SCHWAB_CLIENT_ID) {
