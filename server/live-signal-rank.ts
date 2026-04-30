@@ -1418,17 +1418,39 @@ export function recordHourlyRankEmit(nowMs: number): void {
   }
 }
 
+/**
+ * B-band (score < 68) signals are guaranteed to be blocked at emit time by the
+ * `low_score` gate in `evaluateLiveAlertEmit`, so admitting them to the rolling
+ * buffer wastes capacity that A/A+ candidates need. Drop them at enqueue and
+ * return the action so the caller can record the block reason.
+ */
+export type EnqueueOutcome = "queued" | "rejected_low_score";
+
 export function enqueueLiveSignalBuffer(
   trade: LiveAlertInsertSnapshot,
   score: number,
   label: RankLabel,
   queuedAt: number,
-): void {
+): EnqueueOutcome {
+  if (label !== "A+" && label !== "A") {
+    return "rejected_low_score";
+  }
   const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
   liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
-  while (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
-    liveSignalBuffer.shift();
+  // Capacity-bound prune: when over capacity, evict the lowest-score / oldest entry first
+  // so a fresh higher-score signal never gets dropped in favor of an old A.
+  if (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
+    let worstIdx = 0;
+    for (let i = 1; i < liveSignalBuffer.length; i++) {
+      const cur = liveSignalBuffer[i]!;
+      const worst = liveSignalBuffer[worstIdx]!;
+      if (cur.score < worst.score || (cur.score === worst.score && cur.queuedAt < worst.queuedAt)) {
+        worstIdx = i;
+      }
+    }
+    liveSignalBuffer.splice(worstIdx, 1);
   }
+  return "queued";
 }
 
 /** Memory + buffer + optional counters for ops dashboards (rate-limit logs externally if needed). */
@@ -1492,7 +1514,10 @@ export async function selectBestBufferedSignal(
   const windowCutoff = nowMs - windowMs;
 
   for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-    if (liveSignalBuffer[i]!.queuedAt < windowCutoff) {
+    const e = liveSignalBuffer[i]!;
+    // Prune by age + drop any straggler B-band entry that may have been queued
+    // before the enqueue-time low-score gate landed. B-band is never emittable.
+    if (e.queuedAt < windowCutoff || (e.label !== "A+" && e.label !== "A")) {
       liveSignalBuffer.splice(i, 1);
     }
   }

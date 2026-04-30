@@ -1,6 +1,33 @@
 import { useQuery } from "@tanstack/react-query";
 import { Card } from "./ui-elements";
-import { Activity, AlertTriangle, Cpu, Database, Radio, Timer } from "lucide-react";
+import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Timer } from "lucide-react";
+
+interface DailySession {
+  date: string;
+  alerts: number;
+  avgScore: number | null;
+  maxScore: number | null;
+  avgPremium: number | null;
+  capitalUsd: number | null;
+  uniqueSymbols: number;
+  topSymbol: string | null;
+  topSymbolSharePct: number | null;
+  aPlus: number;
+  a: number;
+}
+
+interface DailySummaryResponse {
+  ok: boolean;
+  days: number;
+  sessions: DailySession[];
+  rollup: {
+    alerts: number;
+    capitalUsd: number;
+    avgScore: number | null;
+    aPlus: number;
+    a: number;
+  };
+}
 
 interface ScannerHealthResponse {
   ok: boolean;
@@ -72,6 +99,11 @@ export function DiagnosticsPanel() {
     queryKey: ["/api/scanner/health"],
     refetchInterval: 10_000,
     staleTime: 0,
+  });
+  const { data: summary } = useQuery<DailySummaryResponse>({
+    queryKey: ["/api/daily-summary?days=5"],
+    refetchInterval: 60_000,
+    staleTime: 30_000,
   });
 
   const rank = data?.diagnostics?.rank;
@@ -195,6 +227,53 @@ export function DiagnosticsPanel() {
           </span>
         </div>
       )}
+
+      {/* 5-day rolling session table */}
+      {summary?.sessions && summary.sessions.length > 0 && (
+        <div className="mt-2 p-2 rounded-md bg-background/40 border border-border/30">
+          <div className="flex items-center gap-1.5 mb-1.5">
+            <CalendarDays className="w-3 h-3 text-cyan-400" />
+            <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">
+              Last {summary.sessions.length} Sessions
+            </span>
+            <span className="ml-auto text-[9px] text-muted-foreground">
+              total {summary.rollup.alerts} · avg {summary.rollup.avgScore ?? "—"}
+            </span>
+          </div>
+          <div className="grid grid-cols-[auto_auto_auto_auto_auto] gap-x-2 gap-y-1 text-[10px] font-mono">
+            <div className="text-muted-foreground/70 text-[9px]">DATE</div>
+            <div className="text-muted-foreground/70 text-[9px] text-right">ALERTS</div>
+            <div className="text-muted-foreground/70 text-[9px] text-right">SCORE</div>
+            <div className="text-muted-foreground/70 text-[9px] text-right">CAP$</div>
+            <div className="text-muted-foreground/70 text-[9px] text-right">TOP %</div>
+            {summary.sessions.map((s) => (
+              <DailyRow key={s.date} session={s} />
+            ))}
+          </div>
+        </div>
+      )}
     </Card>
+  );
+}
+
+function DailyRow({ session }: { session: DailySession }) {
+  const concentrationHigh = (session.topSymbolSharePct ?? 0) >= 60;
+  return (
+    <>
+      <div className="text-foreground">{session.date.slice(5)}</div>
+      <div className="text-right text-emerald-400 font-bold">{session.alerts}</div>
+      <div className="text-right text-foreground">{session.avgScore ?? "—"}</div>
+      <div className="text-right text-foreground">
+        {session.capitalUsd != null ? `$${session.capitalUsd.toFixed(0)}` : "—"}
+      </div>
+      <div
+        className={
+          "text-right " + (concentrationHigh ? "text-amber-400 font-bold" : "text-muted-foreground")
+        }
+        title={session.topSymbol ?? ""}
+      >
+        {session.topSymbol ?? "—"} {session.topSymbolSharePct ?? 0}%
+      </div>
+    </>
   );
 }

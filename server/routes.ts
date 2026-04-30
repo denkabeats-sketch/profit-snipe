@@ -5544,8 +5544,14 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             decision: "BLOCKED",
             reason: `sideways_filter:${sideways.reason}`,
           });
+          bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
         } else {
-        enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
+          const enqueueOutcome = enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
+          if (enqueueOutcome === "rejected_low_score") {
+            // B-band signal rejected at the buffer door; record so the diagnostics panel
+            // attributes it correctly and we don't log a noisy emit-attempt downstream.
+            bumpRankBlockReason("low_score_buffer_prune");
+          }
         }
       }
 
@@ -6201,6 +6207,121 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       res.json(out);
     } catch (err) {
       res.status(500).json({ ok: false, message: "scanner health failed", error: String(err) });
+    }
+  });
+
+  // Daily summary: per-ET-date aggregate over the last N sessions for multi-day validation.
+  // Used by the dashboard diagnostics panel + by humans comparing trend / sideways / volatile / news days.
+  let dailySummaryCache: { value: any; expiresAt: number } | null = null;
+  app.get("/api/daily-summary", async (req, res) => {
+    try {
+      if (dailySummaryCache && dailySummaryCache.expiresAt > Date.now()) {
+        return res.json(dailySummaryCache.value);
+      }
+      const reqDays = Number(req.query?.days);
+      const days = Number.isFinite(reqDays) && reqDays > 0 ? Math.min(30, Math.floor(reqDays)) : 5;
+      // Aggregate every ranked alert for the last `days` sessions in ET. Capital used is
+      // sum(premium * 100) per row (one contract per alert is the system's working assumption).
+      const rows: Array<{
+        et_date: string;
+        alerts: number;
+        avg_score: number | null;
+        max_score: number | null;
+        min_score: number | null;
+        avg_premium: number | null;
+        capital_usd: number | null;
+        unique_symbols: number;
+        top_symbol: string | null;
+        top_symbol_share: number | null;
+        a_plus_count: number;
+        a_count: number;
+        first_alert_at: Date | null;
+        last_alert_at: Date | null;
+      }> = await db.execute(sql`
+        WITH per_day AS (
+          SELECT
+            DATE(timezone('America/New_York', ${optionTrades.timestamp}))::text AS et_date,
+            ${optionTrades.symbol}                                              AS symbol,
+            ${optionTrades.rankScore}::numeric                                  AS score,
+            ${optionTrades.rankLabel}                                           AS label,
+            ${optionTrades.premium}::numeric                                    AS premium,
+            ${optionTrades.timestamp}                                           AS ts
+          FROM ${optionTrades}
+          WHERE ${optionTrades.rankScore} IS NOT NULL
+            AND DATE(timezone('America/New_York', ${optionTrades.timestamp}))
+                >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
+        ),
+        per_symbol AS (
+          SELECT et_date, symbol, COUNT(*)::int AS n
+          FROM per_day GROUP BY et_date, symbol
+        ),
+        top_symbol AS (
+          SELECT DISTINCT ON (et_date) et_date, symbol AS top_symbol, n AS top_symbol_count
+          FROM per_symbol ORDER BY et_date, n DESC, symbol ASC
+        )
+        SELECT
+          d.et_date,
+          COUNT(*)::int                                                AS alerts,
+          ROUND(AVG(d.score)::numeric, 1)::float8                      AS avg_score,
+          MAX(d.score)::float8                                         AS max_score,
+          MIN(d.score)::float8                                         AS min_score,
+          ROUND(AVG(d.premium)::numeric, 2)::float8                    AS avg_premium,
+          ROUND((SUM(d.premium) * 100)::numeric, 0)::float8            AS capital_usd,
+          COUNT(DISTINCT d.symbol)::int                                AS unique_symbols,
+          MAX(t.top_symbol)                                            AS top_symbol,
+          ROUND((MAX(t.top_symbol_count)::numeric / COUNT(*)) * 100, 1)::float8 AS top_symbol_share,
+          SUM(CASE WHEN d.label = 'A+' THEN 1 ELSE 0 END)::int         AS a_plus_count,
+          SUM(CASE WHEN d.label = 'A' THEN 1 ELSE 0 END)::int          AS a_count,
+          MIN(d.ts)                                                    AS first_alert_at,
+          MAX(d.ts)                                                    AS last_alert_at
+        FROM per_day d
+        LEFT JOIN top_symbol t ON t.et_date = d.et_date
+        GROUP BY d.et_date
+        ORDER BY d.et_date DESC
+      `).then((r) => (r as any).rows ?? r);
+
+      const formatted = (rows || []).map((r) => ({
+        date: r.et_date,
+        alerts: Number(r.alerts ?? 0),
+        avgScore: r.avg_score != null ? Number(r.avg_score) : null,
+        maxScore: r.max_score != null ? Number(r.max_score) : null,
+        minScore: r.min_score != null ? Number(r.min_score) : null,
+        avgPremium: r.avg_premium != null ? Number(r.avg_premium) : null,
+        capitalUsd: r.capital_usd != null ? Number(r.capital_usd) : null,
+        uniqueSymbols: Number(r.unique_symbols ?? 0),
+        topSymbol: r.top_symbol ?? null,
+        topSymbolSharePct: r.top_symbol_share != null ? Number(r.top_symbol_share) : null,
+        aPlus: Number(r.a_plus_count ?? 0),
+        a: Number(r.a_count ?? 0),
+        firstAlertAt: r.first_alert_at,
+        lastAlertAt: r.last_alert_at,
+      }));
+
+      const out = {
+        ok: true,
+        days,
+        sessions: formatted,
+        // Convenience aggregate across the window (last `days` sessions).
+        rollup: {
+          alerts: formatted.reduce((a, b) => a + b.alerts, 0),
+          capitalUsd: formatted.reduce((a, b) => a + (b.capitalUsd ?? 0), 0),
+          avgScore: formatted.length
+            ? Number(
+                (
+                  formatted.reduce((a, b) => a + ((b.avgScore ?? 0) * b.alerts), 0) /
+                  Math.max(1, formatted.reduce((a, b) => a + b.alerts, 0))
+                ).toFixed(1),
+              )
+            : null,
+          aPlus: formatted.reduce((a, b) => a + b.aPlus, 0),
+          a: formatted.reduce((a, b) => a + b.a, 0),
+        },
+      };
+      dailySummaryCache = { value: out, expiresAt: Date.now() + 30_000 };
+      res.json(out);
+    } catch (err) {
+      console.error("daily-summary error:", err);
+      res.status(500).json({ ok: false, message: "daily summary failed", error: String(err) });
     }
   });
 
