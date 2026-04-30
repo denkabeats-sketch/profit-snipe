@@ -106,21 +106,36 @@ export function formatPriceDisplay(pricing: PricingData): {
 /**
  * Creates debug pricing information panel
  */
-export function createPricingDebugInfo(pricing: PricingData): Record<string, string | number | null> {
+export interface PricingDebugInfo {
+  premium: number;
+  bidPrice: number | null;
+  askPrice: number | null;
+  markPrice: number | null;
+  midPrice: number | null;
+  fillPrice: number | null;
+  expectedPrice: number | null;
+  realisticPrice: number;
+  slippage: number | null;
+  tradeType: "BUY" | "SELL";
+}
+
+export function createPricingDebugInfo(pricing: PricingData): PricingDebugInfo {
   const midPrice = getMidPrice(pricing);
   const realisticPrice = getRealisticFillPrice(pricing);
   const slippage = calculateSlippage(pricing);
-  
+  const toNum = (v: number | null | undefined): number | null =>
+    v != null && Number.isFinite(Number(v)) ? Number(v) : null;
+
   return {
-    premium: pricing.premium,
-    bidPrice: pricing.bidPrice ?? null,
-    askPrice: pricing.askPrice ?? null,
-    markPrice: pricing.markPrice ?? null,
-    midPrice,
-    fillPrice: pricing.fillPrice ?? null,
-    expectedPrice: pricing.expectedPrice ?? null,
-    realisticPrice,
-    slippage,
+    premium: Number(pricing.premium) || 0,
+    bidPrice: toNum(pricing.bidPrice),
+    askPrice: toNum(pricing.askPrice),
+    markPrice: toNum(pricing.markPrice),
+    midPrice: toNum(midPrice),
+    fillPrice: toNum(pricing.fillPrice),
+    expectedPrice: toNum(pricing.expectedPrice),
+    realisticPrice: Number(realisticPrice) || 0,
+    slippage: toNum(slippage),
     tradeType: pricing.tradeType,
   };
 }

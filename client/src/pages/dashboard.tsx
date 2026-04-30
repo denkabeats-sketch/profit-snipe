@@ -5,6 +5,7 @@ import { useWatchlist } from "@/hooks/use-watchlist";
 import { DashboardStats } from "@/components/dashboard-stats";
 import { TradeTable } from "@/components/trade-table";
 import { VolumeChart } from "@/components/volume-chart";
+import { DiagnosticsPanel } from "@/components/diagnostics-panel";
 import { Button } from "@/components/ui-elements";
 import { Link } from "wouter";
 import { Radar, Play, Pause, ListFilter, Zap, BookOpen, Star, StarOff, MoonStar, BarChart2, TrendingUp, TrendingDown, Minus } from "lucide-react";
@@ -286,6 +287,10 @@ export function Dashboard() {
             <div className="lg:col-span-1 flex flex-col gap-6">
               <WidgetErrorBoundary>
                 <VolumeChart trades={trades} />
+              </WidgetErrorBoundary>
+
+              <WidgetErrorBoundary>
+                <DiagnosticsPanel />
               </WidgetErrorBoundary>
 
               {/* Watchlist panel */}

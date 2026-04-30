@@ -1378,9 +1378,13 @@ function parseBufferWindowMs(): number {
 
 function parseMinBufferAgeMs(windowMs: number): number {
   const raw = parseInt(process.env.LIVE_RANK_MIN_BUFFER_AGE_MS ?? "", 10);
-  const ms = Number.isFinite(raw) && raw > 0 ? raw : 2 * 60 * 1000;
-  return Math.max(30_000, Math.min(Math.floor(windowMs * 0.9), ms));
+  // Default lowered to 30s so fills are timely; A+ scores skip wait entirely (see selectBestBufferedSignal).
+  const ms = Number.isFinite(raw) && raw > 0 ? raw : 30_000;
+  return Math.max(15_000, Math.min(Math.floor(windowMs * 0.9), ms));
 }
+
+/** A+ candidates emit on the very next scanner tick (no maturity wait) so high-conviction fills are not stale. */
+const A_PLUS_INSTANT_EMIT_SCORE = 83;
 
 function pruneHourlyEmits(nowMs: number): void {
   const cutoff = nowMs - 60 * 60 * 1000;
@@ -1470,6 +1474,8 @@ export type SelectedBufferedSignal = {
   trade: LiveAlertInsertSnapshot;
   score: number;
   label: RankLabel;
+  /** When the candidate was first observed in this ranking window. */
+  queuedAt: number;
   capital: { used: number; cost: number; remaining: number };
 };
 
@@ -1504,19 +1510,39 @@ export async function selectBestBufferedSignal(
     }
   }
 
-  const matured = [...bySymbol.values()].filter((b) => nowMs - b.queuedAt >= minAgeMs);
-  if (matured.length === 0) return null;
+  // A+ candidates emit immediately (no maturity wait); everything else waits for minAgeMs.
+  const candidates = [...bySymbol.values()].filter(
+    (b) => b.score >= A_PLUS_INSTANT_EMIT_SCORE || nowMs - b.queuedAt >= minAgeMs,
+  );
+  if (candidates.length === 0) return null;
 
   const ctx = await getRankThrottleContext(db, etToday, nowMs);
   if (ctx.dailyBlocked) return null;
   logCapitalUtilizationThrottle(ctx);
   if (!canEmitWithinHourlyCap(nowMs, ctx.dailyCapitalUsed)) return null;
 
-  matured.sort((a, b) => b.score - a.score || b.queuedAt - a.queuedAt);
+  // Diversity: when scores are within a small band, prefer the symbol that has NOT been
+  // emitted recently. Falls back to score → queue age. Caller already filters by per-symbol
+  // cooldown via the DB query below; this just biases the buffer winner toward fresh tickers.
+  const RECENT_EMIT_WINDOW_MS = 60 * 60 * 1000;
+  const SCORE_TIE_BAND = 4;
+  const recentEmits = await db
+    .select({ symbol: optionTrades.symbol })
+    .from(optionTrades)
+    .where(gt(optionTrades.timestamp, new Date(nowMs - RECENT_EMIT_WINDOW_MS)))
+    .limit(50);
+  const recentSymbols = new Set(recentEmits.map((r) => String(r.symbol).toUpperCase()));
+  candidates.sort((a, b) => {
+    const aFresh = recentSymbols.has(a.trade.symbol.toUpperCase()) ? 1 : 0;
+    const bFresh = recentSymbols.has(b.trade.symbol.toUpperCase()) ? 1 : 0;
+    const sameTier = Math.abs(a.score - b.score) <= SCORE_TIE_BAND;
+    if (sameTier && aFresh !== bFresh) return aFresh - bFresh; // fresh ticker first
+    return b.score - a.score || b.queuedAt - a.queuedAt;
+  });
 
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
-  for (const c of matured) {
+  for (const c of candidates) {
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
@@ -1558,6 +1584,7 @@ export async function selectBestBufferedSignal(
       trade: c.trade,
       score: c.score,
       label: c.label,
+      queuedAt: c.queuedAt,
       capital: {
         used: ev.dailyCapitalUsed,
         cost: ev.tradeCost,

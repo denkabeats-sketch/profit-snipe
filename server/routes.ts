@@ -1719,7 +1719,7 @@ interface ContractCache {
 const contractCache: Record<string, ContractCache> = {};
 let contractCacheBuilt = false;
 
-async function fetchPolygonContracts(symbol: string): Promise<ContractCache> {
+async function fetchSchwabContractsForSymbol(symbol: string): Promise<ContractCache> {
   const today = new Date().toISOString().split("T")[0];
   const future = new Date();
   future.setMonth(future.getMonth() + 3);
@@ -1766,7 +1766,7 @@ async function buildContractCache() {
   console.log("Fetching options contract lists from Schwab...");
   for (const symbol of SYMBOLS) {
     try {
-      contractCache[symbol] = await fetchPolygonContracts(symbol);
+      contractCache[symbol] = await fetchSchwabContractsForSymbol(symbol);
       const e = contractCache[symbol].expiries.length;
       const s = contractCache[symbol].allStrikes.length;
       console.log(`  ${symbol}: ${e} expiries, ${s} unique strikes`);
@@ -1911,7 +1911,7 @@ function schwabOptionVolumeAndOi(row: any, quote: any): { vol: number; oi: numbe
   };
 }
 
-async function fetchPolygonOptionChain(
+async function fetchSchwabOptionChain(
   symbol: string,
   contractType: "call" | "put",
   expirationDateGte: string,
@@ -2079,7 +2079,7 @@ interface OHLCBar { date: string; open: number; high: number; low: number; close
 const ohlcCache: Record<string, { bars: OHLCBar[]; ts: number }> = {};
 const OHLC_TTL = 60 * 60_000; // 1 hour
 
-async function fetchPolygonOHLC(symbol: string): Promise<OHLCBar[]> {
+async function fetchSchwabOHLC(symbol: string): Promise<OHLCBar[]> {
   const now = Date.now();
   if (ohlcCache[symbol] && now - ohlcCache[symbol].ts < OHLC_TTL) return ohlcCache[symbol].bars;
 
@@ -2909,6 +2909,7 @@ const scannerDiagnostics: {
   rank: {
     qualifiedCandidates: number;
     blockedByRank: number;
+    blockedReasonCounts: Record<string, number>;
     lastBlockReason: string | null;
     lastScore: number | null;
     lastLabel: string | null;
@@ -2931,6 +2932,7 @@ const scannerDiagnostics: {
   rank: {
     qualifiedCandidates: 0,
     blockedByRank: 0,
+    blockedReasonCounts: {},
     lastBlockReason: null,
     lastScore: null,
     lastLabel: null,
@@ -2945,6 +2947,33 @@ const scannerDiagnostics: {
     lastCapitalReason: null,
   },
 };
+
+function bumpRankBlockReason(reason: string | null | undefined): void {
+  if (!reason) return;
+  const k = String(reason);
+  scannerDiagnostics.rank.blockedReasonCounts[k] =
+    (scannerDiagnostics.rank.blockedReasonCounts[k] ?? 0) + 1;
+}
+
+// Rolling sample of buffer→emit delays (ms) for the diagnostics panel.
+const alertEmitDelaySamplesMs: number[] = [];
+const ALERT_DELAY_SAMPLE_MAX = 50;
+function recordAlertEmitDelayMs(ms: number): void {
+  if (!Number.isFinite(ms) || ms < 0) return;
+  alertEmitDelaySamplesMs.push(ms);
+  while (alertEmitDelaySamplesMs.length > ALERT_DELAY_SAMPLE_MAX) {
+    alertEmitDelaySamplesMs.shift();
+  }
+}
+function getAlertEmitDelayStatsMs(): { avg: number | null; p50: number | null; p95: number | null; samples: number } {
+  const n = alertEmitDelaySamplesMs.length;
+  if (n === 0) return { avg: null, p50: null, p95: null, samples: 0 };
+  const sorted = [...alertEmitDelaySamplesMs].sort((a, b) => a - b);
+  const avg = sorted.reduce((a, b) => a + b, 0) / n;
+  const idx50 = Math.min(n - 1, Math.floor(n * 0.5));
+  const idx95 = Math.min(n - 1, Math.floor(n * 0.95));
+  return { avg: Math.round(avg), p50: sorted[idx50] ?? null, p95: sorted[idx95] ?? null, samples: n };
+}
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
@@ -3293,7 +3322,7 @@ async function generateQualifiedTrade() {
 
     let contracts: OptionChainContract[] = [];
     try {
-      contracts = await fetchPolygonOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+      contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       blocked.noContracts++;
@@ -3715,7 +3744,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
 
       let contracts: OptionChainContract[] = [];
       try {
-        contracts = await fetchPolygonOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+        contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
         await sleep(200);
       } catch {
         continue;
@@ -5188,7 +5217,14 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
   
   /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
-  async function commitLiveRankedAlert(trade: any, rankScore: number, rankLabel: string, source: "buffer" | "immediate", isFallback: boolean = false) {
+  async function commitLiveRankedAlert(
+    trade: any,
+    rankScore: number,
+    rankLabel: string,
+    source: "buffer" | "immediate",
+    isFallback: boolean = false,
+    queuedAtMs?: number,
+  ) {
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
       console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
@@ -5196,13 +5232,37 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     }
     const alertLabel = isFallback ? "FALLBACK MODE" : "HIGH CONFIDENCE";
     const filterHits = trade.filterHits || 5;
-    
+
+    // Freshness: re-quote the option immediately before insert so the row's premium
+    // reflects current Schwab market, not the buffered snapshot from up to ~window minutes ago.
+    let freshPremium: number | null = null;
+    try {
+      const strikeNum = parseFloat(String(trade.strikePrice));
+      const expiry = trade.expirationDate;
+      const optionType = trade.optionType as "CALL" | "PUT";
+      if (Number.isFinite(strikeNum) && expiry) {
+        const occTicker = buildOccTicker(trade.symbol, strikeNum, expiry, optionType);
+        const quote = await fetchLiveOptionPrice(trade.symbol, occTicker, "entry");
+        if (quote != null && quote > 0) freshPremium = quote;
+      }
+    } catch (e) {
+      console.warn(`Premium refresh failed for ${trade?.symbol}: ${(e as Error).message}`);
+    }
+    const tradeForInsert = freshPremium != null
+      ? { ...trade, premium: freshPremium.toFixed(2) }
+      : trade;
+
     const inserted = await storage.insertTrade({
-      ...trade,
+      ...tradeForInsert,
       rankScore,
       rankLabel,
       alertMode: alertLabel, // Add alert mode labeling
     });
+
+    if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
+      const delayMs = Math.max(0, Date.now() - queuedAtMs);
+      recordAlertEmitDelayMs(delayMs);
+    }
     invalidateTradeCaches();
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -5238,22 +5298,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     const livePrices = await fetchLivePrices();
     const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
 
-    const strike = parseFloat(trade.strikePrice);
-    const expiry = trade.expirationDate;
-    const optionType = trade.optionType as "CALL" | "PUT";
-
-    let liveOptionPremium: number | null = null;
-    if (!Number.isNaN(strike) && expiry) {
-      const occTicker = buildOccTicker(trade.symbol, strike, expiry, optionType);
-      const quote = await fetchLiveOptionPrice(trade.symbol, occTicker, "entry");
-      if (quote != null) {
-        liveOptionPremium = quote;
-      }
-    }
-
-    const rawEntryPremium =
-      liveOptionPremium ??
-      (trade.premium != null ? parseFloat(String(trade.premium)) : NaN);
+    // Reuse the freshPremium already fetched for the row insert above; falls back to
+    // the buffered snapshot premium if Schwab declined to quote.
+    const rawEntryPremium = freshPremium != null
+      ? freshPremium
+      : (tradeForInsert.premium != null ? parseFloat(String(tradeForInsert.premium)) : NaN);
 
     const entryPremiumNumber = !Number.isNaN(rawEntryPremium) && rawEntryPremium > 0
       ? rawEntryPremium
@@ -5396,6 +5445,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             reason: `sideways_filter:${sideways.reason}`,
           });
           scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sideways.reason}`;
+          bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
           scannerDiagnostics.lastOutcome = "rank_blocked";
           scannerDiagnostics.rank.blockedByRank += 1;
           return;
@@ -5419,6 +5469,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
         if (!ev.ok) {
           scannerDiagnostics.rank.lastBlockReason = ev.reason;
+          bumpRankBlockReason(ev.reason);
           scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
           scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
           scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
@@ -5438,6 +5489,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         if (duplicateGateImmediate.blocked) {
           duplicateAlertsBlockedCount += 1;
           scannerDiagnostics.rank.lastBlockReason = duplicateGateImmediate.reason ?? "duplicate";
+          bumpRankBlockReason(duplicateGateImmediate.reason ?? "duplicate");
           scannerDiagnostics.lastOutcome = "rank_blocked";
           scannerDiagnostics.rank.blockedByRank += 1;
           return;
@@ -5465,7 +5517,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           return;
         }
         try {
-          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5);
+          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
@@ -5534,6 +5586,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           reason: `sideways_filter:${sidewaysSelected.reason}`,
         });
         scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sidewaysSelected.reason}`;
+        bumpRankBlockReason(`sideways_filter:${sidewaysSelected.reason}`);
         scannerDiagnostics.lastOutcome = "rank_blocked";
         scannerDiagnostics.rank.blockedByRank += 1;
         return;
@@ -5543,6 +5596,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       if (duplicateGateBuffered.blocked) {
         duplicateAlertsBlockedCount += 1;
         scannerDiagnostics.rank.lastBlockReason = duplicateGateBuffered.reason ?? "duplicate";
+        bumpRankBlockReason(duplicateGateBuffered.reason ?? "duplicate");
         scannerDiagnostics.lastOutcome = "rank_blocked";
         scannerDiagnostics.rank.blockedByRank += 1;
         return;
@@ -5564,7 +5618,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         return;
       }
       try {
-        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5);
+        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5, selected.queuedAt);
       } finally {
         releaseDailyCapitalReservation(etNow, selected.capital.cost);
       }
@@ -6104,6 +6158,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         return set.size;
       }).catch(() => 0);
       const latestTrade = await storage.getLatestTrades(1).then((rows) => rows[0] ?? null).catch(() => null);
+      const memUsage = process.memoryUsage();
+      const delayStats = getAlertEmitDelayStatsMs();
       const out = {
         ok: true,
         marketOpen: isMarketOpen(),
@@ -6124,6 +6180,21 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           lastTradeSymbol: latestTrade?.symbol ?? null,
           lastTradeTime: latestTrade?.timestamp ?? null,
           activeTab: "ALL/CALLS/PUTS",
+          // Operations diagnostics panel:
+          memory: {
+            heapUsedMb: Math.round(memUsage.heapUsed / 1024 / 1024),
+            rssMb: Math.round(memUsage.rss / 1024 / 1024),
+            externalMb: Math.round((memUsage.external ?? 0) / 1024 / 1024),
+          },
+          alertDelayMs: delayStats,
+          blockedReasonCounts: scannerDiagnostics.rank.blockedReasonCounts,
+          lastTickAt: scannerDiagnostics.lastRunAt,
+          feedHealth: {
+            schwabUsers: connectedUsers,
+            pricedSymbols: priced,
+            orbLockedSymbols: locked,
+            marketOpen: isMarketOpen(),
+          },
         },
       };
       scannerHealthCache = { value: out, expiresAt: Date.now() + 5_000 };
@@ -6236,8 +6307,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     for (const symbol of symbolsToFetch) {
       try {
         const [calls, puts] = await Promise.all([
-          fetchPolygonOptionChain(symbol, "call", expGte, expLte),
-          fetchPolygonOptionChain(symbol, "put", expGte, expLte),
+          fetchSchwabOptionChain(symbol, "call", expGte, expLte),
+          fetchSchwabOptionChain(symbol, "put", expGte, expLte),
         ]);
         const largeCalls = calls
           .filter((c) => {
@@ -6449,7 +6520,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       return res.status(400).json({ message: "Invalid or missing symbol" });
     }
     try {
-      const bars = await fetchPolygonOHLC(symbol);
+      const bars = await fetchSchwabOHLC(symbol);
       res.json(bars);
     } catch (err) {
       console.error("OHLC fetch error:", err);
