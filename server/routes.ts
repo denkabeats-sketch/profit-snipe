@@ -715,6 +715,10 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
       }
       if (json != null) {
         oks++;
+        if (!schwabFirstSuccessfulFetchLogged) {
+          schwabFirstSuccessfulFetchLogged = true;
+          console.log(`✅ Schwab first successful data fetch path=${pathAndQuery} at=${new Date().toISOString()}`);
+        }
         return json;
       }
     } catch {
@@ -1398,6 +1402,7 @@ const schwabDebugSamples: Array<{
   ok: boolean;
   bodyPreview: string;
 }> = [];
+let schwabFirstSuccessfulFetchLogged = false;
 
 let lastPriceFetch = 0;
 // ~15s so scanner + dashboard see fresh spots without hammering Polygon (full refresh ~5s).
@@ -6837,17 +6842,18 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         tests: {}
       };
       
-      // Test quotes endpoint (if we have a token)
+      // Test quotes endpoint with real authenticated fetch
       try {
         const sampleSymbol = "AAPL";
-        const quotesUrl = `${process.env.SCHWAB_MARKETDATA_BASE}/v1/marketdata/quotes`;
+        const quotesPath = `/marketdata/v1/quotes?symbols=${encodeURIComponent(sampleSymbol)}&fields=quote`;
+        const quotesUrl = `${process.env.SCHWAB_MARKETDATA_BASE}${quotesPath}`;
         console.log(`Testing quotes endpoint: ${quotesUrl}`);
-        
-        // This would require authentication, so we'll test the endpoint structure
+        const quotes = await fetchSchwabJsonAnyUser(quotesPath);
+        const quotesOk = !!quotes && typeof quotes === "object" && Object.keys(quotes).length > 0;
         testResults.tests.quotes_endpoint = {
           url: quotesUrl,
-          status: "configured",
-          note: "Requires valid authentication token"
+          status: quotesOk ? "ok" : "empty",
+          symbols: quotesOk ? Object.keys(quotes).slice(0, 3) : [],
         };
       } catch (err) {
         testResults.tests.quotes_endpoint = {
@@ -6856,15 +6862,19 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         };
       }
       
-      // Test option chain endpoint structure
+      // Test option chain endpoint with real authenticated fetch
       try {
-        const optionChainUrl = `${process.env.SCHWAB_MARKETDATA_BASE}/v1/marketdata/chains`;
+        const optionChainPath = `/marketdata/v1/chains?symbol=AAPL&contractType=ALL&includeQuotes=FALSE&range=OTM&strategy=SINGLE`;
+        const optionChainUrl = `${process.env.SCHWAB_MARKETDATA_BASE}${optionChainPath}`;
         console.log(`Testing option chain endpoint: ${optionChainUrl}`);
-        
+        const chain = await fetchSchwabJsonAnyUser(optionChainPath);
+        const hasCalls = !!chain?.callExpDateMap && Object.keys(chain.callExpDateMap).length > 0;
+        const hasPuts = !!chain?.putExpDateMap && Object.keys(chain.putExpDateMap).length > 0;
         testResults.tests.option_chain_endpoint = {
           url: optionChainUrl,
-          status: "configured", 
-          note: "Requires valid authentication token"
+          status: hasCalls || hasPuts ? "ok" : "empty",
+          hasCalls,
+          hasPuts,
         };
       } catch (err) {
         testResults.tests.option_chain_endpoint = {

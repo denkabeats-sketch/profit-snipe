@@ -17,9 +17,34 @@ import { handleStripeWebhook } from "./stripe-webhook";
 
 // CRITICAL: Fail-fast environment validation
 console.log("=== ENVIRONMENT VALIDATION ===");
+
+// Backward-compatible env aliases so both old/new Render keys work.
+if (!process.env.SCHWAB_API_KEY && process.env.SCHWAB_CLIENT_ID) {
+  process.env.SCHWAB_API_KEY = process.env.SCHWAB_CLIENT_ID;
+}
+if (!process.env.SCHWAB_SECRET && process.env.SCHWAB_CLIENT_SECRET) {
+  process.env.SCHWAB_SECRET = process.env.SCHWAB_CLIENT_SECRET;
+}
+if (!process.env.SCHWAB_CLIENT_ID && process.env.SCHWAB_API_KEY) {
+  process.env.SCHWAB_CLIENT_ID = process.env.SCHWAB_API_KEY;
+}
+if (!process.env.SCHWAB_CLIENT_SECRET && process.env.SCHWAB_SECRET) {
+  process.env.SCHWAB_CLIENT_SECRET = process.env.SCHWAB_SECRET;
+}
+if (!process.env.BASE_URL && process.env.APP_URL) {
+  process.env.BASE_URL = process.env.APP_URL;
+}
+if (!process.env.APP_URL && process.env.BASE_URL) {
+  process.env.APP_URL = process.env.BASE_URL;
+}
+
 console.log("NODE_ENV:", process.env.NODE_ENV);
 console.log("DATABASE_URL:", process.env.DATABASE_URL ? "SET" : "MISSING");
 console.log("POLYGON_API_KEY:", process.env.POLYGON_API_KEY ? "SET" : "MISSING");
+console.log("BASE_URL:", process.env.BASE_URL ? "SET" : "MISSING");
+console.log("SCHWAB_API_KEY:", process.env.SCHWAB_API_KEY ? "SET" : "MISSING");
+console.log("SCHWAB_SECRET:", process.env.SCHWAB_SECRET ? "SET" : "MISSING");
+console.log("SCHWAB_REFRESH_TOKEN:", process.env.SCHWAB_REFRESH_TOKEN ? "SET" : "MISSING");
 console.log("SCHWAB_CLIENT_ID:", process.env.SCHWAB_CLIENT_ID ? "SET" : "MISSING");
 console.log("SCHWAB_CLIENT_SECRET:", process.env.SCHWAB_CLIENT_SECRET ? "SET" : "MISSING");
 console.log("SESSION_SECRET:", process.env.SESSION_SECRET ? "SET" : "MISSING");
@@ -32,6 +57,26 @@ if (!process.env.DATABASE_URL) {
 if (!process.env.POLYGON_API_KEY) {
   console.error("FATAL: POLYGON_API_KEY environment variable is required");
   process.exit(1);
+}
+
+if (!process.env.BASE_URL) {
+  console.error("FATAL: BASE_URL environment variable is required");
+  process.exit(1);
+}
+
+if (!process.env.SCHWAB_API_KEY) {
+  console.error("FATAL: SCHWAB_API_KEY environment variable is required");
+  throw new Error("Missing Schwab API config");
+}
+
+if (!process.env.SCHWAB_SECRET) {
+  console.error("FATAL: SCHWAB_SECRET environment variable is required");
+  throw new Error("Missing Schwab API config");
+}
+
+if (!process.env.SCHWAB_REFRESH_TOKEN) {
+  console.error("FATAL: SCHWAB_REFRESH_TOKEN environment variable is required");
+  throw new Error("Missing Schwab API config");
 }
 
 if (!process.env.SCHWAB_CLIENT_ID) {
