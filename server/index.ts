@@ -40,7 +40,6 @@ if (!process.env.APP_URL && process.env.BASE_URL) {
 
 console.log("NODE_ENV:", process.env.NODE_ENV);
 console.log("DATABASE_URL:", process.env.DATABASE_URL ? "SET" : "MISSING");
-console.log("POLYGON_API_KEY:", process.env.POLYGON_API_KEY ? "SET" : "MISSING");
 console.log("BASE_URL:", process.env.BASE_URL ? "SET" : "MISSING");
 console.log("SCHWAB_API_KEY:", process.env.SCHWAB_API_KEY ? "SET" : "MISSING");
 console.log("SCHWAB_SECRET:", process.env.SCHWAB_SECRET ? "SET" : "MISSING");
@@ -54,10 +53,10 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
-if (!process.env.POLYGON_API_KEY) {
-  console.error("FATAL: POLYGON_API_KEY environment variable is required");
-  process.exit(1);
-}
+// NOTE: POLYGON_API_KEY guard removed — all live market data paths
+// (`fetchPolygonContracts`, `fetchPolygonOptionChain`, `fetchPolygonOHLC`)
+// internally call `fetchSchwabJsonAnyUser` and the historical-backtest path
+// has `USE_POLYGON_OPTION_HISTORY = false`. Schwab is the sole production source.
 
 if (!process.env.BASE_URL && !process.env.APP_URL) {
   process.env.BASE_URL = "https://profitsnipe.net";

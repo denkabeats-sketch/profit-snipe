@@ -1256,31 +1256,12 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
-  if (label === "A+" /* A+ */) {
-    if (tradeCost < A_PLUS_MIN_COST || tradeCost > A_PLUS_MAX_COST) {
-      logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "trade_cost_range" });
-      return {
-        ok: false,
-        reason: "trade_cost_range",
-        floor: effectiveFloor,
-        alertsSentToday: ctx.sentToday,
-        dailyCapitalUsed: ctx.dailyCapitalUsed,
-        tradeCost,
-      };
-    }
-  } else if (label === "A" /* A */) {
-    if (tradeCost < A_MIN_COST || tradeCost > A_MAX_COST) {
-      logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "trade_cost_range" });
-      return {
-        ok: false,
-        reason: "trade_cost_range",
-        floor: effectiveFloor,
-        alertsSentToday: ctx.sentToday,
-        dailyCapitalUsed: ctx.dailyCapitalUsed,
-        tradeCost,
-      };
-    }
-  } else {
+  // Reject only B-band candidates outright; A and A+ are bound by MAX_TRADE_COST above.
+  // The previous A+/A min-cost buckets ($150–$250 / $75–$150) silently blocked every
+  // 5/5 strict alert because cheap deep-OTM 5/5 contracts cost $50–$140 — outside the
+  // A+ band even when scoring 90+. With strict 5/5 enforced upstream, score already
+  // gates quality; cost just needs to stay under MAX_TRADE_COST.
+  if (label !== "A+" && label !== "A") {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1510,11 +1491,15 @@ export async function selectBestBufferedSignal(
     }
   }
 
+  // Dedupe per symbol: keep highest score, but on ties prefer the OLDEST queuedAt so
+  // a symbol that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
+  // Previously this preferred the newer entry, which reset maturity and caused the
+  // matured set to stay empty under steady-state qualification (no alerts ever emitted).
   const bySymbol = new Map<string, BufferedLiveTrade>();
   for (const b of liveSignalBuffer) {
     const sym = b.trade.symbol;
     const prev = bySymbol.get(sym);
-    if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt > prev.queuedAt)) {
+    if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt < prev.queuedAt)) {
       bySymbol.set(sym, b);
     }
   }

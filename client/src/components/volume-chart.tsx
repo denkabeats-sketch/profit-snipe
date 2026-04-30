@@ -90,12 +90,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     staleTime: 0,
   });
 
-  // Real option flow (call + put volume) from Polygon - reduced polling
-  const { data: optionsFlow = {} } = useQuery<Record<string, { callVol: number; putVol: number }>>({
-    queryKey: ["/api/options-flow"],
-    refetchInterval: 20_000, // Increased from 10_000
-    staleTime: 0,
-  });
+  // Volume Distribution sources from the same live alerts feed only (Schwab-only path).
+  // No secondary providers — empty alerts feed → empty chart with explicit empty state.
 
   // Real 30-day OHLC from Polygon (fetched when dialog opens)
   const { data: ohlcBars } = useQuery<any[]>({
@@ -270,23 +266,6 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       }
     }
 
-    // Secondary source: Polygon real-time option flow — fills chart when alert DB is sparse
-    if (callsTotal === 0 && putsTotal === 0) {
-      for (const [sym, flow] of Object.entries(optionsFlow)) {
-        if (!flow) continue;
-        const calls = Number(flow.callVol ?? 0);
-        const puts = Number(flow.putVol ?? 0);
-        if (calls <= 0 && puts <= 0) continue;
-        if (!byTicker[sym]) byTicker[sym] = { calls: 0, puts: 0 };
-        byTicker[sym].calls += calls;
-        byTicker[sym].puts += puts;
-        callsTotal += calls;
-        putsTotal += puts;
-        parsedCallRows += calls > 0 ? 1 : 0;
-        parsedPutRows += puts > 0 ? 1 : 0;
-      }
-    }
-
     const chartData = Object.entries(byTicker)
       .map(([symbol, agg]) => ({
         symbol,
@@ -309,7 +288,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         parsedPutRows,
       },
     };
-  }, [trades, optionsFlow]);
+  }, [trades]);
 
   const gammaTrendData = useMemo(() => {
     if (!highlightedTrade) return [];
@@ -396,8 +375,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       <Card className="h-full min-h-[300px] flex flex-col p-5">
         <div className="flex items-center justify-between mb-4">
           <h3 className="font-display font-semibold text-foreground">Volume Distribution</h3>
-          {Object.keys(optionsFlow).length > 0 && (
-            <span className="text-[10px] text-emerald-400/80 font-medium uppercase tracking-wider">Live Option Flow</span>
+          {distribution.chartData.length > 0 && (
+            <span className="text-[10px] text-emerald-400/80 font-medium uppercase tracking-wider">Live Alert Flow</span>
           )}
         </div>
         <div className="flex-1 w-full min-h-[250px]">
