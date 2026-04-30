@@ -1282,7 +1282,7 @@ async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: 
       premium: optionTrades.premium,
     })
     .from(optionTrades)
-    .where(sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`);
+    .where(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`);
 
   if (alerts.length === 0) {
     return { date: etDate, alerts: 0, existing: 0, created: 0, missingAfter: 0 };
@@ -3619,7 +3619,7 @@ async function getBackfillAllocatedByDate(etDate: string): Promise<number> {
       s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
     })
     .from(optionTrades)
-    .where(sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`);
+    .where(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`);
   return Number(row?.s ?? 0);
 }
 
@@ -6140,13 +6140,13 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         db
           .select({ c: sql<number>`count(*)::int` })
           .from(optionTrades)
-          .where(sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`)
+          .where(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`)
           .then((rows) => Number(rows[0]?.c ?? 0)),
         db
           .select({ c: sql<number>`count(*)::int` })
           .from(optionTrades)
           .where(and(
-            sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+            sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
             sql`coalesce(${optionTrades.filterHits}, 0) >= 5`,
           ))
           .then((rows) => Number(rows[0]?.c ?? 0)),
@@ -6240,7 +6240,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       }> = await db.execute(sql`
         WITH per_day AS (
           SELECT
-            DATE(timezone('America/New_York', ${optionTrades.timestamp}))::text AS et_date,
+            DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::text AS et_date,
             ${optionTrades.symbol}                                              AS symbol,
             ${optionTrades.rankScore}::numeric                                  AS score,
             ${optionTrades.rankLabel}                                           AS label,
@@ -6248,7 +6248,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             ${optionTrades.timestamp}                                           AS ts
           FROM ${optionTrades}
           WHERE ${optionTrades.rankScore} IS NOT NULL
-            AND DATE(timezone('America/New_York', ${optionTrades.timestamp}))
+            AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
                 >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
         ),
         per_symbol AS (
@@ -6343,7 +6343,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       // Using existing columns only — no MFE/peak persistence in this iteration.
       const rows: any = await db.execute(sql`
         SELECT
-          DATE(timezone('America/New_York', ${optionTrades.timestamp}))::text  AS et_date,
+          DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::text  AS et_date,
           ${optionTrades.id}                                                   AS alert_id,
           ${optionTrades.symbol}                                               AS symbol,
           ${optionTrades.optionType}                                           AS option_type,
@@ -6363,7 +6363,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         FROM ${optionTrades}
         LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
         WHERE ${optionTrades.rankScore} IS NOT NULL
-          AND DATE(timezone('America/New_York', ${optionTrades.timestamp}))
+          AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
               >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
         ORDER BY ${optionTrades.timestamp} DESC
       `).then((r: any) => r.rows ?? r);
@@ -6591,7 +6591,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         FROM ${optionTrades}
         LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
         WHERE ${optionTrades.rankScore} IS NOT NULL
-          AND DATE(timezone('America/New_York', ${optionTrades.timestamp}))
+          AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
               >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
       `).then((r: any) => r.rows ?? r);
 
@@ -6668,6 +6668,216 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     } catch (err) {
       console.error("sizing-recommendation error:", err);
       res.status(500).json({ ok: false, message: "sizing recommendation failed", error: String(err) });
+    }
+  });
+
+  // Consolidated per-day session review for the 5-session data-collection window.
+  // Read-only join across optionTrades + backtestPositions. Does NOT affect emit
+  // policy, sizing, or any live behavior. Designed so the same endpoint URL is
+  // queried at the end of each session and the array grows by one row per day.
+  let sessionReviewCache: { value: any; expiresAt: number } | null = null;
+  app.get("/api/session-review", async (req, res) => {
+    try {
+      if (sessionReviewCache && sessionReviewCache.expiresAt > Date.now()) {
+        return res.json(sessionReviewCache.value);
+      }
+      const reqDays = Number(req.query?.days);
+      const days = Number.isFinite(reqDays) && reqDays > 0 ? Math.min(60, Math.floor(reqDays)) : 5;
+
+      const rows: any = await db.execute(sql`
+        SELECT
+          DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::text AS et_date,
+          EXTRACT(HOUR FROM (${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::int AS hour_et,
+          ${optionTrades.symbol}                                              AS symbol,
+          ${optionTrades.optionType}                                          AS option_type,
+          ${optionTrades.rankLabel}                                           AS label,
+          ${optionTrades.rankScore}::numeric                                  AS score,
+          ${optionTrades.premium}::numeric                                    AS premium,
+          bp.entry_price::numeric                                             AS entry_premium,
+          bp.exit_price::numeric                                              AS exit_premium,
+          bp.pnl_pct::numeric                                                 AS pnl_pct,
+          bp.exit_reason                                                      AS exit_reason,
+          bp.status                                                           AS status,
+          bp.entry_time                                                       AS entry_time,
+          bp.exit_time                                                        AS exit_time
+        FROM ${optionTrades}
+        LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
+        WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
+              >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
+        ORDER BY ${optionTrades.timestamp} DESC
+      `).then((r: any) => r.rows ?? r);
+
+      type Row = {
+        et_date: string;
+        hour_et: number;
+        symbol: string;
+        option_type: string;
+        label: string | null;
+        score: any;
+        premium: any;
+        entry_premium: any;
+        exit_premium: any;
+        pnl_pct: any;
+        exit_reason: string | null;
+        status: string | null;
+        entry_time: string | null;
+        exit_time: string | null;
+      };
+      const items: Row[] = rows ?? [];
+      const num = (v: any): number | null => {
+        if (v == null) return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
+
+      // Group by ET date
+      const byDate = new Map<string, Row[]>();
+      for (const r of items) {
+        if (!byDate.has(r.et_date)) byDate.set(r.et_date, []);
+        byDate.get(r.et_date)!.push(r);
+      }
+
+      const dailyRecords = [...byDate.entries()]
+        .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+        .map(([date, rs]) => {
+          const closed = rs.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+          const open = rs.filter((r) => (r.status ?? "") === "OPEN");
+          const wins = closed.filter((r) => (num(r.pnl_pct) ?? 0) > 0);
+          const losses = closed.filter((r) => (num(r.pnl_pct) ?? 0) < 0);
+          const aPlus = rs.filter((r) => r.label === "A+");
+          const aBand = rs.filter((r) => r.label === "A");
+          const aPlusClosed = aPlus.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+          const aBandClosed = aBand.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+
+          // Symbol concentration
+          const bySymbol = new Map<string, number>();
+          for (const r of rs) bySymbol.set(r.symbol, (bySymbol.get(r.symbol) ?? 0) + 1);
+          const sortedSyms = [...bySymbol.entries()].sort((a, b) => b[1] - a[1]);
+          const topSymbol = sortedSyms[0]?.[0] ?? null;
+          const topSymbolShare = sortedSyms[0] ? (sortedSyms[0][1] / rs.length) * 100 : null;
+
+          // Best hour ET (highest win rate among hours that closed >=1 trade;
+          // if multiple tied, take the one with most closed trades)
+          const byHour = new Map<number, Row[]>();
+          for (const r of rs) {
+            if (!byHour.has(r.hour_et)) byHour.set(r.hour_et, []);
+            byHour.get(r.hour_et)!.push(r);
+          }
+          let bestHour: { hour: number; winRatePct: number; closed: number } | null = null;
+          for (const [hr, hrs] of byHour.entries()) {
+            const c = hrs.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+            if (c.length === 0) continue;
+            const w = c.filter((r) => (num(r.pnl_pct) ?? 0) > 0).length;
+            const wr = (w / c.length) * 100;
+            if (
+              !bestHour ||
+              wr > bestHour.winRatePct ||
+              (wr === bestHour.winRatePct && c.length > bestHour.closed)
+            ) {
+              bestHour = { hour: hr, winRatePct: Math.round(wr * 10) / 10, closed: c.length };
+            }
+          }
+
+          // Capital used: premium * 100 * 1 contract per alert
+          const capitalUsd = rs.reduce((a, r) => a + (num(r.premium) ?? 0) * 100, 0);
+
+          // Max drawdown: worst single closed pnl% on the day
+          let maxDrawdownPct: number | null = null;
+          for (const r of closed) {
+            const p = num(r.pnl_pct);
+            if (p == null) continue;
+            if (maxDrawdownPct == null || p < maxDrawdownPct) maxDrawdownPct = p;
+          }
+
+          const sumPnl = closed.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0);
+          const avgPnlPct = closed.length ? sumPnl / closed.length : null;
+          const winRatePct = closed.length ? (wins.length / closed.length) * 100 : null;
+          const aPlusWinRate = aPlusClosed.length
+            ? (aPlusClosed.filter((r) => (num(r.pnl_pct) ?? 0) > 0).length / aPlusClosed.length) * 100
+            : null;
+          const aBandWinRate = aBandClosed.length
+            ? (aBandClosed.filter((r) => (num(r.pnl_pct) ?? 0) > 0).length / aBandClosed.length) * 100
+            : null;
+          const aPlusAvgPnl = aPlusClosed.length
+            ? aPlusClosed.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / aPlusClosed.length
+            : null;
+          const aBandAvgPnl = aBandClosed.length
+            ? aBandClosed.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / aBandClosed.length
+            : null;
+
+          return {
+            date,
+            alertsSent: rs.length,
+            closedTrades: closed.length,
+            openPositions: open.length,
+            wins: wins.length,
+            losses: losses.length,
+            winRatePct: winRatePct != null ? Math.round(winRatePct * 10) / 10 : null,
+            avgPnlPct: avgPnlPct != null ? Math.round(avgPnlPct * 10) / 10 : null,
+            maxDrawdownPct: maxDrawdownPct != null ? Math.round(maxDrawdownPct * 10) / 10 : null,
+            aPlus: {
+              alerts: aPlus.length,
+              closed: aPlusClosed.length,
+              winRatePct: aPlusWinRate != null ? Math.round(aPlusWinRate * 10) / 10 : null,
+              avgPnlPct: aPlusAvgPnl != null ? Math.round(aPlusAvgPnl * 10) / 10 : null,
+            },
+            a: {
+              alerts: aBand.length,
+              closed: aBandClosed.length,
+              winRatePct: aBandWinRate != null ? Math.round(aBandWinRate * 10) / 10 : null,
+              avgPnlPct: aBandAvgPnl != null ? Math.round(aBandAvgPnl * 10) / 10 : null,
+            },
+            topSymbol,
+            topSymbolSharePct: topSymbolShare != null ? Math.round(topSymbolShare * 10) / 10 : null,
+            bestHourEt: bestHour,
+            capitalUsd: Math.round(capitalUsd),
+          };
+        });
+
+      // Window-level rollup across all sessions captured so far
+      const allClosed = items.filter((r) => (r.status ?? "") === "CLOSED" && num(r.pnl_pct) != null);
+      const allWins = allClosed.filter((r) => (num(r.pnl_pct) ?? 0) > 0);
+      const winRatePct = allClosed.length ? (allWins.length / allClosed.length) * 100 : null;
+      const avgPnlPct = allClosed.length
+        ? allClosed.reduce((a, r) => a + (num(r.pnl_pct) ?? 0), 0) / allClosed.length
+        : null;
+      const sessionsCaptured = dailyRecords.length;
+      const sessionsTarget = 5;
+
+      const out = {
+        ok: true,
+        days,
+        sessionsCaptured,
+        sessionsTarget,
+        sessionsRemaining: Math.max(0, sessionsTarget - sessionsCaptured),
+        readyForReview: sessionsCaptured >= sessionsTarget,
+        dailyRecords,
+        rollup: {
+          alerts: items.length,
+          closed: allClosed.length,
+          wins: allWins.length,
+          losses: allClosed.length - allWins.length,
+          winRatePct: winRatePct != null ? Math.round(winRatePct * 10) / 10 : null,
+          avgPnlPct: avgPnlPct != null ? Math.round(avgPnlPct * 10) / 10 : null,
+        },
+        sampleSizeWarning: allClosed.length < 30
+          ? `n=${allClosed.length} closed trades across ${sessionsCaptured} session(s). ` +
+            `Per the data-collection mission, no logic changes until n>=30 closed trades and >=5 sessions.`
+          : null,
+        notes: [
+          "All metrics derived from optionTrades JOIN backtest_positions only.",
+          "max_drawdown_pct = worst single closed trade pnl% for the day (negative number).",
+          "best_hour_et = ET hour with highest win rate (tie-break: most closed trades).",
+          "capital_used = sum(premium * 100) over all alerts that day; sizing currently 1 contract.",
+          "Crashes/memory: live snapshot at /api/scanner/health; crash counts via Render logs.",
+        ],
+      };
+      sessionReviewCache = { value: out, expiresAt: Date.now() + 30_000 };
+      res.json(out);
+    } catch (err) {
+      console.error("session-review error:", err);
+      res.status(500).json({ ok: false, message: "session review failed", error: String(err) });
     }
   });
 
@@ -7379,11 +7589,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       const startEt = etDateOffset(-(days - 1));
       const rows = await db.execute(sql`
         SELECT
-          DATE(timezone('America/New_York', ${optionTrades.timestamp}))::text AS trade_date,
+          DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))::text AS trade_date,
           COUNT(*)::int AS alerts,
           COALESCE(SUM((${optionTrades.premium})::numeric * 100), 0)::float AS deployed_usd
         FROM ${optionTrades}
-        WHERE DATE(timezone('America/New_York', ${optionTrades.timestamp})) >= ${startEt}
+        WHERE DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) >= ${startEt}
         GROUP BY 1
         ORDER BY 1 DESC
       `);

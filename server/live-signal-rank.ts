@@ -367,7 +367,7 @@ export async function countRankedAlertsEtDate(db: Db, etDate: string): Promise<n
     .from(optionTrades)
     .where(
       and(
-        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
       ),
     );
@@ -482,7 +482,7 @@ async function countYesterdayRanked(db: Db, etYesterday: string): Promise<number
     .from(optionTrades)
     .where(
       and(
-        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etYesterday}`,
+        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etYesterday}`,
         isNotNull(optionTrades.rankScore),
       ),
     );
@@ -723,7 +723,7 @@ async function getLatestRankedAlertAtMsEtDate(db: Db, etDate: string): Promise<n
     .from(optionTrades)
     .where(
       and(
-        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
       ),
     );
@@ -824,7 +824,7 @@ async function getDailyAlertAllocatedUsd(db: Db, etDate: string): Promise<number
     .from(optionTrades)
     .where(
       and(
-        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
+        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
       ),
     );
@@ -839,7 +839,7 @@ async function getDailyOrderAllocatedUsd(db: Db, etDate: string): Promise<number
     .from(brokerPaperOrders)
     .where(
       and(
-        sql`DATE(timezone('America/New_York', ${brokerPaperOrders.createdAt})) = ${etDate}`,
+        sql`DATE((${brokerPaperOrders.createdAt} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         sql`upper(${brokerPaperOrders.side}) = 'BUY'`,
         sql`upper(${brokerPaperOrders.status}) in ('FILLED','OPEN','SUBMITTED','PARTIAL_FILLED','PENDING')`,
       ),
