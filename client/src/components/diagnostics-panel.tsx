@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { Card } from "./ui-elements";
 import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Target, Timer, TrendingUp } from "lucide-react";
+import { useAuth } from "@/hooks/use-auth";
+import { apiRequest } from "@/lib/queryClient";
 
 interface DailySession {
   date: string;
@@ -62,6 +64,18 @@ interface SizingRecommendationResponse {
   applied: boolean;
   applyNote: string;
   sampleSizeWarning: string | null;
+}
+
+interface TradesFeedDebugResponse {
+  ok: boolean;
+  lastTradeInsertedId: number | null;
+  lastTradeInsertedAtMs: number | null;
+  lastTradeApiVisibleTopId: number | null;
+  lastTradeApiRowsReturned: number | null;
+  lastApiFetchAtMs: number | null;
+  lastApiFetchError: string | null;
+  scannerLastRunAt: number | null;
+  scannerLastTickAgeMs: number | null;
 }
 
 interface ScannerHealthResponse {
@@ -173,6 +187,19 @@ export function DiagnosticsPanel() {
     staleTime: 60_000,
   });
 
+  const { user } = useAuth();
+  const { data: feedDbg } = useQuery<TradesFeedDebugResponse>({
+    queryKey: ["/api/debug/trades-feed"],
+    enabled: Boolean(user?.isAdmin),
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/debug/trades-feed");
+      return res.json();
+    },
+    refetchInterval: 10_000,
+    staleTime: 0,
+    retry: false,
+  });
+
   const rank = data?.diagnostics?.rank;
   const debug = data?.debug;
   const blockedReasons = debug?.blockedReasonCounts ?? rank?.blockedReasonCounts ?? {};
@@ -228,6 +255,32 @@ export function DiagnosticsPanel() {
           </span>
         </div>
       </div>
+
+      {user?.isAdmin && feedDbg?.ok ? (
+        <div
+          className={`mt-2 rounded-md border p-2 text-[9px] font-mono leading-relaxed ${
+            feedDbg.lastApiFetchError
+              ? "border-red-500/40 bg-red-500/10 text-red-200"
+              : feedDbg.lastTradeInsertedId != null &&
+                  feedDbg.lastTradeApiVisibleTopId != null &&
+                  feedDbg.lastTradeInsertedId !== feedDbg.lastTradeApiVisibleTopId &&
+                  feedDbg.lastTradeInsertedAtMs != null &&
+                  Date.now() - feedDbg.lastTradeInsertedAtMs < 120_000
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-100"
+                : "border-border/40 bg-background/30 text-muted-foreground"
+          }`}
+        >
+          <div className="uppercase tracking-widest text-[8px] text-muted-foreground mb-1 font-sans">Feed pipeline (admin)</div>
+          <div>lastTradeInsertedId: {feedDbg.lastTradeInsertedId ?? "—"}</div>
+          <div>lastTradeApiVisibleTopId: {feedDbg.lastTradeApiVisibleTopId ?? "—"}</div>
+          <div>lastTradeApiRowsReturned: {feedDbg.lastTradeApiRowsReturned ?? "—"}</div>
+          <div>lastApiFetch: {formatRelative(feedDbg.lastApiFetchAtMs)}</div>
+          <div>scannerTick: {formatRelative(feedDbg.scannerLastRunAt)}</div>
+          {feedDbg.lastApiFetchError ? (
+            <div className="mt-1 text-red-300">API error: {feedDbg.lastApiFetchError}</div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Avg delay */}
       <div className="mt-2 grid grid-cols-3 gap-2 text-[10px] font-mono">

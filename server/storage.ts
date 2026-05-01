@@ -3,6 +3,8 @@ import { optionTrades, watchlist, tradeLogs, backtestPositions, type Watchlist, 
 import type { OptionTradeResponse } from "@shared/routes";
 import { desc, eq, and } from "drizzle-orm";
 import { optionTradeIsVisible } from "./option-trade-visible";
+import { notifyTradeFeedPersisted } from "./trade-feed-sync";
+import { recordTradeInserted } from "./trades-feed-diagnostics";
 import { contractPassesVolOiFilter } from "@shared/scanner-filters";
 
 const ALERT_GAMMA_MIN = 0.006;
@@ -115,6 +117,8 @@ export class DatabaseStorage implements IStorage {
       .insert(optionTrades)
       .values({ ...trade, archived: false })
       .returning();
+    recordTradeInserted(Number(inserted.id));
+    notifyTradeFeedPersisted();
     return inserted;
   }
 

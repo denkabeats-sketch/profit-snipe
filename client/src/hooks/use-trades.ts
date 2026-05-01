@@ -2,11 +2,8 @@ import { useQuery } from "@tanstack/react-query";
 import { api, type OptionTradesListResponse } from "@shared/routes";
 import { apiRequest } from "@/lib/queryClient";
 
-// Polling interval reduced from 3s -> 10s (2026-05-01) to lower backend memory
-// pressure. Each poll = DB query + JSON serialize for ~50 rows; at 3s the GC
-// pressure dominated heap during quiet periods. 10s is still well below the
-// alert cadence (typical 10-30 min between emits) so users see new rows fast.
-const POLLING_INTERVAL = 10_000;
+// Live feed must converge quickly after an emit; server no longer caches GET /api/trades.
+const POLLING_INTERVAL = 5_000;
 
 type AnyRow = Record<string, any>;
 

@@ -40,6 +40,8 @@ import {
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
+import { registerTradeFeedInvalidator } from "./trade-feed-sync";
+import { getTradesFeedDiagnosticsSnapshot, recordTradesApiResponse } from "./trades-feed-diagnostics";
 import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
@@ -80,7 +82,6 @@ const SYMBOLS = [
 const LIVE_ALERT_FILTER_HITS_REQUIRED = 5;
 
 type TimedCache<T> = { value: T; expiresAt: number };
-let tradesListCache = new Map<string, TimedCache<any[]>>();
 let latestTradeCache: TimedCache<any | null> | null = null;
 let scannerHealthCache: TimedCache<any> | null = null;
 
@@ -91,7 +92,6 @@ function fromCache<T>(c: TimedCache<T> | null | undefined): T | null {
 }
 
 function invalidateTradeCaches(): void {
-  tradesListCache.clear();
   latestTradeCache = null;
 }
 
@@ -3968,6 +3968,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return httpServer;
   }
 
+  registerTradeFeedInvalidator(invalidateTradeCaches);
+
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_hits integer`).catch((e) => {
     console.warn("Could not ensure option_trades.filter_hits column:", String(e));
   });
@@ -5299,7 +5301,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       const delayMs = Math.max(0, Date.now() - queuedAtMs);
       recordAlertEmitDelayMs(delayMs);
     }
-    invalidateTradeCaches();
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
     
@@ -7437,29 +7438,22 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   let lastDashboardTelemetryAt = 0;
   const serveTradesList = async (req: any, res: any) => {
     try {
-      console.log("=== FETCHING TRADES START ===");
-      
-      // Check authentication first
-      const user = req.user as { email?: string; plan?: string | null };
-      console.log("User authenticated:", !!user, "Email:", user?.email);
-      
-      // Safe fallback for unauthenticated users - return empty array instead of crashing
-      if (!user) {
-        console.log("Unauthenticated request - returning empty trades array");
-        return res.json([]);
+      if (!req.isAuthenticated?.() || !req.user) {
+        return res.status(401).json({
+          ok: false,
+          code: "LOGIN_REQUIRED",
+          message: "Authentication required for live trades feed",
+        });
       }
-      
-      const plan = sessionPlanFromDb(
-        user?.email,
-        user?.plan ?? null
-      );
-      console.log("User plan:", plan);
-      
-      const limit = plan && ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS] != null
-        ? ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS]
-        : 3;
-      console.log("Alert limit:", limit);
-      
+
+      const user = req.user as { email?: string; plan?: string | null };
+      const plan = sessionPlanFromDb(user?.email, user?.plan ?? null);
+
+      const limit =
+        plan && ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS] != null
+          ? ALERTS_VISIBLE_LIMITS[plan as keyof typeof ALERTS_VISIBLE_LIMITS]
+          : 3;
+
       const reqLimitRaw = Number(req.query?.limit);
       const reqPageRaw = Number(req.query?.page);
       const page = Number.isFinite(reqPageRaw) && reqPageRaw > 0 ? Math.floor(reqPageRaw) : 1;
@@ -7467,52 +7461,52 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         ? Math.max(1, Math.min(100, Math.floor(reqLimitRaw)))
         : Math.max(3, Math.min(100, limit));
       const offset = (page - 1) * pageSize;
-      console.log("Pagination - Page:", page, "PageSize:", pageSize, "Offset:", offset);
-      
-      const cacheKey = `${plan ?? "starter"}:${page}:${pageSize}`;
-      const cached = fromCache(tradesListCache.get(cacheKey));
-      if (cached) {
-        console.log("Returning cached trades, count:", cached.length);
-        return res.json(cached);
-      }
 
-      // Reduced database fetch to prevent memory bloat
-      const dbFetchLimit = Math.min(100, Math.max((offset + pageSize) * 2, 20)); // Reduced from 300 to 100, 8x to 2x
-      console.log("Fetching trades from storage, limit:", dbFetchLimit);
+      const dbFetchLimit = Math.min(100, Math.max((offset + pageSize) * 2, 20));
       const trades = await storage.getLatestTrades(dbFetchLimit);
-      console.log("Storage returned trades count:", trades.length);
-      
-      // Log memory usage in production if high
-      if (process.env.NODE_ENV === 'production' && trades.length > 50) {
-        logMemoryStats();
-      }
-      
       const out = trades.slice(offset, offset + pageSize);
-      console.log("Final output trades count:", out.length);
+
+      recordTradesApiResponse(out);
+
       if (Date.now() - lastDashboardTelemetryAt > 30_000) {
         lastDashboardTelemetryAt = Date.now();
-        console.warn(`DASHBOARD_FEED trades_count=${out.length} db_count=${trades.length} page=${page} page_size=${pageSize}`);
+        console.warn(
+          `DASHBOARD_FEED trades_count=${out.length} db_count=${trades.length} page=${page} page_size=${pageSize}`,
+        );
       }
-      
-      tradesListCache.set(cacheKey, { value: out, expiresAt: Date.now() + 10_000 });
-      console.log("=== FETCHING TRADES SUCCESS ===");
+
       res.json(out);
     } catch (err) {
-      console.error("=== TRADES FETCH ERROR ===");
-      console.error("Error type:", err instanceof Error ? err.constructor.name : typeof err);
-      console.error("Error message:", err instanceof Error ? err.message : String(err));
-      console.error("Error stack:", err instanceof Error ? err.stack : "No stack available");
-      console.error("=== END TRADES FETCH ERROR ===");
-      
-      // Safe fallback - return empty array instead of crashing
-      console.log("Returning empty array due to error - preventing crash");
-      res.json([]);
+      const msg = String(err instanceof Error ? err.message : err);
+      console.error("GET /api/trades failed:", msg);
+      recordTradesApiResponse([], msg);
+      res.status(500).json({
+        ok: false,
+        code: "TRADES_FEED_ERROR",
+        message: "Failed to load trades",
+        error: msg,
+      });
     }
   };
 
   app.get(api.trades.list.path, serveTradesList);
   // Backward-compatible alias for legacy clients/diagnostics expecting this path.
   app.get("/api/live-trades", serveTradesList);
+
+  /** Admin: proves insert id vs last GET /api/trades top id (detects feed regressions). */
+  app.get("/api/debug/trades-feed", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!req.isAuthenticated?.() || !isAdminEmail(email)) {
+      return res.status(403).json({ ok: false, message: "Admin only" });
+    }
+    res.json({
+      ok: true,
+      ...getTradesFeedDiagnosticsSnapshot(),
+      scannerLastRunAt: scannerDiagnostics.lastRunAt ?? null,
+      scannerLastTickAgeMs:
+        scannerDiagnostics.lastRunAt != null ? Date.now() - scannerDiagnostics.lastRunAt : null,
+    });
+  });
 
   app.get("/api/volume-distribution", async (_req, res) => {
     try {
