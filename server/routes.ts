@@ -3403,7 +3403,7 @@ async function generateQualifiedTrade() {
 
 // ---------------------------------------------------------------------------
 // Simulate intraday exit from 5-min bars using shared POSITION_* exit config.
-// Stop-loss, optional fixed TP bank while peak < trail activate %, then trailing from peak.
+// Stop-loss, optional trailing (activate % / drawdown pp), no hidden fixed TP.
 // ---------------------------------------------------------------------------
 function simulateIntradayExit(
   symbol: string,

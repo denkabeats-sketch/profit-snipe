@@ -58,9 +58,7 @@ function ActiveExitSettingsCard() {
         </li>
         <li>
           <span className="text-foreground/90">Fixed take-profit bank:</span>{" "}
-          {d.fixedTakeProfitPct == null
-            ? "off"
-            : `${d.fixedTakeProfitPct}% (only until peak reaches trailing arm level)`}
+          {d.fixedTakeProfitPct == null ? "off (no silent default)" : `${d.fixedTakeProfitPct}%`}
         </li>
         <li>
           <span className="text-foreground/90">Max hold (daily simulation):</span> {d.maxHoldDays} sessions
@@ -70,10 +68,10 @@ function ActiveExitSettingsCard() {
         </li>
       </ul>
       <p className="mt-3 text-[10px] text-muted-foreground/80 leading-relaxed">
-        Defaults: bank on a retrace through the fixed target (usually 20%) until peak P&amp;L reaches the trailing arm level (usually 25%); above that, exits follow trailing only. Override via{" "}
+        Values come from environment variables on the server (see{" "}
         <code className="text-primary/90">POSITION_*</code> in{" "}
-        <code className="text-primary/90">shared/position-exit-config.ts</code>{" "}
-        (<code className="text-primary/90">POSITION_FIXED_TAKE_PROFIT_PCT=off</code> disables the bank).
+        <code className="text-primary/90">shared/position-exit-config.ts</code>). Override only when you intend to — no hidden 15% bank unless{" "}
+        <code className="text-primary/90">POSITION_FIXED_TAKE_PROFIT_PCT</code> is set.
       </p>
     </div>
   );
