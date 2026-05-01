@@ -2,6 +2,7 @@ import { db } from "./db";
 import { optionTrades, watchlist, tradeLogs, backtestPositions, type Watchlist, type InsertWatchlist, type TradeLog, type InsertTradeLog, type BacktestPosition, type InsertBacktestPosition } from "@shared/schema";
 import type { OptionTradeResponse } from "@shared/routes";
 import { desc, eq, and } from "drizzle-orm";
+import { optionTradeIsVisible } from "./option-trade-visible";
 import { contractPassesVolOiFilter } from "@shared/scanner-filters";
 
 const ALERT_GAMMA_MIN = 0.006;
@@ -65,7 +66,12 @@ export interface IStorage {
 
 export class DatabaseStorage implements IStorage {
   async getLatestTrades(count: number = 50): Promise<OptionTradeResponse[]> {
-    return await db.select().from(optionTrades).orderBy(desc(optionTrades.timestamp)).limit(count);
+    return await db
+      .select()
+      .from(optionTrades)
+      .where(optionTradeIsVisible())
+      .orderBy(desc(optionTrades.timestamp))
+      .limit(count);
   }
 
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
@@ -105,7 +111,10 @@ export class DatabaseStorage implements IStorage {
         );
       }
     }
-    const [inserted] = await db.insert(optionTrades).values(trade).returning();
+    const [inserted] = await db
+      .insert(optionTrades)
+      .values({ ...trade, archived: false })
+      .returning();
     return inserted;
   }
 

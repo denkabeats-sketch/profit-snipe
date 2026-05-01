@@ -12,6 +12,7 @@ import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
+import { optionTradeIsVisible } from "./option-trade-visible";
 
 const { optionTrades, brokerPaperOrders } = schema;
 
@@ -369,6 +370,7 @@ export async function countRankedAlertsEtDate(db: Db, etDate: string): Promise<n
       and(
         sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
+        optionTradeIsVisible(),
       ),
     );
   return Number(row?.c ?? 0);
@@ -484,6 +486,7 @@ async function countYesterdayRanked(db: Db, etYesterday: string): Promise<number
       and(
         sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etYesterday}`,
         isNotNull(optionTrades.rankScore),
+        optionTradeIsVisible(),
       ),
     );
   return Number(row?.c ?? 0);
@@ -725,6 +728,7 @@ async function getLatestRankedAlertAtMsEtDate(db: Db, etDate: string): Promise<n
       and(
         sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
+        optionTradeIsVisible(),
       ),
     );
   const raw = row?.ts ? new Date(row.ts as any).getTime() : NaN;
@@ -826,6 +830,7 @@ async function getDailyAlertAllocatedUsd(db: Db, etDate: string): Promise<number
       and(
         sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
+        optionTradeIsVisible(),
       ),
     );
   return Number(row?.s ?? 0);
@@ -1554,7 +1559,7 @@ export async function selectBestBufferedSignal(
   const recentEmits = await db
     .select({ symbol: optionTrades.symbol })
     .from(optionTrades)
-    .where(gt(optionTrades.timestamp, new Date(nowMs - RECENT_EMIT_WINDOW_MS)))
+    .where(and(gt(optionTrades.timestamp, new Date(nowMs - RECENT_EMIT_WINDOW_MS)), optionTradeIsVisible()))
     .limit(50);
   const recentSymbols = new Set(recentEmits.map((r) => String(r.symbol).toUpperCase()));
   candidates.sort((a, b) => {
@@ -1571,7 +1576,7 @@ export async function selectBestBufferedSignal(
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
-      .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff)))
+      .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff), optionTradeIsVisible()))
       .limit(1);
 
     if (recent.length > 0) {

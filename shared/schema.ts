@@ -44,6 +44,8 @@ export const optionTrades = pgTable("option_trades", {
   /** Live rank layer only (0–100); null for legacy / backfilled rows. */
   rankScore: integer("rank_score"),
   rankLabel: text("rank_label"), // A+ | A | B
+  /** Soft-hide after admin "Clear Alerts"; row stays for audit / FK integrity. */
+  archived: boolean("archived").notNull().default(false),
   timestamp: timestamp("timestamp").defaultNow().notNull(),
 });
 

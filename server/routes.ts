@@ -39,6 +39,7 @@ import {
   alertFilterHitCount,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
+import { optionTradeIsVisible } from "./option-trade-visible";
 import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
@@ -1282,7 +1283,7 @@ async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: 
       premium: optionTrades.premium,
     })
     .from(optionTrades)
-    .where(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`);
+    .where(and(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`, optionTradeIsVisible()));
 
   if (alerts.length === 0) {
     return { date: etDate, alerts: 0, existing: 0, created: 0, missingAfter: 0 };
@@ -1467,6 +1468,7 @@ async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: numbe
         eq(optionTrades.strikePrice, strikePrice),
         eq(optionTrades.optionType, optionType),
         gt(optionTrades.timestamp, contractCutoff),
+        optionTradeIsVisible(),
       ))
       .orderBy(desc(optionTrades.timestamp))
       .limit(1),
@@ -1487,6 +1489,7 @@ async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: numbe
       .where(and(
         eq(optionTrades.symbol, symbol),
         gt(optionTrades.timestamp, symbolCutoff),
+        optionTradeIsVisible(),
       ))
       .orderBy(desc(optionTrades.timestamp))
       .limit(1),
@@ -1506,7 +1509,7 @@ async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: numbe
     openingLow: optionTrades.openingLow,
   })
     .from(optionTrades)
-    .where(and(eq(optionTrades.symbol, symbol), gt(optionTrades.timestamp, signatureCutoff)))
+    .where(and(eq(optionTrades.symbol, symbol), gt(optionTrades.timestamp, signatureCutoff), optionTradeIsVisible()))
     .orderBy(desc(optionTrades.timestamp))
     .limit(12);
 
@@ -3174,7 +3177,7 @@ async function generateQualifiedTrade() {
     const recentRows = await db
       .select({ symbol: optionTrades.symbol })
       .from(optionTrades)
-      .where(gt(optionTrades.timestamp, cooldownCutoff));
+      .where(and(gt(optionTrades.timestamp, cooldownCutoff), optionTradeIsVisible()));
     symbolsInCooldown = new Set(recentRows.map((r) => r.symbol));
   } catch (e) {
     console.error("Alert cooldown DB query failed:", e);
@@ -3214,7 +3217,7 @@ async function generateQualifiedTrade() {
     const [recentCount] = await db
       .select({ c: sql<number>`count(*)::int` })
       .from(optionTrades)
-      .where(gt(optionTrades.timestamp, recentAlertCutoff));
+      .where(and(gt(optionTrades.timestamp, recentAlertCutoff), optionTradeIsVisible()));
     recentAlerts = Number(recentCount?.c ?? 0);
   } catch {
     recentAlerts = 0;
@@ -3649,7 +3652,7 @@ async function getBackfillAllocatedByDate(etDate: string): Promise<number> {
       s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
     })
     .from(optionTrades)
-    .where(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`);
+    .where(and(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`, optionTradeIsVisible()));
   return Number(row?.s ?? 0);
 }
 
@@ -3988,6 +3991,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS rank_label text`).catch((e) => {
     console.warn("Could not ensure option_trades.rank_label column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false`).catch((e) => {
+    console.warn("Could not ensure option_trades.archived column:", String(e));
   });
   await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_option_trades_timestamp ON option_trades(timestamp DESC)`).catch((e) => {
     console.warn("Could not ensure option_trades.timestamp index:", String(e));
@@ -5451,7 +5457,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         if (!trade) return;
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
         const recentSameSymbol = await db.select({ id: optionTrades.id }).from(optionTrades).where(
-          and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff)),
+          and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff), optionTradeIsVisible()),
         ).limit(1);
         if (recentSameSymbol.length > 0) return;
 
@@ -6164,7 +6170,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         db
           .select({ c: sql<number>`count(*)::int` })
           .from(optionTrades)
-          .where(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`)
+          .where(and(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`, optionTradeIsVisible()))
           .then((rows) => Number(rows[0]?.c ?? 0)),
         db
           .select({ c: sql<number>`count(*)::int` })
@@ -6172,6 +6178,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           .where(and(
             sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
             sql`coalesce(${optionTrades.filterHits}, 0) >= 5`,
+            optionTradeIsVisible(),
           ))
           .then((rows) => Number(rows[0]?.c ?? 0)),
         countRankedAlertsEtDate(db, etDate),
@@ -6335,6 +6342,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             ${optionTrades.timestamp}                                           AS ts
           FROM ${optionTrades}
           WHERE ${optionTrades.rankScore} IS NOT NULL
+            AND coalesce(${optionTrades.archived}, false) = false
             AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
                 >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
         ),
@@ -6450,6 +6458,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         FROM ${optionTrades}
         LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
         WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND coalesce(${optionTrades.archived}, false) = false
           AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
               >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
         ORDER BY ${optionTrades.timestamp} DESC
@@ -6604,6 +6613,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         FROM ${optionTrades}
         LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
         WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND coalesce(${optionTrades.archived}, false) = false
           AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
               >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
       `).then((r: any) => r.rows ?? r);
@@ -6678,6 +6688,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         FROM ${optionTrades}
         LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
         WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND coalesce(${optionTrades.archived}, false) = false
           AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
               >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
       `).then((r: any) => r.rows ?? r);
@@ -6790,6 +6801,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         FROM ${optionTrades}
         LEFT JOIN backtest_positions bp ON bp.alert_id = ${optionTrades.id}
         WHERE ${optionTrades.rankScore} IS NOT NULL
+          AND coalesce(${optionTrades.archived}, false) = false
           AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))
               >= (CURRENT_DATE AT TIME ZONE 'America/New_York' - (${days}::int - 1) * INTERVAL '1 day')::date
         ORDER BY ${optionTrades.timestamp} DESC
@@ -7680,7 +7692,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           COUNT(*)::int AS alerts,
           COALESCE(SUM((${optionTrades.premium})::numeric * 100), 0)::float AS deployed_usd
         FROM ${optionTrades}
-        WHERE DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) >= ${startEt}
+        WHERE coalesce(${optionTrades.archived}, false) = false
+          AND DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) >= ${startEt}
         GROUP BY 1
         ORDER BY 1 DESC
       `);
@@ -7778,23 +7791,78 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     }
   });
 
-  // Clear live scanner alerts only (admin only).
-  // Does NOT clear backtest positions so historical/backtest state is preserved.
+  // Soft-hide live scanner alert rows (admin only). Does not DELETE (avoids FK churn / huge RETURNING blobs).
+  // Scanner intervals and Schwab tokens are untouched.
   app.post("/api/trades/clear", async (req, res) => {
-    if (!requireDestructiveClear(res)) return;
     const email = (req.user as { email?: string })?.email ?? "";
     if (!isAdminEmail(email)) {
       return res.status(403).json({ message: "Admin only" });
     }
+    const feedsConnected =
+      schwabTokensByUserId.size + schwabPaperTokensByUserId.size > 0;
+    const lastRunAt = scannerDiagnostics.lastRunAt;
+    const lastTickAgeMs =
+      typeof lastRunAt === "number" ? Date.now() - lastRunAt : null;
+    const scannerStillRunning =
+      lastTickAgeMs != null && lastTickAgeMs < 180_000;
+
+    console.log(
+      JSON.stringify({
+        event: "CLEAR_ALERTS_START",
+        feedsConnected,
+        scannerStillRunning,
+        lastTickAgeMs,
+      }),
+    );
+
+    let rowsArchived = 0;
     try {
-      const alerts = await db.delete(optionTrades).returning({ id: optionTrades.id });
-      // Reset per-symbol time/direction locks so prior alerts do not suppress new valid alerts.
-      Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
-      Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
-      res.json({ deleted: alerts.length, message: "Live alerts cleared and cooldown locks reset" });
+      const q = await pool.query(
+        `UPDATE option_trades SET archived = true WHERE coalesce(archived, false) = false`,
+      );
+      rowsArchived = q.rowCount ?? 0;
     } catch (err) {
-      res.status(500).json({ message: "Failed to clear trades" });
+      console.error(
+        JSON.stringify({
+          event: "CLEAR_ALERTS_FAILED",
+          error: String(err),
+          feedsConnected,
+          scannerStillRunning,
+        }),
+      );
+      return res.status(500).json({
+        message: "Failed to clear trades",
+        error: String(err),
+      });
     }
+
+    Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+    Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+    duplicateAlertsBlockedCount = 0;
+
+    invalidateTradeCaches();
+    scannerHealthCache = null;
+    dailySummaryCache = null;
+    pnlSummaryCache = null;
+    scoreBucketsCache = null;
+    sessionReviewCache = null;
+
+    console.log(
+      JSON.stringify({
+        event: "CLEAR_ALERTS_DONE",
+        rowsRemoved: rowsArchived,
+        rowsArchived,
+        feedsConnected,
+        scannerStillRunning,
+      }),
+    );
+
+    res.json({
+      archived: rowsArchived,
+      deleted: rowsArchived,
+      message:
+        "Live alert history hidden (archived). Scanner and broker connections unchanged.",
+    });
   });
 
   // Keep backtest isolated from live scanner by default.

@@ -242,6 +242,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       qc.invalidateQueries({ queryKey: ["/api/backtest/today", selectedDate] });
       qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", selectedDate] });
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
+      qc.invalidateQueries({ queryKey: ["/api/daily-summary"] });
+      qc.invalidateQueries({ queryKey: ["/api/pnl-summary"] });
+      qc.invalidateQueries({ queryKey: ["/api/score-buckets"] });
+      qc.invalidateQueries({ queryKey: ["/api/session-review"] });
+      qc.invalidateQueries({ queryKey: ["/api/scanner/health"] });
+      qc.invalidateQueries({ queryKey: ["/api/backfill/stats"] });
     },
   });
 
@@ -288,7 +294,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
-      toast({ title: "Alerts cleared", description: "Live alerts were cleared. Backtest stats/history were kept." });
+      qc.invalidateQueries({ queryKey: ["/api/daily-summary"] });
+      qc.invalidateQueries({ queryKey: ["/api/pnl-summary"] });
+      qc.invalidateQueries({ queryKey: ["/api/score-buckets"] });
+      qc.invalidateQueries({ queryKey: ["/api/session-review"] });
+      qc.invalidateQueries({ queryKey: ["/api/scanner/health"] });
+      qc.invalidateQueries({ queryKey: ["/api/backfill/stats"] });
+      toast({ title: "Alerts cleared", description: "Alert history is hidden from the UI; live scanning continues." });
     },
     onError: (err: Error) => {
       toast({ title: "Failed to clear alerts", description: err.message, variant: "destructive" });
@@ -495,7 +507,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             <div className="flex items-center gap-2">
               <button
                 onClick={() => {
-                  if (!window.confirm("Clear alerts feed only? This keeps backtest stats/history intact.")) return;
+                  if (!window.confirm("Clear displayed alerts? Rows are archived (hidden), not deleted; scanner and Schwab stay connected.")) return;
                   clearAlertsOnlyMutation.mutate();
                 }}
                 disabled={clearAlertsOnlyMutation.isPending}
