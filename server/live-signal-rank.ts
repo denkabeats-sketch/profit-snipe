@@ -12,6 +12,7 @@ import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
+import { getSymbolAlertCooldownMs } from "@shared/symbol-alert-cooldown";
 import { optionTradeIsVisible } from "./option-trade-visible";
 
 const { optionTrades, brokerPaperOrders } = schema;
@@ -1554,7 +1555,7 @@ export async function selectBestBufferedSignal(
   // Diversity: when scores are within a small band, prefer the symbol that has NOT been
   // emitted recently. Falls back to score → queue age. Caller already filters by per-symbol
   // cooldown via the DB query below; this just biases the buffer winner toward fresh tickers.
-  const RECENT_EMIT_WINDOW_MS = 60 * 60 * 1000;
+  const RECENT_EMIT_WINDOW_MS = getSymbolAlertCooldownMs();
   const SCORE_TIE_BAND = 4;
   const recentEmits = await db
     .select({ symbol: optionTrades.symbol })

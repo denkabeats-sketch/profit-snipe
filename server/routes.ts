@@ -43,7 +43,7 @@ import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
 import { getTradesFeedDiagnosticsSnapshot, recordTradesApiResponse } from "./trades-feed-diagnostics";
-import { lt, desc, asc, inArray, and, eq, gt, gte, sql } from "drizzle-orm";
+import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { startBacktestJob, backtestJob } from "./historical-backtest";
@@ -53,6 +53,7 @@ import {
   type BacktestPerformanceSummary,
 } from "@shared/backtest-performance";
 import { sanitizeEmail, isValidPassword, sanitizeSymbol, isValidPlan, sanitizeId } from "./security";
+import { getSymbolAlertCooldownMs } from "@shared/symbol-alert-cooldown";
 import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-options-book-snapshot";
 
 // Live alert symbol universe — mirrors historical-backtest.ts exactly.
@@ -1362,12 +1363,21 @@ function throttledWarn(msg: string): void {
     console.warn(`${msg} [sampled 1/${PROD_LOG_SAMPLE_RATE}]`);
   }
 }
-/** Per-symbol min gap between alerts — was 30m and starved the feed; 10m matches typical scan cadence. */
-const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
-const SYMBOL_DUPLICATE_COOLDOWN_MS = 10 * 60 * 1000;
-const CONTRACT_DUPLICATE_COOLDOWN_MS = 10 * 60 * 1000;
-const SIGNATURE_WINDOW_MS = 90 * 60 * 1000;
+/** Per-symbol min gap between alerts — DB-backed so all tabs / Render instances share the same lock. */
+const ALERT_COOLDOWN_MS = getSymbolAlertCooldownMs();
 let duplicateAlertsBlockedCount = 0;
+
+const SYMBOL_COOLDOWN_LOG_THROTTLE_MS = 60 * 1000;
+const lastSymbolCooldownLogAt: Record<string, number> = {};
+
+function logSymbolCooldownSkip(symbol: string, remainMin: number, source: string): void {
+  const now = Date.now();
+  const key = `${symbol}:${source}`;
+  const prev = lastSymbolCooldownLogAt[key];
+  if (prev !== undefined && now - prev < SYMBOL_COOLDOWN_LOG_THROTTLE_MS) return;
+  lastSymbolCooldownLogAt[key] = now;
+  console.warn(`${symbol} skipped - cooldown active (${remainMin}m remaining)`);
+}
 
 /** Same order of magnitude as storage `ORB_ROUNDING_EPS` — live spot vs locked ORB can tie at 2 decimals. */
 const SCANNER_ORB_LIVE_EPS = 0.0005;
@@ -1378,173 +1388,23 @@ const SCANNER_ORB_LIVE_EPS = 0.0005;
 const lastAlertDirection: Record<string, "CALL" | "PUT"> = {};
 const DIRECTION_LOCK_MS = 15 * 60 * 1000;
 
-function etTimeBucketKey(atMs: number, bucketMinutes = 30): string {
-  const d = new Date(atMs);
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(d);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-  const y = get("year");
-  const m = get("month");
-  const day = get("day");
-  const hour = Number(get("hour"));
-  const minute = Number(get("minute"));
-  const bucketMin = Number.isFinite(minute) ? Math.floor(minute / bucketMinutes) * bucketMinutes : 0;
-  return `${y}-${m}-${day} ${String(hour).padStart(2, "0")}:${String(bucketMin).padStart(2, "0")}`;
-}
-
-function buildAlertSignature(trade: any, atMs: number): string {
+async function evaluateDuplicateAlertGate(trade: any, _score: number, atMs: number): Promise<{ blocked: boolean; reason?: string }> {
   const symbol = String(trade.symbol ?? "").toUpperCase();
-  const expiration = String(trade.expirationDate ?? "");
-  const strike = Number(trade.strikePrice ?? 0).toFixed(2);
-  const callPut = String(trade.optionType ?? "").toUpperCase();
-  const direction = callPut === "CALL" ? "BREAKOUT_UP" : "BREAKOUT_DOWN";
-  const bucket = etTimeBucketKey(atMs, 30);
-  return `${symbol}_${expiration}_${strike}_${callPut}_${bucket}_${direction}`;
-}
+  const symbolCutoff = new Date(atMs - ALERT_COOLDOWN_MS);
 
-function breakoutExtensionPct(row: any): number {
-  const stock = Number(row?.stockPrice ?? 0);
-  const high = Number(row?.openingHigh ?? 0);
-  const low = Number(row?.openingLow ?? 0);
-  const t = String(row?.optionType ?? "").toUpperCase();
-  if (!Number.isFinite(stock) || stock <= 0) return 0;
-  if (t === "CALL" && Number.isFinite(high) && high > 0) return Math.max(0, (stock - high) / high);
-  if (t === "PUT" && Number.isFinite(low) && low > 0) return Math.max(0, (low - stock) / low);
-  return 0;
-}
-
-function hasMaterialImprovement(current: any, previous: any, currentScore: number, previousScore: number): boolean {
-  const scoreDiff = currentScore - previousScore;
-  if (scoreDiff >= 10) return true;
-  const prevVol = Number(previous?.volume ?? 0);
-  const curVol = Number(current?.volume ?? 0);
-  if (prevVol > 0 && curVol > prevVol * 1.3) return true;
-  const prevGamma = Number(previous?.gamma ?? 0);
-  const curGamma = Number(current?.gamma ?? 0);
-  if (Number.isFinite(prevGamma) && Number.isFinite(curGamma) && curGamma > prevGamma + Math.max(0.002, prevGamma * 0.2)) return true;
-  const extDiff = breakoutExtensionPct(current) - breakoutExtensionPct(previous);
-  if (extDiff >= 0.0015) return true;
-  const prevDir = String(previous?.optionType ?? "").toUpperCase();
-  const curDir = String(current?.optionType ?? "").toUpperCase();
-  if (prevDir && curDir && prevDir !== curDir) return true;
-  return false;
-}
-
-async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: number): Promise<{ blocked: boolean; reason?: string }> {
-  const symbol = String(trade.symbol ?? "").toUpperCase();
-  const expirationDate = String(trade.expirationDate ?? "");
-  const strikePrice = Number(trade.strikePrice ?? 0).toFixed(2);
-  const optionType = String(trade.optionType ?? "").toUpperCase();
-  const signature = buildAlertSignature(trade, atMs);
-
-  const contractCutoff = new Date(atMs - CONTRACT_DUPLICATE_COOLDOWN_MS);
-  const symbolCutoff = new Date(atMs - SYMBOL_DUPLICATE_COOLDOWN_MS);
-  const signatureCutoff = new Date(atMs - SIGNATURE_WINDOW_MS);
-
-  const [recentContract, recentSymbol] = await Promise.all([
-    db.select({
-      symbol: optionTrades.symbol,
-      expirationDate: optionTrades.expirationDate,
-      strikePrice: optionTrades.strikePrice,
-      optionType: optionTrades.optionType,
-      volume: optionTrades.volume,
-      gamma: optionTrades.gamma,
-      stockPrice: optionTrades.stockPrice,
-      openingHigh: optionTrades.openingHigh,
-      openingLow: optionTrades.openingLow,
-      rankScore: optionTrades.rankScore,
-      timestamp: optionTrades.timestamp,
-    })
-      .from(optionTrades)
-      .where(and(
-        eq(optionTrades.symbol, symbol),
-        eq(optionTrades.expirationDate, expirationDate),
-        eq(optionTrades.strikePrice, strikePrice),
-        eq(optionTrades.optionType, optionType),
-        gt(optionTrades.timestamp, contractCutoff),
-        optionTradeIsVisible(),
-      ))
-      .orderBy(desc(optionTrades.timestamp))
-      .limit(1),
-    db.select({
-      symbol: optionTrades.symbol,
-      expirationDate: optionTrades.expirationDate,
-      strikePrice: optionTrades.strikePrice,
-      optionType: optionTrades.optionType,
-      volume: optionTrades.volume,
-      gamma: optionTrades.gamma,
-      stockPrice: optionTrades.stockPrice,
-      openingHigh: optionTrades.openingHigh,
-      openingLow: optionTrades.openingLow,
-      rankScore: optionTrades.rankScore,
-      timestamp: optionTrades.timestamp,
-    })
-      .from(optionTrades)
-      .where(and(
-        eq(optionTrades.symbol, symbol),
-        gt(optionTrades.timestamp, symbolCutoff),
-        optionTradeIsVisible(),
-      ))
-      .orderBy(desc(optionTrades.timestamp))
-      .limit(1),
-  ]);
-
-  const candidateRows = await db.select({
-    symbol: optionTrades.symbol,
-    expirationDate: optionTrades.expirationDate,
-    strikePrice: optionTrades.strikePrice,
-    optionType: optionTrades.optionType,
-    timestamp: optionTrades.timestamp,
-    rankScore: optionTrades.rankScore,
-    volume: optionTrades.volume,
-    gamma: optionTrades.gamma,
-    stockPrice: optionTrades.stockPrice,
-    openingHigh: optionTrades.openingHigh,
-    openingLow: optionTrades.openingLow,
-  })
+  const recentSymbol = await db
+    .select({ timestamp: optionTrades.timestamp })
     .from(optionTrades)
-    .where(and(eq(optionTrades.symbol, symbol), gt(optionTrades.timestamp, signatureCutoff), optionTradeIsVisible()))
+    .where(and(eq(optionTrades.symbol, symbol), gt(optionTrades.timestamp, symbolCutoff), optionTradeIsVisible()))
     .orderBy(desc(optionTrades.timestamp))
-    .limit(12);
-
-  const hasSignatureDuplicate = candidateRows.some((r) => buildAlertSignature(r, new Date(r.timestamp as any).getTime()) === signature);
-  if (hasSignatureDuplicate) {
-    const prev = candidateRows[0];
-    const prevScore = Number(prev?.rankScore ?? 0);
-    const scoreDiff = score - prevScore;
-    const prevVol = Number(prev?.volume ?? 0);
-    const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
-    throttledWarn(`REPEAT_BLOCK ticker=${symbol} reason=duplicate_signature scoreDiff=${scoreDiff.toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
-    return { blocked: true, reason: "duplicate_signature" };
-  }
-
-  if (recentContract.length > 0) {
-    const prev = recentContract[0];
-    const prevScore = Number(prev?.rankScore ?? 0);
-    if (!hasMaterialImprovement(trade, prev, score, prevScore)) {
-      const prevVol = Number(prev?.volume ?? 0);
-      const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
-      throttledWarn(`REPEAT_BLOCK ticker=${symbol} reason=contract_cooldown scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
-      return { blocked: true, reason: "contract_cooldown" };
-    }
-  }
+    .limit(1);
 
   if (recentSymbol.length > 0) {
-    const prev = recentSymbol[0];
-    const prevScore = Number(prev?.rankScore ?? 0);
-    if (!hasMaterialImprovement(trade, prev, score, prevScore)) {
-      const prevVol = Number(prev?.volume ?? 0);
-      const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
-      throttledWarn(`REPEAT_BLOCK ticker=${symbol} reason=symbol_cooldown scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
-      return { blocked: true, reason: "symbol_cooldown" };
-    }
+    const lastTs = new Date(recentSymbol[0]!.timestamp as Date).getTime();
+    const elapsed = atMs - lastTs;
+    const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - elapsed) / 60_000));
+    logSymbolCooldownSkip(symbol, remainMin, "duplicate_gate");
+    return { blocked: true, reason: "symbol_cooldown" };
   }
 
   return { blocked: false };
@@ -3174,12 +3034,20 @@ async function generateQualifiedTrade() {
   const now = Date.now();
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
+  let cooldownLastEmitBySymbol = new Map<string, number>();
   try {
-    const recentRows = await db
-      .select({ symbol: optionTrades.symbol })
+    const cooldownRows = await db
+      .select({
+        symbol: optionTrades.symbol,
+        lastTs: max(optionTrades.timestamp),
+      })
       .from(optionTrades)
-      .where(and(gt(optionTrades.timestamp, cooldownCutoff), optionTradeIsVisible()));
-    symbolsInCooldown = new Set(recentRows.map((r) => r.symbol));
+      .where(and(gt(optionTrades.timestamp, cooldownCutoff), optionTradeIsVisible()))
+      .groupBy(optionTrades.symbol);
+    cooldownLastEmitBySymbol = new Map(
+      cooldownRows.map((r) => [String(r.symbol).toUpperCase(), new Date(r.lastTs as Date).getTime()]),
+    );
+    symbolsInCooldown = new Set(cooldownRows.map((r) => String(r.symbol).toUpperCase()));
   } catch (e) {
     console.error("Alert cooldown DB query failed:", e);
     for (const s of SYMBOLS) {
@@ -3250,7 +3118,15 @@ async function generateQualifiedTrade() {
     const orbLow  = lockedOrbLow[symbol]!;
 
     // Per-symbol cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
-    if (symbolsInCooldown.has(symbol)) { blocked.cooldown++; continue; }
+    if (symbolsInCooldown.has(symbol)) {
+      blocked.cooldown++;
+      const lastTs = cooldownLastEmitBySymbol.get(symbol);
+      if (lastTs !== undefined) {
+        const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - lastTs)) / 60_000));
+        logSymbolCooldownSkip(symbol, remainMin, "scanner");
+      }
+      continue;
+    }
 
     // ── PRICE GATE: prefer last CLOSED 5m bar; if Schwab returns none but spot is valid, use spot as OHLC (ORB already locked).
     let lastClosedBar = await getLastFiveMinuteBar(symbol);
@@ -5478,10 +5354,19 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       if (rankDisabled) {
         if (!trade) return;
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
-        const recentSameSymbol = await db.select({ id: optionTrades.id }).from(optionTrades).where(
-          and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff), optionTradeIsVisible()),
-        ).limit(1);
-        if (recentSameSymbol.length > 0) return;
+        const recentSameSymbol = await db
+          .select({ timestamp: optionTrades.timestamp })
+          .from(optionTrades)
+          .where(and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff), optionTradeIsVisible()))
+          .orderBy(desc(optionTrades.timestamp))
+          .limit(1);
+        if (recentSameSymbol.length > 0) {
+          const nowRankOff = Date.now();
+          const lastTs = new Date(recentSameSymbol[0]!.timestamp as Date).getTime();
+          const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (nowRankOff - lastTs)) / 60_000));
+          logSymbolCooldownSkip(String(trade.symbol).toUpperCase(), remainMin, "rank_disabled_precheck");
+          return;
+        }
 
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
