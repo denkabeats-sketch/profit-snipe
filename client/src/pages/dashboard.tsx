@@ -60,15 +60,18 @@ export function Dashboard() {
 
   const { data: marketStatus } = useQuery<{ open: boolean; currentTimeET: string; secondsUntilOpen: number; regime: "BULL" | "BEAR" | "NEUTRAL" }>({
     queryKey: ["/api/market-status"],
-    refetchInterval: 10_000,
-    staleTime: 0,
+    // Relaxed 10s -> 30s (2026-05-01). Market status changes at most once
+    // every 6.5h (open/close), this was way more frequent than needed.
+    refetchInterval: 30_000,
+    staleTime: 15_000,
   });
 
   const isOpen = marketStatus?.open ?? false;
   const { data: livePrices } = useQuery<Record<string, number>>({
     queryKey: ["/api/prices"],
-    refetchInterval: marketStatus?.open === true ? 5_000 : marketStatus?.open === false ? 120_000 : 10_000,
-    staleTime: marketStatus?.open === true ? 0 : 120_000,
+    // Relaxed 5s -> 8s when open (2026-05-01) to lower per-poll heap churn.
+    refetchInterval: marketStatus?.open === true ? 8_000 : marketStatus?.open === false ? 120_000 : 15_000,
+    staleTime: marketStatus?.open === true ? 4_000 : 120_000,
   });
 
   const { data: trades = [], isLoading, isError, error } = useTrades(isPaused);

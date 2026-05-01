@@ -1344,6 +1344,22 @@ const ticksBelowOrb: Record<string, number> = {};
 // Process memory mirror of last live insert (direction lock). Symbol cooldown is enforced in DB too
 // so multiple Render instances cannot bypass the per-ticker cooldown.
 const lastAlertTime: Record<string, number> = {};
+
+// Production log throttle: noisy per-tick warnings (REPEAT_BLOCK, etc.) emit
+// only 1-of-N in production to bound string-allocation pressure. In dev mode
+// every call still emits so debugging stays full-fidelity. Set
+// LOG_VERBOSE=1 in env to force every call through in production too.
+let throttledLogCounter = 0;
+const PROD_LOG_SAMPLE_RATE = 50; // emit 1 of every 50 in production
+function throttledWarn(msg: string): void {
+  if (process.env.NODE_ENV !== "production" || process.env.LOG_VERBOSE === "1") {
+    console.warn(msg);
+    return;
+  }
+  if (++throttledLogCounter % PROD_LOG_SAMPLE_RATE === 0) {
+    console.warn(`${msg} [sampled 1/${PROD_LOG_SAMPLE_RATE}]`);
+  }
+}
 /** Per-symbol min gap between alerts — was 30m and starved the feed; 10m matches typical scan cadence. */
 const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 const SYMBOL_DUPLICATE_COOLDOWN_MS = 10 * 60 * 1000;
@@ -1501,7 +1517,7 @@ async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: numbe
     const scoreDiff = score - prevScore;
     const prevVol = Number(prev?.volume ?? 0);
     const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
-    console.warn(`REPEAT_BLOCK ticker=${symbol} reason=duplicate_signature lastAlertTime=${new Date(prev?.timestamp as any).toISOString()} scoreDiff=${scoreDiff.toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
+    throttledWarn(`REPEAT_BLOCK ticker=${symbol} reason=duplicate_signature scoreDiff=${scoreDiff.toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
     return { blocked: true, reason: "duplicate_signature" };
   }
 
@@ -1511,7 +1527,7 @@ async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: numbe
     if (!hasMaterialImprovement(trade, prev, score, prevScore)) {
       const prevVol = Number(prev?.volume ?? 0);
       const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
-      console.warn(`REPEAT_BLOCK ticker=${symbol} reason=contract_cooldown lastAlertTime=${new Date(prev.timestamp as any).toISOString()} scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
+      throttledWarn(`REPEAT_BLOCK ticker=${symbol} reason=contract_cooldown scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
       return { blocked: true, reason: "contract_cooldown" };
     }
   }
@@ -1522,7 +1538,7 @@ async function evaluateDuplicateAlertGate(trade: any, score: number, atMs: numbe
     if (!hasMaterialImprovement(trade, prev, score, prevScore)) {
       const prevVol = Number(prev?.volume ?? 0);
       const volDiffPct = prevVol > 0 ? (Number(trade.volume ?? 0) - prevVol) / prevVol : 0;
-      console.warn(`REPEAT_BLOCK ticker=${symbol} reason=symbol_cooldown lastAlertTime=${new Date(prev.timestamp as any).toISOString()} scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
+      throttledWarn(`REPEAT_BLOCK ticker=${symbol} reason=symbol_cooldown scoreDiff=${(score - prevScore).toFixed(2)} volumeDiff=${(volDiffPct * 100).toFixed(1)}%`);
       return { blocked: true, reason: "symbol_cooldown" };
     }
   }
@@ -2900,6 +2916,10 @@ let lastScannerDiagLogAt = 0;
 let scannerRankDiagEtDate = "";
 let lastScannerHealthLogAt = 0;
 const SCANNER_HEALTH_LOG_MS = 120_000;
+// Throttle for the MEMORY_PRESSURE warning emitted from /api/scanner/health.
+// Without throttling, a sustained pressure event would flood logs (the panel
+// polls every 10s).
+let lastMemoryPressureLogAt = 0;
 const scannerDiagnostics: {
   lastRunAt: number;
   activeSymbols: number;
@@ -5776,7 +5796,20 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     try {
       await updateRealPriceState();
       let open = await storage.getOpenBacktestPositions();
-      if (open.length === 0) return;
+      if (open.length === 0) {
+        // No open positions — drop any leftover peak entries from prior closes.
+        for (const k of Object.keys(peakPnlByPosId)) delete peakPnlByPosId[Number(k)];
+        return;
+      }
+
+      // Stale-key cleanup (memory hardening 2026-05-01): with no fixed take-profit,
+      // positions can stay open indefinitely. Drop peakPnlByPosId entries whose
+      // position id is no longer in the OPEN set so the map stays bounded by
+      // the live position count.
+      const openIdSet = new Set<number>(open.map((p) => Number(p.id)));
+      for (const k of Object.keys(peakPnlByPosId)) {
+        if (!openIdSet.has(Number(k))) delete peakPnlByPosId[Number(k)];
+      }
 
       // Active dedupe for OPEN rows: keep newest row per exact contract key.
       const byContract = new Map<string, typeof open>();
@@ -6157,6 +6190,46 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       const latestTrade = await storage.getLatestTrades(1).then((rows) => rows[0] ?? null).catch(() => null);
       const memUsage = process.memoryUsage();
       const delayStats = getAlertEmitDelayStatsMs();
+      const liveBuf = getLiveBufferStats();
+      const heapMb = Math.round(memUsage.heapUsed / 1024 / 1024);
+      const rssMb = Math.round(memUsage.rss / 1024 / 1024);
+      const heapTotalMb = Math.round(memUsage.heapTotal / 1024 / 1024);
+      const arrayBuffersMb = Math.round((memUsage.arrayBuffers ?? 0) / 1024 / 1024);
+      const externalMb = Math.round((memUsage.external ?? 0) / 1024 / 1024);
+      // Node 17+ exposes the active handle/resource list. Use it best-effort
+      // so a regression that leaks intervals or open sockets surfaces here.
+      let activeIntervals = 0;
+      let activeTimers = 0;
+      let activeSockets = 0;
+      try {
+        const fn = (process as any).getActiveResourcesInfo as undefined | (() => string[]);
+        if (typeof fn === "function") {
+          const list = fn();
+          for (const r of list) {
+            if (r === "Immediate" || r === "Timeout") activeTimers++;
+            else if (r === "TCPServerWrap" || r === "TCPSocketWrap" || r === "TCPWRAP") activeSockets++;
+            else if (r === "TickObject") { /* noise, skip */ }
+          }
+          // Intervals are reported as "Timeout" by Node — we cannot distinguish
+          // setInterval from setTimeout via this API. activeTimers is the union.
+          activeIntervals = activeTimers;
+        }
+      } catch { /* best-effort only */ }
+      // Memory pressure thresholds (tunable via env). Defaults sized for a 512 MB
+      // Render plan: warn at 380 MB heap and 460 MB rss so we still have ~50 MB
+      // breathing room before the platform OOM-kills the process.
+      const heapWarnMb = Number(process.env.MEMORY_HEAP_WARN_MB ?? 380);
+      const rssWarnMb = Number(process.env.MEMORY_RSS_WARN_MB ?? 460);
+      const memoryPressure = heapMb >= heapWarnMb || rssMb >= rssWarnMb;
+      if (memoryPressure) {
+        // Throttle: only warn every 60s so we don't fill logs while pressure
+        // is sustained.
+        const nowMs = Date.now();
+        if (nowMs - lastMemoryPressureLogAt > 60_000) {
+          lastMemoryPressureLogAt = nowMs;
+          console.warn(`MEMORY_PRESSURE heap=${heapMb}MB (warn>=${heapWarnMb}) rss=${rssMb}MB (warn>=${rssWarnMb}) heapTotal=${heapTotalMb}MB external=${externalMb}MB uptime=${Math.round(process.uptime())}s`);
+        }
+      }
       const out = {
         ok: true,
         marketOpen: isMarketOpen(),
@@ -6179,9 +6252,32 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           activeTab: "ALL/CALLS/PUTS",
           // Operations diagnostics panel:
           memory: {
-            heapUsedMb: Math.round(memUsage.heapUsed / 1024 / 1024),
-            rssMb: Math.round(memUsage.rss / 1024 / 1024),
-            externalMb: Math.round((memUsage.external ?? 0) / 1024 / 1024),
+            heapUsedMb: heapMb,
+            heapTotalMb,
+            rssMb,
+            externalMb,
+            arrayBuffersMb,
+            uptimeSec: Math.round(process.uptime()),
+            pressure: memoryPressure,
+            heapWarnMb,
+            rssWarnMb,
+            activeIntervals,
+            activeTimers,
+            activeSockets,
+            // Buffer/cache sizes that could grow unboundedly. Each one capped or
+            // bounded by symbol set; surfaced here so a leak is visible early.
+            bufferSizes: {
+              liveSignalBuffer: liveBuf.size,
+              liveSignalBufferMax: liveBuf.maxCapacity,
+              alertEmitDelaySamples: alertEmitDelaySamplesMs.length,
+              contractCacheSymbols: Object.keys(contractCache).length,
+              ohlcCacheSymbols: Object.keys(ohlcCache).length,
+              sidewaysCacheSymbols: sidewaysBySymbolCache.size,
+              lastAlertTimeKeys: Object.keys(lastAlertTime).length,
+              schwabTokenUsers: schwabTokensByUserId.size,
+              schwabPaperTokenUsers: schwabPaperTokensByUserId.size,
+              scannerBlockReasonKeys: Object.keys(scannerDiagnostics.rank.blockedReasonCounts).length,
+            },
           },
           alertDelayMs: delayStats,
           blockedReasonCounts: scannerDiagnostics.rank.blockedReasonCounts,

@@ -99,7 +99,29 @@ interface ScannerHealthResponse {
     fiveOfFiveCandidatesFound?: number;
     lastTradeSymbol?: string | null;
     lastTradeTime?: string | null;
-    memory?: { heapUsedMb: number; rssMb: number; externalMb: number };
+    memory?: {
+      heapUsedMb: number;
+      heapTotalMb?: number;
+      rssMb: number;
+      externalMb: number;
+      arrayBuffersMb?: number;
+      uptimeSec?: number;
+      pressure?: boolean;
+      heapWarnMb?: number;
+      rssWarnMb?: number;
+      bufferSizes?: {
+        liveSignalBuffer?: number;
+        liveSignalBufferMax?: number;
+        alertEmitDelaySamples?: number;
+        contractCacheSymbols?: number;
+        ohlcCacheSymbols?: number;
+        sidewaysCacheSymbols?: number;
+        lastAlertTimeKeys?: number;
+        schwabTokenUsers?: number;
+        schwabPaperTokenUsers?: number;
+        scannerBlockReasonKeys?: number;
+      };
+    };
     alertDelayMs?: { avg: number | null; p50: number | null; p95: number | null; samples: number };
     blockedReasonCounts?: Record<string, number>;
     lastTickAt?: number;
@@ -217,11 +239,14 @@ export function DiagnosticsPanel() {
           </div>
         </div>
         <div className="flex items-center gap-1.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <Cpu className="w-3 h-3 text-purple-400 shrink-0" />
+          <Cpu className={"w-3 h-3 shrink-0 " + (debug?.memory?.pressure ? "text-red-400 animate-pulse" : "text-purple-400")} />
           <div className="flex flex-col">
-            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">Heap</span>
-            <span className="font-bold text-foreground">
+            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">
+              Heap{debug?.memory?.pressure ? " ⚠" : ""}
+            </span>
+            <span className={"font-bold " + (debug?.memory?.pressure ? "text-red-400" : "text-foreground")}>
               {debug?.memory ? `${debug.memory.heapUsedMb}MB` : "—"}
+              {debug?.memory?.rssMb != null ? <span className="text-muted-foreground/70 text-[9px]"> / {debug.memory.rssMb}rss</span> : null}
             </span>
           </div>
         </div>
