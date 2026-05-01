@@ -30,12 +30,6 @@ import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./mem
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig } from "@shared/position-exit-config";
 import {
-  applyOfficialExitEvaluation,
-  computeOfficialExitDisplay,
-  officialExitStateFromDbRow,
-  type OfficialExitMutableState,
-} from "@shared/official-exit-evaluator";
-import {
   COND_GAMMA_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
@@ -3408,7 +3402,8 @@ async function generateQualifiedTrade() {
 }
 
 // ---------------------------------------------------------------------------
-// Simulate intraday exit from 5-min bars — official +20% grace / +25% runner / −5pp trail.
+// Simulate intraday exit from 5-min bars using shared POSITION_* exit config.
+// Stop-loss, optional trailing (activate % / drawdown pp), no hidden fixed TP.
 // ---------------------------------------------------------------------------
 function simulateIntradayExit(
   symbol: string,
@@ -3421,19 +3416,17 @@ function simulateIntradayExit(
   entryPremium: number,
   isCall: boolean
 ): { exitPremium: number; pnlPct: number; exitReason: "STOP_LOSS" | "PROFIT_TARGET" | "MAX_HOLD"; exitBarTime: number } {
-  void K;
-  void iv;
-  void expiry;
-  void symbol;
   const cfg = resolvePositionExitConfig();
   const symBars = barBySymAndT[symbol];
-  const STOP_LOSS_PCT = cfg.stopLossPct;
+  const HIGH_TRIGGER = cfg.trailActivatePct / 100;
+  const TRAIL_PCT = cfg.trailDrawdownPct / 100;
+  const STOP_LOSS_PCT = cfg.stopLossPct / 100;
   const EPS = 1e-9;
 
   const subsequentTs = sortedTs.filter(t => t > entryBarTime);
   let lastBarTime = entryBarTime;
   let lastClosePremium = entryPremium;
-  let state: OfficialExitMutableState = { peakPnlPct: 0, firstHitTargetAtMs: null };
+  let peakPnl = 0;
 
   if (symBars) {
     for (const t of subsequentTs) {
@@ -3442,48 +3435,46 @@ function simulateIntradayExit(
       lastBarTime = t;
       const favorablePrice = isCall ? bar.h : bar.l;
       const unfavorablePrice = isCall ? bar.l : bar.h;
-      const favPnlFrac =
-        (Math.max(0.01, favorablePrice - entryPremium) - entryPremium) / entryPremium;
-      const unfavPnlFrac =
-        (Math.max(0.01, unfavorablePrice) - entryPremium) / entryPremium;
-      const favPct = favPnlFrac * 100;
-      const unfavPct = unfavPnlFrac * 100;
+      const favPnl = (Math.max(0.01, favorablePrice - entryPremium) - entryPremium) / entryPremium;
+      const unfavPnl = (Math.max(0.01, unfavorablePrice) - entryPremium) / entryPremium;
+      if (favPnl > peakPnl) peakPnl = favPnl;
 
       lastClosePremium = Math.max(0.01, bar.c);
-      const closePct = ((lastClosePremium - entryPremium) / entryPremium) * 100;
+      const closePnl = (lastClosePremium - entryPremium) / entryPremium;
 
-      if (unfavPct <= STOP_LOSS_PCT + EPS) {
-        const exitVal = entryPremium * (1 + STOP_LOSS_PCT / 100);
-        return {
-          exitPremium: exitVal,
-          pnlPct: STOP_LOSS_PCT,
-          exitReason: "STOP_LOSS",
-          exitBarTime: t,
-        };
+      if (unfavPnl <= STOP_LOSS_PCT + EPS) {
+        const exitVal = entryPremium * (1 + STOP_LOSS_PCT);
+        return { exitPremium: exitVal, pnlPct: STOP_LOSS_PCT * 100, exitReason: "STOP_LOSS", exitBarTime: t };
       }
 
-      const r = applyOfficialExitEvaluation(cfg, state, {
-        nowMs: bar.t,
-        pnlPct: closePct,
-        peakSamplePct: favPct,
-      });
-      state = r.state;
+      if (!cfg.trailingDisabled && peakPnl + EPS >= HIGH_TRIGGER) {
+        if (closePnl <= peakPnl - TRAIL_PCT + EPS) {
+          const exitPnl = peakPnl - TRAIL_PCT;
+          const exitVal = entryPremium * (1 + exitPnl);
+          return { exitPremium: exitVal, pnlPct: exitPnl * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
+        }
+        continue;
+      }
 
-      if (r.decision.kind !== "hold") {
-        return {
-          exitPremium: lastClosePremium,
-          pnlPct: closePct,
-          exitReason: "PROFIT_TARGET",
-          exitBarTime: t,
-        };
+      if (cfg.fixedTakeProfitPct != null) {
+        const ftp = cfg.fixedTakeProfitPct / 100;
+        if (peakPnl + EPS >= ftp && closePnl <= ftp + EPS) {
+          const exitVal = entryPremium * (1 + ftp);
+          return {
+            exitPremium: exitVal,
+            pnlPct: cfg.fixedTakeProfitPct,
+            exitReason: "PROFIT_TARGET",
+            exitBarTime: t,
+          };
+        }
       }
     }
   }
 
-  const eodPnlPct = ((lastClosePremium - entryPremium) / entryPremium) * 100;
-  const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = eodPnlPct >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
+  const eodPnl = (lastClosePremium - entryPremium) / entryPremium;
+  const exitReason: "PROFIT_TARGET" | "MAX_HOLD" = eodPnl >= 0 ? "PROFIT_TARGET" : "MAX_HOLD";
   const exitPremium = lastClosePremium;
-  const pnlPct = eodPnlPct;
+  const pnlPct = ((exitPremium - entryPremium) / entryPremium) * 100;
   return { exitPremium, pnlPct, exitReason, exitBarTime: lastBarTime };
 }
 
@@ -4012,10 +4003,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({
       ok: true,
       stopLossPct: c.stopLossPct,
-      profitTargetPct: c.profitTargetPct,
-      graceMsAfterTargetHit: c.graceMsAfterTargetHit,
-      runnerActivatePct: c.runnerActivatePct,
+      trailActivatePct: c.trailActivatePct,
       trailDrawdownPct: c.trailDrawdownPct,
+      fixedTakeProfitPct: c.fixedTakeProfitPct,
       maxHoldDays: c.maxHoldDays,
       trailingDisabled: c.trailingDisabled,
     });
@@ -5708,7 +5698,9 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     return { currentPremium: entryPremium, pnlPct: 0 };
   }
 
-  // Live position monitor — official exits (+20% grace, +25% runner, −5pp trail). Peak/grace on row.
+  const peakPnlByPosId: Record<number, number> = {};
+
+  // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (!isMarketOpen()) return;
     if (backtestMonitorRunning) return;
@@ -5717,7 +5709,18 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       await updateRealPriceState();
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) {
+        // No open positions — drop any leftover peak entries from prior closes.
+        for (const k of Object.keys(peakPnlByPosId)) delete peakPnlByPosId[Number(k)];
         return;
+      }
+
+      // Stale-key cleanup (memory hardening 2026-05-01): with no fixed take-profit,
+      // positions can stay open indefinitely. Drop peakPnlByPosId entries whose
+      // position id is no longer in the OPEN set so the map stays bounded by
+      // the live position count.
+      const openIdSet = new Set<number>(open.map((p) => Number(p.id)));
+      for (const k of Object.keys(peakPnlByPosId)) {
+        if (!openIdSet.has(Number(k))) delete peakPnlByPosId[Number(k)];
       }
 
       // Active dedupe for OPEN rows: keep newest row per exact contract key.
@@ -5738,6 +5741,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         const closeDupes = sorted.slice(1);
         console.warn(`⚠️ Duplicate OPEN contract ${k}: ${positions.length}. Keeping id=${keep.id}, closing ${closeDupes.length} duplicates.`);
         for (const dup of closeDupes) {
+          delete peakPnlByPosId[dup.id];
           await db.delete(backtestPositions).where(eq(backtestPositions.id, dup.id));
         }
       }
@@ -5746,14 +5750,21 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
-      const nowMs = now.getTime();
       const etToday = todayET();
+      // Rules match shared/position-exit-config.ts (defaults: stop -50%, trail arms ≥25%, trail width 5pp).
+      const HIGH_TRIGGER = exitCfg.trailActivatePct;
+      const TRAIL_PCT = exitCfg.trailDrawdownPct;
       const STOP_LOSS_PCT = exitCfg.stopLossPct;
+      // Epsilon-tolerant comparison: pnlPct = ((cur-entry)/entry)*100 has FP
+      // noise up to ~1e-13. Without epsilon, peak=41.999... and pnl=37.000...007
+      // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
+      // price granularity but absorbs the FP error.
       const EPS = 1e-9;
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
         if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
+          delete peakPnlByPosId[pos.id];
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: "0.00",
             exitPrice: "0.00",
@@ -5761,8 +5772,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             exitReason: "EXPIRED",
             pnlPct: "0.00",
             status: "CLOSED",
-            peakPnlPct: null,
-            firstHitTargetAt: null,
           });
           await recordPaperCloseFromPosition({
             sourceAlertId: Number(pos.alertId ?? 0),
@@ -5773,9 +5782,15 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           continue;
         }
         const { currentPremium, pnlPct } = await repriceOptionPositionAsync(pos);
-        let state = officialExitStateFromDbRow(pos, pnlPct);
+        if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
+        const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
+        peakPnlByPosId[pos.id] = peak;
+
+        const inTrailingRegime =
+          !exitCfg.trailingDisabled && peak + EPS >= HIGH_TRIGGER;
 
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
+          delete peakPnlByPosId[pos.id];
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
             exitPrice: currentPremium.toFixed(2),
@@ -5783,8 +5798,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             exitReason: "STOP_LOSS",
             pnlPct: pnlPct.toFixed(2),
             status: "CLOSED",
-            peakPnlPct: null,
-            firstHitTargetAt: null,
           });
           void fillExitOnSheet({
             symbol: pos.symbol,
@@ -5804,13 +5817,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             exitPremium: Number(currentPremium),
           });
           console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
-          continue;
-        }
-
-        const profitEval = applyOfficialExitEvaluation(exitCfg, state, { nowMs, pnlPct });
-        state = profitEval.state;
-
-        if (profitEval.decision.kind === "exit_runner_trail") {
+        } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
+          delete peakPnlByPosId[pos.id];
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
             exitPrice: currentPremium.toFixed(2),
@@ -5818,8 +5826,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             exitReason: "PROFIT_TARGET",
             pnlPct: pnlPct.toFixed(2),
             status: "CLOSED",
-            peakPnlPct: null,
-            firstHitTargetAt: null,
           });
           void fillExitOnSheet({
             symbol: pos.symbol,
@@ -5838,19 +5844,26 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             symbol: String(pos.symbol),
             exitPremium: Number(currentPremium),
           });
-          console.log(
-            `✅ Runner exit ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (peak ${state.peakPnlPct.toFixed(1)}%)`,
-          );
-        } else if (profitEval.decision.kind === "exit_fade_below_target") {
+          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
+        } else if (
+          !inTrailingRegime &&
+          exitCfg.fixedTakeProfitPct != null &&
+          peak + EPS >= exitCfg.fixedTakeProfitPct &&
+          pnlPct <= exitCfg.fixedTakeProfitPct + EPS
+        ) {
+          delete peakPnlByPosId[pos.id];
+          const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
+          const tgtPct = exitCfg.fixedTakeProfitPct;
+          const bankPx =
+            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
+          const bankStr = bankPx.toFixed(2);
           await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            exitPrice: currentPremium.toFixed(2),
+            currentPrice: bankStr,
+            exitPrice: bankStr,
             exitTime: now,
             exitReason: "PROFIT_TARGET",
-            pnlPct: pnlPct.toFixed(2),
+            pnlPct: tgtPct.toFixed(2),
             status: "CLOSED",
-            peakPnlPct: null,
-            firstHitTargetAt: null,
           });
           void fillExitOnSheet({
             symbol: pos.symbol,
@@ -5858,26 +5871,22 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             strike: pos.strikePrice as string,
             entryPrice: pos.entryPrice as string,
             entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: currentPremium.toFixed(2),
+            exitPrice: bankStr,
             exitTime: now.toISOString(),
-            pnlPct: pnlPct.toFixed(2),
+            pnlPct: tgtPct.toFixed(2),
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
           });
           await recordPaperCloseFromPosition({
             sourceAlertId: Number(pos.alertId ?? 0),
             symbol: String(pos.symbol),
-            exitPremium: Number(currentPremium),
+            exitPremium: Number(bankPx),
           });
-          console.log(
-            `✅ Fade-below-target exit ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (peak ${state.peakPnlPct.toFixed(1)}%)`,
-          );
+          console.log(`✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`);
         } else {
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
             pnlPct: pnlPct.toFixed(2),
-            peakPnlPct: state.peakPnlPct.toFixed(4),
-            firstHitTargetAt: state.firstHitTargetAtMs != null ? new Date(state.firstHitTargetAtMs) : null,
           });
         }
       }
@@ -5937,23 +5946,12 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       // Reprice remaining open positions for display (live Polygon price when available)
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const exitCfgSnap = resolvePositionExitConfig();
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           try {
             const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
-            const st = officialExitStateFromDbRow(p, pnlPct);
-            const officialExit = computeOfficialExitDisplay(exitCfgSnap, st, {
-              nowMs: Date.now(),
-              pnlPct,
-            });
-            return {
-              ...p,
-              currentPrice: currentPremium.toFixed(2),
-              pnlPct: pnlPct.toFixed(2),
-              officialExit,
-            };
+            return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
           } catch {
             // Historical rows should still render even if repricing fails.
             return p;
@@ -6001,23 +5999,12 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       // Keep positions OPEN after market close; no forced EOD finalization.
 
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const exitCfgSnapSummary = resolvePositionExitConfig();
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           try {
             const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
-            const st = officialExitStateFromDbRow(p, pnlPct);
-            const officialExit = computeOfficialExitDisplay(exitCfgSnapSummary, st, {
-              nowMs: Date.now(),
-              pnlPct,
-            });
-            return {
-              ...p,
-              currentPrice: currentPremium.toFixed(2),
-              pnlPct: pnlPct.toFixed(2),
-              officialExit,
-            };
+            return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
           } catch {
             return p;
           }

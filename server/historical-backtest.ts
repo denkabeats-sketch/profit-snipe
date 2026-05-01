@@ -5,11 +5,7 @@ import {
   classifyBacktestPnlBucket,
   BACKTEST_LOSS_THRESHOLD_PCT,
 } from "@shared/backtest-performance";
-import { resolvePositionExitConfig } from "@shared/position-exit-config";
-import {
-  applyOfficialExitEvaluation,
-  type OfficialExitMutableState,
-} from "@shared/official-exit-evaluator";
+import { resolvePositionExitConfig, type ResolvedPositionExitConfig } from "@shared/position-exit-config";
 
 // Historical option-tape pricing from external vendors is disabled (Schwab-only app).
 const USE_POLYGON_OPTION_HISTORY = false;
@@ -100,6 +96,14 @@ const SAFETY_NET_SYMBOLS = new Set<string>([
   "CRWD", "SHOP", "HD", "NET", "AVGO",
 ]);
 
+// Symbols that should take profits earlier rather than chase very high %
+// winners. For these, we use a lower base target and earlier trailing stop
+// to convert more moves into realised winners and boost their win rate.
+const QUICK_TAKE_SYMBOLS = new Set<string>([
+  "SPY", "QQQ", "HD", "SHOP", "MCD", "NET",
+  "GE", "NFLX", "DIS", "CRWD", "PLTR", "ABNB", "AMAT",
+  "META", "TSLA", "AVGO",
+]);
 const ENTRY_DTE         = 30;      // 30-day options — more time value, far less theta decay per day
 
 // ── Per-symbol parameter overrides ───────────────────────────────────────────
@@ -342,13 +346,21 @@ export function simulateDailyExit(
   entryIdx: number,
   entryPremium: number,
   maxHold: number,
-  _symbol: string,
-  exitCfg = resolvePositionExitConfig(),
+  symbol: string,
+  exitCfg: ResolvedPositionExitConfig = resolvePositionExitConfig(),
 ): { exitPremium:number; exitReason:"PROFIT_TARGET"|"STOP_LOSS"|"MAX_HOLD"; lastDayIdx:number } {
   let exitPremium = entryPremium;
   let lastDayIdx  = entryIdx;
-  let state: OfficialExitMutableState = { peakPnlPct: 0, firstHitTargetAtMs: null };
-  const EPS = 1e-9;
+  let peakPnlPct  = 0;
+
+  const quick = QUICK_TAKE_SYMBOLS.has(symbol);
+  const stopLossFrac = exitCfg.stopLossPct / 100;
+  const trailActivateFrac = (exitCfg.trailActivatePct / 100) * (quick ? 0.72 : 1);
+  const trailDrawdownFrac = exitCfg.trailDrawdownPct / 100;
+  const fixedTpFrac =
+    exitCfg.fixedTakeProfitPct != null && Number.isFinite(exitCfg.fixedTakeProfitPct)
+      ? exitCfg.fixedTakeProfitPct / 100
+      : null;
 
   for (let dayOffset = 1; dayOffset <= maxHold; dayOffset++) {
     const idx = entryIdx + dayOffset;
@@ -356,27 +368,32 @@ export function simulateDailyExit(
     lastDayIdx = idx;
     const bar = optionSeries[idx];
 
-    const favPnlPct = ((bar.h - entryPremium) / entryPremium) * 100;
-    exitPremium = bar.c;
-    const currPnlPct = ((exitPremium - entryPremium) / entryPremium) * 100;
+    const favPnlPct = (bar.h - entryPremium) / entryPremium;
+    if (favPnlPct > peakPnlPct) {
+      peakPnlPct = favPnlPct;
+    }
 
-    if (currPnlPct <= exitCfg.stopLossPct + EPS) {
+    exitPremium = bar.c;
+    const currPnlPct = (exitPremium - entryPremium) / entryPremium;
+
+    if (currPnlPct <= stopLossFrac) {
       return {
-        exitPremium: entryPremium * (1 + exitCfg.stopLossPct / 100),
+        exitPremium: entryPremium * (1 + stopLossFrac),
         exitReason: "STOP_LOSS",
         lastDayIdx,
       };
     }
 
-    const r = applyOfficialExitEvaluation(exitCfg, state, {
-      nowMs: bar.t,
-      pnlPct: currPnlPct,
-      peakSamplePct: favPnlPct,
-    });
-    state = r.state;
+    if (!exitCfg.trailingDisabled && peakPnlPct >= trailActivateFrac) {
+      if (currPnlPct <= peakPnlPct - trailDrawdownFrac) {
+        return { exitPremium, exitReason: "PROFIT_TARGET", lastDayIdx };
+      }
+      continue;
+    }
 
-    if (r.decision.kind === "exit_runner_trail" || r.decision.kind === "exit_fade_below_target") {
-      return { exitPremium, exitReason: "PROFIT_TARGET", lastDayIdx };
+    if (fixedTpFrac != null && peakPnlPct >= fixedTpFrac && currPnlPct <= fixedTpFrac) {
+      const exitVal = entryPremium * (1 + fixedTpFrac);
+      return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
     }
 
     if (dayOffset === maxHold) {

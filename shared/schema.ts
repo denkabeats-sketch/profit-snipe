@@ -85,7 +85,7 @@ export type TradeLog = typeof tradeLogs.$inferSelect;
 export type InsertTradeLog = z.infer<typeof insertTradeLogSchema>;
 export type UpdateTradeLog = z.infer<typeof updateTradeLogSchema>;
 
-// Backtest positions — opened from alerts; exits follow official POSITION_* rules (see shared/position-exit-config).
+// Backtest positions — stock trades auto-created from alerts, closed at +25% or EOD bell
 export const backtestPositions = pgTable("backtest_positions", {
   id: serial("id").primaryKey(),
   alertId: integer("alert_id").notNull(),
@@ -101,10 +101,6 @@ export const backtestPositions = pgTable("backtest_positions", {
   stockEntryPrice: numeric("stock_entry_price"), // stock price at alert time (for reference)
   entryPrice: numeric("entry_price").notNull(),  // option premium at entry
   currentPrice: numeric("current_price"),        // current option premium (repriced)
-  /** Max favorable P/L % seen while OPEN — survives restarts for runner/grace UI + exits. */
-  peakPnlPct: numeric("peak_pnl_pct"),
-  /** First wall-clock instant peak ≥ profit target (+20%); starts grace window. */
-  firstHitTargetAt: timestamp("first_hit_target_at"),
   exitPrice: numeric("exit_price"),
   entryTime: timestamp("entry_time").defaultNow().notNull(),
   exitTime: timestamp("exit_time"),
