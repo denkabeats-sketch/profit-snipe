@@ -1,0 +1,10 @@
+---
+description: Auto-push to GitHub after changes so Render deploys without being asked
+alwaysApply: true
+---
+
+# Deploy / Render
+
+After **any substantive code change** (features, fixes, config that affects the app), **commit and `git push origin main`** before ending the turn unless the user explicitly asked not to deploy or the repo is read-only.
+
+If there is nothing to commit, still run `git push origin main` to confirm the remote is current.
