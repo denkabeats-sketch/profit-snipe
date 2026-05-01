@@ -13,6 +13,7 @@
     "loadtest:runtime": "tsx script/load-test-runtime.ts",
     "verify:tracker": "node script/verify-tracker-pricing.mjs",
     "verify:symbol-cooldown": "tsx script/verify-symbol-cooldown.ts",
+    "verify:official-exit": "tsx script/verify-official-exit.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {

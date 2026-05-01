@@ -74,6 +74,13 @@ interface BrokerOrderWithAlert {
   } | null;
 }
 
+type OfficialExitStatusRow = {
+  headline: string;
+  peakProfitPct: number;
+  exitThresholdNote: string;
+  graceEndsAtMs: number | null;
+};
+
 function pnlColor(pnl: number) {
   if (pnl >= 15) return "text-emerald-400";
   if (pnl > 0) return "text-green-400";
@@ -673,7 +680,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       </div>
                     </div>
                     <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[840px] text-xs">
+                      <table className="w-full min-w-[960px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
                             <th className="text-left px-3 py-2">Symbol</th>
@@ -691,6 +698,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         <tbody>
                           {openPos.map(p => {
                             const pnl = parseFloat(p.pnlPct as string ?? "0");
+                            const officialExit = (p as { officialExit?: OfficialExitStatusRow }).officialExit;
                             const entry = parseFloat(p.entryPrice as string ?? "0");
                             const inv = debitOneContract(p.entryPrice);
                             const current = parseFloat(p.currentPrice as string ?? p.entryPrice as string ?? "0");
@@ -717,7 +725,22 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                   )}
                                 </td>
                                 <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
-                                <td className="px-3 py-2 text-right">{exitBadge(null)}</td>
+                                <td className="px-3 py-2 text-right align-top max-w-[240px]">
+                                  {officialExit ? (
+                                    <div className="space-y-1 text-left font-mono text-[10px] text-muted-foreground">
+                                      <div className="text-foreground/95 font-medium leading-snug">{officialExit.headline}</div>
+                                      <div>Peak {officialExit.peakProfitPct.toFixed(1)}%</div>
+                                      <div className="leading-snug opacity-90">{officialExit.exitThresholdNote}</div>
+                                      {officialExit.graceEndsAtMs != null && (
+                                        <div className="text-[9px] text-amber-400/90">
+                                          Grace ends {new Date(officialExit.graceEndsAtMs).toLocaleTimeString()}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    exitBadge(null)
+                                  )}
+                                </td>
                               </tr>
                             );
                           })}

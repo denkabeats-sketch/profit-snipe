@@ -5,9 +5,10 @@ import { apiRequest } from "@/lib/queryClient";
 type ExitSettingsResponse = {
   ok: boolean;
   stopLossPct?: number;
-  trailActivatePct?: number;
+  profitTargetPct?: number;
+  graceMsAfterTargetHit?: number;
+  runnerActivatePct?: number;
   trailDrawdownPct?: number;
-  fixedTakeProfitPct?: number | null;
   maxHoldDays?: number;
   trailingDisabled?: boolean;
 };
@@ -34,7 +35,7 @@ function ActiveExitSettingsCard() {
   if (q.isError || !q.data?.ok) {
     return (
       <div className="rounded-xl border border-border bg-muted/10 px-4 py-3 text-sm text-muted-foreground">
-        Sign in to view the server&apos;s active auto-exit settings (stop loss, trailing, optional fixed target, max hold days).
+        Sign in to view the server&apos;s active auto-exit settings (official profit path + stop loss).
       </div>
     );
   }
@@ -51,27 +52,29 @@ function ActiveExitSettingsCard() {
           <span className="text-foreground/90">Stop loss:</span> {d.stopLossPct}% on premium (long options)
         </li>
         <li>
-          <span className="text-foreground/90">Trailing arms after peak P&amp;L ≥</span> {d.trailActivatePct}%
+          <span className="text-foreground/90">Profit target (+no instant exit):</span> +{d.profitTargetPct}%
         </li>
         <li>
-          <span className="text-foreground/90">Trailing exit:</span> current ≤ peak − {d.trailDrawdownPct} percentage points
+          <span className="text-foreground/90">Grace after first touch at target:</span>{" "}
+          {(d.graceMsAfterTargetHit ?? 0) / 1000}s (30–90s configurable via env)
         </li>
         <li>
-          <span className="text-foreground/90">Fixed take-profit bank:</span>{" "}
-          {d.fixedTakeProfitPct == null ? "off (no silent default)" : `${d.fixedTakeProfitPct}%`}
+          <span className="text-foreground/90">Runner arms when peak P&amp;L ≥</span> {d.runnerActivatePct}% — trail{" "}
+          {d.trailDrawdownPct}pp off peak
+        </li>
+        <li>
+          <span className="text-foreground/90">If runner never arms:</span> after grace, exit when P&amp;L drops below +{d.profitTargetPct}%
         </li>
         <li>
           <span className="text-foreground/90">Max hold (daily simulation):</span> {d.maxHoldDays} sessions
         </li>
         <li>
-          <span className="text-foreground/90">Trailing exits:</span> {d.trailingDisabled ? "disabled" : "enabled"}
+          <span className="text-foreground/90">Runner trailing:</span> {d.trailingDisabled ? "disabled" : "enabled"} (grace/fade still apply)
         </li>
       </ul>
       <p className="mt-3 text-[10px] text-muted-foreground/80 leading-relaxed">
-        Values come from environment variables on the server (see{" "}
-        <code className="text-primary/90">POSITION_*</code> in{" "}
-        <code className="text-primary/90">shared/position-exit-config.ts</code>). Override only when you intend to — no hidden 15% bank unless{" "}
-        <code className="text-primary/90">POSITION_FIXED_TAKE_PROFIT_PCT</code> is set.
+        Configure via <code className="text-primary/90">POSITION_*</code> in{" "}
+        <code className="text-primary/90">shared/position-exit-config.ts</code>. No exits at +10%/+15%/instant +20%.
       </p>
     </div>
   );
