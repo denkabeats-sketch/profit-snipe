@@ -5,6 +5,7 @@ import {
   classifyBacktestPnlBucket,
   BACKTEST_LOSS_THRESHOLD_PCT,
 } from "@shared/backtest-performance";
+import { resolvePositionExitConfig, type ResolvedPositionExitConfig } from "@shared/position-exit-config";
 
 // Historical option-tape pricing from external vendors is disabled (Schwab-only app).
 const USE_POLYGON_OPTION_HISTORY = false;
@@ -77,11 +78,9 @@ const MIN_HV_FLOOR      = 0.10;    // unlock stable large-caps
 const MIN_STOCK_PRICE   = 25.00;   // minimum stock price
 const MIN_ORB_RANGE     = 0.002;   // slightly lower: unlocks more valid ORB days
 const MAX_ORB_RANGE     = 0.100;   // relax: allow slightly wider-range days
-const PROFIT_TARGET_PCT = 0.15;    // base profit target floor (15%) — matches Today's Live
-const HIGH_PROFIT_TRIGGER_PCT = 0.25; // high-profit regime trigger (25%+ peak)
-const TRAIL_DRAWDOWN_PCT = 0.05;  // trailing stop: exit after 5% drawdown from peak — matches Today's Live
-const STOP_LOSS_PCT     = -0.50;   // -50% stop (original strategy setting)
-export const MAX_HOLD_DAYS = 13;      // 13 days max hold — extra days to reach profit target
+/** Resolved once at process boot; matches POSITION_MAX_HOLD_DAYS / defaults in shared/position-exit-config. */
+const _bootExitCfg = resolvePositionExitConfig();
+export const MAX_HOLD_DAYS = _bootExitCfg.maxHoldDays;
 const MAX_TRADES_SYM    = 160;     // allow more trades per symbol over 2 years
 const MIN_VOL_MULT      = 1.20;    // ≥ 120% — original 67.9% WR settings
 export const MIN_TRADES_TARGET = 20;      // minimum real trades per symbol for a valid backtest sample
@@ -348,16 +347,20 @@ export function simulateDailyExit(
   entryPremium: number,
   maxHold: number,
   symbol: string,
+  exitCfg: ResolvedPositionExitConfig = resolvePositionExitConfig(),
 ): { exitPremium:number; exitReason:"PROFIT_TARGET"|"STOP_LOSS"|"MAX_HOLD"; lastDayIdx:number } {
   let exitPremium = entryPremium;
   let lastDayIdx  = entryIdx;
-  let peakPremium = entryPremium;
   let peakPnlPct  = 0;
 
   const quick = QUICK_TAKE_SYMBOLS.has(symbol);
-  const baseTarget = quick ? 0.12 : PROFIT_TARGET_PCT;
-  const highTrigger = quick ? 0.18 : HIGH_PROFIT_TRIGGER_PCT;
-  const trailDrawdown = quick ? 0.05 : TRAIL_DRAWDOWN_PCT;
+  const stopLossFrac = exitCfg.stopLossPct / 100;
+  const trailActivateFrac = (exitCfg.trailActivatePct / 100) * (quick ? 0.72 : 1);
+  const trailDrawdownFrac = exitCfg.trailDrawdownPct / 100;
+  const fixedTpFrac =
+    exitCfg.fixedTakeProfitPct != null && Number.isFinite(exitCfg.fixedTakeProfitPct)
+      ? exitCfg.fixedTakeProfitPct / 100
+      : null;
 
   for (let dayOffset = 1; dayOffset <= maxHold; dayOffset++) {
     const idx = entryIdx + dayOffset;
@@ -367,28 +370,29 @@ export function simulateDailyExit(
 
     const favPnlPct = (bar.h - entryPremium) / entryPremium;
     if (favPnlPct > peakPnlPct) {
-      peakPnlPct  = favPnlPct;
-      peakPremium = bar.h;
+      peakPnlPct = favPnlPct;
     }
 
     exitPremium = bar.c;
     const currPnlPct = (exitPremium - entryPremium) / entryPremium;
 
-    if (currPnlPct <= STOP_LOSS_PCT) {
-      return { exitPremium: entryPremium * (1 + STOP_LOSS_PCT), exitReason: "STOP_LOSS", lastDayIdx };
+    if (currPnlPct <= stopLossFrac) {
+      return {
+        exitPremium: entryPremium * (1 + stopLossFrac),
+        exitReason: "STOP_LOSS",
+        lastDayIdx,
+      };
     }
 
-    if (peakPnlPct >= highTrigger) {
-      if (currPnlPct <= peakPnlPct - trailDrawdown) {
-        const realizedPct = Math.max(highTrigger, currPnlPct);
-        const exitVal = entryPremium * (1 + realizedPct);
-        return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
+    if (!exitCfg.trailingDisabled && peakPnlPct >= trailActivateFrac) {
+      if (currPnlPct <= peakPnlPct - trailDrawdownFrac) {
+        return { exitPremium, exitReason: "PROFIT_TARGET", lastDayIdx };
       }
       continue;
     }
 
-    if (peakPnlPct >= baseTarget && currPnlPct <= baseTarget) {
-      const exitVal = entryPremium * (1 + baseTarget);
+    if (fixedTpFrac != null && peakPnlPct >= fixedTpFrac && currPnlPct <= fixedTpFrac) {
+      const exitVal = entryPremium * (1 + fixedTpFrac);
       return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
     }
 

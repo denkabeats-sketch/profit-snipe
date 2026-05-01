@@ -1,4 +1,81 @@
-import { BookOpen, FileText } from "lucide-react";
+import { BookOpen, FileText, Shield } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
+
+type ExitSettingsResponse = {
+  ok: boolean;
+  stopLossPct?: number;
+  trailActivatePct?: number;
+  trailDrawdownPct?: number;
+  fixedTakeProfitPct?: number | null;
+  maxHoldDays?: number;
+  trailingDisabled?: boolean;
+};
+
+function ActiveExitSettingsCard() {
+  const q = useQuery<ExitSettingsResponse>({
+    queryKey: ["/api/strategy/exit-settings"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/strategy/exit-settings");
+      return res.json();
+    },
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  if (q.isPending) {
+    return (
+      <div className="rounded-xl border border-border bg-muted/10 px-4 py-3 text-sm text-muted-foreground">
+        Loading active exit rules…
+      </div>
+    );
+  }
+
+  if (q.isError || !q.data?.ok) {
+    return (
+      <div className="rounded-xl border border-border bg-muted/10 px-4 py-3 text-sm text-muted-foreground">
+        Sign in to view the server&apos;s active auto-exit settings (stop loss, trailing, optional fixed target, max hold days).
+      </div>
+    );
+  }
+
+  const d = q.data;
+  return (
+    <div className="rounded-xl border border-primary/25 bg-primary/5 px-4 py-4 text-sm">
+      <h2 className="font-display font-semibold flex items-center gap-2 mb-3 text-foreground">
+        <Shield className="w-4 h-4 text-primary" />
+        Active auto-exit rules (live + historical engine)
+      </h2>
+      <ul className="font-mono text-[11px] sm:text-xs space-y-1.5 text-muted-foreground">
+        <li>
+          <span className="text-foreground/90">Stop loss:</span> {d.stopLossPct}% on premium (long options)
+        </li>
+        <li>
+          <span className="text-foreground/90">Trailing arms after peak P&amp;L ≥</span> {d.trailActivatePct}%
+        </li>
+        <li>
+          <span className="text-foreground/90">Trailing exit:</span> current ≤ peak − {d.trailDrawdownPct} percentage points
+        </li>
+        <li>
+          <span className="text-foreground/90">Fixed take-profit bank:</span>{" "}
+          {d.fixedTakeProfitPct == null ? "off (no silent default)" : `${d.fixedTakeProfitPct}%`}
+        </li>
+        <li>
+          <span className="text-foreground/90">Max hold (daily simulation):</span> {d.maxHoldDays} sessions
+        </li>
+        <li>
+          <span className="text-foreground/90">Trailing exits:</span> {d.trailingDisabled ? "disabled" : "enabled"}
+        </li>
+      </ul>
+      <p className="mt-3 text-[10px] text-muted-foreground/80 leading-relaxed">
+        Values come from environment variables on the server (see{" "}
+        <code className="text-primary/90">POSITION_*</code> in{" "}
+        <code className="text-primary/90">shared/position-exit-config.ts</code>). Override only when you intend to — no hidden 15% bank unless{" "}
+        <code className="text-primary/90">POSITION_FIXED_TAKE_PROFIT_PCT</code> is set.
+      </p>
+    </div>
+  );
+}
 
 type NumberedCallout = {
   n: number;
@@ -259,6 +336,10 @@ export function HowToUse() {
         <p className="mt-2 text-muted-foreground max-w-2xl">
           Step-by-step breakdown of each feature. Add images, diagrams, and video walkthroughs below.
         </p>
+      </div>
+
+      <div className="mb-6">
+        <ActiveExitSettingsCard />
       </div>
 
       <div className="space-y-12">
