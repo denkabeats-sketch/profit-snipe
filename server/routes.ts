@@ -3081,6 +3081,7 @@ async function generateQualifiedTrade() {
   scannerRotationCursor++;
   const symbolScanOrder =
     nAct === 0 ? [] : [...sortedActive.slice(rot), ...sortedActive.slice(0, rot)];
+  console.warn("SYMBOL_LOOP", symbolScanOrder.length);
   console.warn("SCANNER_TICK", {
     time: Date.now(),
     symbolsProcessed: symbolScanOrder.length,
@@ -3117,6 +3118,7 @@ async function generateQualifiedTrade() {
   };
 
   for (const symbol of symbolScanOrder) {
+    console.warn("PROCESSING_SYMBOL", symbol);
     console.warn("SCAN_PASS", symbol);
 
     // ── ORB GATE: already guaranteed by activeSymbols filter above ──
@@ -3251,6 +3253,10 @@ async function generateQualifiedTrade() {
       symbol,
       contracts: contracts.length,
     });
+    console.warn("CHAIN_CHECK", {
+      symbol,
+      contracts: contracts.length,
+    });
     const rawCandidate = contracts[0];
     console.warn("RAW_CANDIDATE", {
       symbol,
@@ -3310,6 +3316,19 @@ async function generateQualifiedTrade() {
     });
 
     if (qualifying.length === 0) {
+      console.warn("FILTER_FAIL", {
+        symbol,
+        gamma: rawCandidate?.gamma ?? null,
+        volume: rawCandidate?.volume ?? null,
+        oi: rawCandidate?.openInterest ?? null,
+        notional:
+          rawCandidate &&
+          Number.isFinite(rawCandidate.volume) &&
+          Number.isFinite(rawCandidate.premium)
+            ? rawCandidate.volume * rawCandidate.premium * 100
+            : null,
+        premium: rawCandidate?.premium ?? null,
+      });
       blocked.noQualifying++;
       if (Date.now() % 90000 < 5000 && contracts.length > 0) {
         let failGamma = 0, failVolOI = 0, failNotional = 0, failBlock = 0;
