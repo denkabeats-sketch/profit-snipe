@@ -3117,17 +3117,18 @@ async function generateQualifiedTrade() {
   };
 
   for (const symbol of symbolScanOrder) {
+    console.warn("SCAN_PASS", symbol);
 
     // ── ORB GATE: already guaranteed by activeSymbols filter above ──
     const orbHigh = lockedOrbHigh[symbol]!;
     const orbLow  = lockedOrbLow[symbol]!;
 
     // Per-symbol cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
-    if (symbolsInCooldown.has(symbol)) {
+    if (false && symbolsInCooldown.has(symbol)) {
       blocked.cooldown++;
       const lastTs = cooldownLastEmitBySymbol.get(symbol);
       if (lastTs !== undefined) {
-        const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - lastTs)) / 60_000));
+        const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - (lastTs ?? now))) / 60_000));
         logSymbolCooldownSkip(symbol, remainMin, "scanner");
       }
       continue;
