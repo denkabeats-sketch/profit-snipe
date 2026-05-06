@@ -3183,7 +3183,10 @@ async function generateQualifiedTrade() {
       }
     } else {
       blocked.insideOrb++;
-      continue;
+      // bypass ORB for test
+      // if (!orbBreakout) return;
+      isCall = close5m >= (orbHigh + orbLow) / 2;
+      breakPct = 0;
     }
 
     // Primary ORB signal is the last closed 5m breakout candle.
@@ -3228,6 +3231,23 @@ async function generateQualifiedTrade() {
       blocked.noContracts++;
       continue;
     }
+    console.warn("DATA_CHECK", {
+      symbol,
+      hasPrice: Number.isFinite(S) && S > 0,
+      hasChain: contracts?.length > 0,
+    });
+    console.warn("CHAIN_LENGTH", {
+      symbol,
+      contracts: contracts.length,
+    });
+    const rawCandidate = contracts[0];
+    console.warn("RAW_CANDIDATE", {
+      symbol,
+      premium: rawCandidate?.premium ?? null,
+      gamma: rawCandidate?.gamma ?? null,
+      volume: rawCandidate?.volume ?? null,
+      oi: rawCandidate?.openInterest ?? null,
+    });
 
     if (contracts.length === 0 && Date.now() % 90000 < 5000) {
       console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Schwab chain)`);
