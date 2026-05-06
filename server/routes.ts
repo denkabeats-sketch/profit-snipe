@@ -3032,6 +3032,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 async function generateQualifiedTrade() {
   scannerDiagnostics.lastRunAt = Date.now();
   const now = Date.now();
+  const candidatesThisTick: Array<{ symbol: string; contracts: number }> = [];
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
   let cooldownLastEmitBySymbol = new Map<string, number>();
@@ -3080,6 +3081,10 @@ async function generateQualifiedTrade() {
   scannerRotationCursor++;
   const symbolScanOrder =
     nAct === 0 ? [] : [...sortedActive.slice(rot), ...sortedActive.slice(0, rot)];
+  console.warn("SCANNER_TICK", {
+    time: Date.now(),
+    symbolsProcessed: symbolScanOrder.length,
+  });
   const recentAlertCutoff = new Date(now - 90 * 60 * 1000);
   let recentAlerts = 0;
   try {
@@ -3231,6 +3236,11 @@ async function generateQualifiedTrade() {
       blocked.noContracts++;
       continue;
     }
+    console.warn("CANDIDATE_CHECK", {
+      symbol,
+      contracts: contracts.length,
+    });
+    candidatesThisTick.push({ symbol, contracts: contracts.length });
     console.warn("DATA_CHECK", {
       symbol,
       hasPrice: Number.isFinite(S) && S > 0,
