@@ -3192,19 +3192,28 @@ async function generateQualifiedTrade() {
     const cooldownRows = await db
       .select({
         symbol: optionTrades.symbol,
+        optionType: optionTrades.optionType,
         lastTs: max(optionTrades.timestamp),
       })
       .from(optionTrades)
       .where(and(gt(optionTrades.timestamp, cooldownCutoff), optionTradeIsVisible()))
-      .groupBy(optionTrades.symbol);
+      .groupBy(optionTrades.symbol, optionTrades.optionType);
     cooldownLastEmitBySymbol = new Map(
-      cooldownRows.map((r) => [String(r.symbol).toUpperCase(), new Date(r.lastTs as Date).getTime()]),
+      cooldownRows.map((r) => [
+        `${String(r.symbol).toUpperCase()}_${String(r.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"}`,
+        new Date(r.lastTs as Date).getTime(),
+      ]),
     );
-    symbolsInCooldown = new Set(cooldownRows.map((r) => String(r.symbol).toUpperCase()));
+    symbolsInCooldown = new Set(cooldownRows.map((r) =>
+      `${String(r.symbol).toUpperCase()}_${String(r.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"}`,
+    ));
   } catch (e) {
     console.error("Alert cooldown DB query failed:", e);
     for (const s of SYMBOLS) {
-      if (lastAlertTime[s] && now - lastAlertTime[s] < ALERT_COOLDOWN_MS) symbolsInCooldown.add(s);
+      if (lastAlertTime[s] && now - lastAlertTime[s] < ALERT_COOLDOWN_MS) {
+        const fallbackDirection = String(lastAlertDirection[s] ?? "CALL").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+        symbolsInCooldown.add(`${s}_${fallbackDirection}`);
+      }
     }
   }
 
@@ -3281,7 +3290,31 @@ async function generateQualifiedTrade() {
     console.warn("SCANNER_SYMBOL_TOTAL", { total: symbolScanOrder.length });
   }
 
+  let selectedTradeForCycle: {
+    symbol: string;
+    strikePrice: string;
+    expirationDate: string;
+    optionType: "CALL" | "PUT";
+    volume: number;
+    openInterest: number;
+    impliedVolatility: string;
+    gamma: string;
+    premium: string;
+    tradeType: "BUY" | "SELL";
+    stockPrice: string;
+    openingHigh: string;
+    openingLow: string;
+    filterHits: number;
+  } | null = null;
+
   for (const symbol of symbolScanOrder) {
+    const scanStatus = {
+      symbol,
+      callsChecked: false,
+      putsChecked: false,
+      orbEvaluated: false,
+      contractsParsed: 0,
+    };
     if (iterationDiagThisCycle) {
       console.warn("SCANNER_SYMBOL_BEGIN", symbol);
     }
@@ -3293,18 +3326,6 @@ async function generateQualifiedTrade() {
     // ── ORB GATE: already guaranteed by activeSymbols filter above ──
     const orbHigh = lockedOrbHigh[symbol]!;
     const orbLow  = lockedOrbLow[symbol]!;
-
-    // Per-symbol cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
-    if (symbolsInCooldown.has(symbol)) {
-      blocked.cooldown++;
-      const lastTs = cooldownLastEmitBySymbol.get(symbol);
-      if (lastTs !== undefined) {
-        const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - (lastTs ?? now))) / 60_000));
-        logSymbolCooldownSkip(symbol, remainMin, "scanner");
-        console.warn("SYMBOL_SKIPPED_COOLDOWN", { symbol, remainingMinutes: remainMin });
-      }
-      continue;
-    }
 
     // ── PRICE GATE: prefer last CLOSED 5m bar; if Schwab returns none but spot is valid, use spot as OHLC (ORB already locked).
     let lastClosedBar = await getLastFiveMinuteBar(symbol);
@@ -3327,6 +3348,7 @@ async function generateQualifiedTrade() {
     const close5m = lastClosedBar.close;
     const high5m = lastClosedBar.high;
     const low5m = lastClosedBar.low;
+    scanStatus.orbEvaluated = true;
     if (iterationDiagThisCycle) {
       const hasOpeningRange = Number.isFinite(orbHigh) && Number.isFinite(orbLow) && orbHigh > orbLow;
       const aboveOrb = hasOpeningRange && (close5m > orbHigh || high5m > orbHigh);
@@ -3349,6 +3371,8 @@ async function generateQualifiedTrade() {
     // Use wick or close — requiring only the 5m *close* outside ORB suppressed most real breakouts.
     const callBreakout = close5m > callLevel || high5m > callLevel;
     const putBreakout = close5m < putLevel || low5m < putLevel;
+    scanStatus.callsChecked = true;
+    scanStatus.putsChecked = true;
 
     if (callBreakout && !putBreakout) {
       isCall = true;
@@ -3413,6 +3437,18 @@ async function generateQualifiedTrade() {
     if (close5m < minStock) { blocked.minStock++; continue; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+    const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
+    // Per-symbol+direction cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
+    if (symbolsInCooldown.has(cooldownKey)) {
+      blocked.cooldown++;
+      const lastTs = cooldownLastEmitBySymbol.get(cooldownKey);
+      if (lastTs !== undefined) {
+        const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - (lastTs ?? now))) / 60_000));
+        logSymbolCooldownSkip(cooldownKey, remainMin, "scanner");
+        console.warn("SYMBOL_SKIPPED_COOLDOWN", { symbol, direction: optionType, cooldownKey, remainingMinutes: remainMin });
+      }
+      continue;
+    }
     if (optionType === "CALL") callCandidatesThisCycle++;
     else putCandidatesThisCycle++;
 
@@ -3429,6 +3465,7 @@ async function generateQualifiedTrade() {
         console.warn("PUT_CHAIN_FETCHED", { symbol, contractCount: contracts.length });
         console.warn("PUT_CONTRACTS_PARSED", { symbol, parsed: contracts.length });
       }
+      scanStatus.contractsParsed = contracts.length;
     } catch (e) {
       scannerFailedChainFetches += 1;
       logScannerInfra("FAILED_CHAIN_FETCHES", {
@@ -3653,7 +3690,8 @@ async function generateQualifiedTrade() {
       scannerIterationDiagnosticsCyclesRemaining = Math.max(0, scannerIterationDiagnosticsCyclesRemaining - 1);
     }
 
-    return {
+    if (!selectedTradeForCycle) {
+      selectedTradeForCycle = {
       symbol,
       strikePrice:       selectedBest.strikePrice.toFixed(2),
       expirationDate:    selectedBest.expirationDate,
@@ -3668,7 +3706,9 @@ async function generateQualifiedTrade() {
       openingHigh:       orbHigh.toFixed(2),
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
-    };
+      };
+    }
+    continue;
     } catch (err) {
       logScannerInfra("SYMBOL_PROCESSING_FAILED", {
         symbol,
@@ -3677,6 +3717,9 @@ async function generateQualifiedTrade() {
       continue;
     } finally {
       console.warn("SYMBOL_SCAN_COMPLETE", { symbol });
+      if (iterationDiagThisCycle) {
+        console.warn("SYMBOL_SCAN_STATUS", scanStatus);
+      }
       if (iterationDiagThisCycle) {
         console.warn("SCANNER_SYMBOL_END", symbol);
       }
@@ -3698,7 +3741,7 @@ async function generateQualifiedTrade() {
     symbolsWithCandidates: candidatesThisTick.length,
     blocked,
   });
-  return null;
+  return selectedTradeForCycle;
 }
 
 // ---------------------------------------------------------------------------
@@ -5882,6 +5925,8 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
             // B-band signal rejected at the buffer door; record so the diagnostics panel
             // attributes it correctly and we don't log a noisy emit-attempt downstream.
             bumpRankBlockReason("low_score_buffer_prune");
+          } else if (enqueueOutcome === "rejected_buffer_key_cap") {
+            bumpRankBlockReason("buffer_key_cap");
           }
         }
       }

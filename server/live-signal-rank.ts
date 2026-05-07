@@ -1430,7 +1430,7 @@ export function recordHourlyRankEmit(nowMs: number): void {
  * buffer wastes capacity that A/A+ candidates need. Drop them at enqueue and
  * return the action so the caller can record the block reason.
  */
-export type EnqueueOutcome = "queued" | "rejected_low_score";
+export type EnqueueOutcome = "queued" | "rejected_low_score" | "rejected_buffer_key_cap";
 
 export function enqueueLiveSignalBuffer(
   trade: LiveAlertInsertSnapshot,
@@ -1440,6 +1440,38 @@ export function enqueueLiveSignalBuffer(
 ): EnqueueOutcome {
   if (label !== "A+" && label !== "A") {
     return "rejected_low_score";
+  }
+  const incomingKey = suppressionBufferKey(trade.symbol, trade.optionType);
+  const sameKeyEntries = liveSignalBuffer.filter(
+    (e) => suppressionBufferKey(e.trade.symbol, e.trade.optionType) === incomingKey,
+  );
+  if (sameKeyEntries.length >= 2) {
+    let replaceIdx = -1;
+    for (let i = 0; i < liveSignalBuffer.length; i++) {
+      const cur = liveSignalBuffer[i]!;
+      if (suppressionBufferKey(cur.trade.symbol, cur.trade.optionType) !== incomingKey) continue;
+      if (
+        replaceIdx === -1 ||
+        cur.score < liveSignalBuffer[replaceIdx]!.score ||
+        (cur.score === liveSignalBuffer[replaceIdx]!.score && cur.queuedAt < liveSignalBuffer[replaceIdx]!.queuedAt)
+      ) {
+        replaceIdx = i;
+      }
+    }
+    if (replaceIdx >= 0) {
+      const existing = liveSignalBuffer[replaceIdx]!;
+      const incomingBetter =
+        score > existing.score || (score === existing.score && queuedAt > existing.queuedAt);
+      if (!incomingBetter) {
+        console.warn("GLOBAL_SUPPRESSION_CHECK", {
+          incomingTicker: trade.symbol,
+          blockedBy: incomingKey,
+          suppressionReason: "buffer_key_cap",
+        });
+        return "rejected_buffer_key_cap";
+      }
+      liveSignalBuffer.splice(replaceIdx, 1);
+    }
   }
   const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
   liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
