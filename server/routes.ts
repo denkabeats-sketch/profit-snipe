@@ -1367,6 +1367,9 @@ function throttledWarn(msg: string): void {
 const ALERT_COOLDOWN_MS = getSymbolAlertCooldownMs();
 let duplicateAlertsBlockedCount = 0;
 
+/** incremented when qualifying contracts fail the strict 5/5 emit gate inside the scanner loop */
+let signalsRejectedCount = 0;
+
 const SYMBOL_COOLDOWN_LOG_THROTTLE_MS = 60 * 1000;
 const lastSymbolCooldownLogAt: Record<string, number> = {};
 
@@ -2985,58 +2988,25 @@ function pickContractForAlert(qualifying: OptionChainContract[], spot: number): 
   return scored[0]?.c ?? qualifying[0];
 }
 
-// === CONTROLLED FALLBACK SYSTEM (GLOBAL SCOPE) ===
-// These variables must be defined before generateQualifiedTrade to be accessible
+type ScannerQualifiedTrade = {
+  symbol: string;
+  strikePrice: string;
+  expirationDate: string;
+  optionType: "CALL" | "PUT";
+  volume: number;
+  openInterest: number;
+  impliedVolatility: string;
+  gamma: string;
+  premium: string;
+  tradeType: "BUY" | "SELL";
+  stockPrice: string;
+  openingHigh: string;
+  openingLow: string;
+  filterHits: number;
+};
 
-let lastAlertTimestamp: number | null = null;
-let fallbackAlertsThisHour: number = 0;
-let fallbackModeActive: boolean = false;
-let currentHourKey: string = "";
-let signalsRejectedCount: number = 0;
-
-// Fallback mode configuration
-const ALERT_DROUGHT_THRESHOLD_MS = 90 * 60 * 1000; // 90 minutes
-const MAX_FALLBACK_ALERTS_PER_HOUR = 3;
-const CRITICAL_CONDITIONS = ["orbBreakout", "gamma", "volume"]; // These can't be missing in fallback mode
-
-function shouldAcceptFallbackAlert(filterHits: number, failedConditions: string[]): boolean {
-  try {
-    if (!fallbackModeActive) return false;
-    if (filterHits < 4) return false; // Must have at least 4/5
-    if (fallbackAlertsThisHour >= MAX_FALLBACK_ALERTS_PER_HOUR) return false;
-    
-    // Check if missing condition is critical
-    const missingConditions = failedConditions.filter(cond => !CRITICAL_CONDITIONS.includes(cond));
-    return missingConditions.length > 0; // At least one non-critical condition can be missing
-  } catch (err) {
-    console.error("Fallback logic error:", err);
-    return false; // fail-safe: never crash system
-  }
-}
-
-// === CHEAPER CONTRACT PRIORITIZATION FOR FALLBACK MODE ===
-function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: number): OptionChainContract {
-  try {
-    // In fallback mode, prioritize cheaper contracts to reduce risk
-    return qualifying
-      .filter(c => c.premium <= PREFERRED_MAX_PREMIUM) // Prefer cheaper premium
-      .sort((a, b) => {
-        // Primary sort: lower premium
-        const premiumDiff = a.premium - b.premium;
-        if (Math.abs(premiumDiff) > 0.01) return premiumDiff;
-        
-        // Secondary sort: closer to ATM (for better delta)
-        const aDist = Math.abs(a.strikePrice - S);
-        const bDist = Math.abs(b.strikePrice - S);
-        return aDist - bDist;
-      })[0] || qualifying[0]; // Fallback to original if no cheaper options
-  } catch (err) {
-    console.error("Error picking cheaper contract for fallback:", err);
-    return qualifying[0]; // fail-safe: return original
-  }
-}
-
-async function generateQualifiedTrade() {
+/** Qualify every active symbol each tick when possible; emits flow fans out from this list. */
+async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   scannerDiagnostics.lastRunAt = Date.now();
   const now = Date.now();
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
@@ -3076,8 +3046,8 @@ async function generateQualifiedTrade() {
   if (activeSymbols.length === 0) {
     scannerDiagnostics.lastOutcome = "no_active_symbols";
     scannerDiagnostics.blocked = { noActiveSymbols: 1 };
-    if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrade: 0 active symbols (ORB not locked or no prices)");
-    return null;
+    if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrades: 0 active symbols (ORB not locked or no prices)");
+    return [];
   }
 
   for (const k of Object.keys(callNotionalBySymbol)) delete callNotionalBySymbol[k];
@@ -3126,6 +3096,8 @@ async function generateQualifiedTrade() {
     premium: 0,
     momentum: 0,
   };
+
+  const trades: ScannerQualifiedTrade[] = [];
 
   for (const symbol of symbolScanOrder) {
 
@@ -3390,7 +3362,7 @@ async function generateQualifiedTrade() {
       filterHits: finalHits,
     });
 
-    return {
+    trades.push({
       symbol,
       strikePrice:       selectedBest.strikePrice.toFixed(2),
       expirationDate:    selectedBest.expirationDate,
@@ -3405,16 +3377,20 @@ async function generateQualifiedTrade() {
       openingHigh:       orbHigh.toFixed(2),
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
-    };
+    });
+    continue;
   }
 
   if (now - lastScannerDiagLogAt > 60_000) {
     lastScannerDiagLogAt = now;
     console.log("ℹ️ Scanner blocked breakdown:", blocked);
   }
-  scannerDiagnostics.lastOutcome = "blocked";
   scannerDiagnostics.blocked = { ...blocked };
-  return null;
+  if (trades.length === 0) {
+    scannerDiagnostics.lastOutcome = "blocked";
+    return [];
+  }
+  return trades;
 }
 
 // ---------------------------------------------------------------------------
@@ -5056,116 +5032,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   let scannerTickRunning = false;
   let backtestMonitorRunning = false;
 
-// === CONTROLLED FALLBACK SYSTEM (GLOBAL SCOPE) ===
-let lastAlertTimestamp: number | null = null;
-let fallbackAlertsThisHour: number = 0;
-let fallbackModeActive: boolean = false;
-let currentHourKey: string = "";
-let signalsRejectedCount: number = 0;
-
-// Fallback mode configuration
-const ALERT_DROUGHT_THRESHOLD_MS = 90 * 60 * 1000; // 90 minutes
-const MAX_FALLBACK_ALERTS_PER_HOUR = 3;
-const CRITICAL_CONDITIONS = ["orbBreakout", "gamma", "volume"]; // These can't be missing in fallback mode
-
-// === CONTROLLED FALLBACK SYSTEM HELPER FUNCTIONS ===
-// These functions must be defined after global variables to be accessible
-
-function shouldAcceptFallbackAlert(filterHits: number, failedConditions: string[]): boolean {
-  try {
-    if (!fallbackModeActive) return false;
-    if (filterHits < 4) return false; // Must have at least 4/5
-    if (fallbackAlertsThisHour >= MAX_FALLBACK_ALERTS_PER_HOUR) return false;
-    
-    // Check if missing condition is critical
-    const missingConditions = failedConditions.filter(cond => !CRITICAL_CONDITIONS.includes(cond));
-    return missingConditions.length > 0; // At least one non-critical condition can be missing
-  } catch (err) {
-    console.error("Fallback logic error:", err);
-    return false; // fail-safe: never crash system
-  }
-}
-
-// === SIDEWAYS MARKET DETECTION ===
-function isSidewaysRegime(): boolean {
-  try {
-    // Check VIX for low volatility (sideways market indicator)
-    const vix = cachedVix;
-    if (vix < 15) return true; // Low VIX indicates sideways market
-    
-    // Check if we're in a range-bound regime
-    const regime = getMarketRegime();
-    if (regime === "NEUTRAL") return true;
-    
-    return false;
-  } catch (err) {
-    console.error("Sideways market detection error:", err);
-    return false; // fail-safe: never crash system
-  }
-}
-
-// === CHEAPER CONTRACT PRIORITIZATION FOR FALLBACK MODE ===
-function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: number): OptionChainContract {
-  try {
-    // In fallback mode, prioritize cheaper contracts to reduce risk
-    return qualifying
-      .filter(c => c.premium <= PREFERRED_MAX_PREMIUM) // Prefer cheaper premium
-      .sort((a, b) => {
-        // Primary sort: lower premium
-        const premiumDiff = a.premium - b.premium;
-        if (Math.abs(premiumDiff) > 0.01) return premiumDiff;
-        
-        // Secondary sort: closer to ATM (for better delta)
-        const aDist = Math.abs(a.strikePrice - S);
-        const bDist = Math.abs(b.strikePrice - S);
-        return aDist - bDist;
-      })[0] || qualifying[0]; // Fallback to original if no cheaper options
-  } catch (err) {
-    console.error("Cheaper contract selection error:", err);
-    return qualifying[0]; // fail-safe: return first contract
-  }
-}
-
-  function getHourKey(): string {
-    return new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
-  }
-
-  function updateAlertDroughtTracking(): void {
-    const now = Date.now();
-    const hourKey = getHourKey();
-    
-    // Reset hourly counter if new hour
-    if (hourKey !== currentHourKey) {
-      currentHourKey = hourKey;
-      fallbackAlertsThisHour = 0;
-    }
-    
-    // Check if we should activate fallback mode
-    const timeSinceLastAlert = lastAlertTimestamp ? now - lastAlertTimestamp : Infinity;
-    const shouldActivateFallback = timeSinceLastAlert > ALERT_DROUGHT_THRESHOLD_MS && !fallbackModeActive;
-    
-    if (shouldActivateFallback) {
-      fallbackModeActive = true;
-      console.log(`=== FALLBACK MODE ACTIVATED ===`);
-      console.log(`Time since last alert: ${Math.round(timeSinceLastAlert / 60000)} minutes`);
-      console.log(`Signals rejected: ${signalsRejectedCount}`);
-      console.log(`Will accept 4/5 conditions (missing non-critical only)`);
-    }
-  }
-
-  
-  function recordAlertSent(isFallback: boolean): void {
-    lastAlertTimestamp = Date.now();
-    if (isFallback) {
-      fallbackAlertsThisHour++;
-    } else {
-      // Any 5/5 alert immediately disables fallback mode
-      fallbackModeActive = false;
-      console.log(`=== FALLBACK MODE DEACTIVATED ===`);
-      console.log(`5/5 alert received, reverting to strict mode`);
-    }
-  }
-
   
   /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
   async function commitLiveRankedAlert(
@@ -5216,9 +5082,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     }
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
-    
-    // Record alert for fallback tracking
-    recordAlertSent(isFallback);
     
     console.log(
       `Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} - ${filterHits}/5 filters · ${alertLabel} · rank ${rankLabel} ${rankScore}`,
@@ -5335,8 +5198,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       
-      // Update alert drought tracking and fallback mode
-      updateAlertDroughtTracking();
       const etNow = todayET();
       const pauseRemainingMs = await getLossStreakPauseRemainingMs(Date.now());
       if (pauseRemainingMs > 0) {
@@ -5351,23 +5212,25 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         scannerDiagnostics.rank.blockedByRank = 0;
       }
 
-      const trade = await generateQualifiedTrade();
+      const qualifiedTrades = await generateQualifiedTrades();
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
 
-      if (trade) {
+      if (qualifiedTrades.length > 0) {
         scannerDiagnostics.lastOutcome = "qualified";
+        const last = qualifiedTrades[qualifiedTrades.length - 1]!;
         scannerDiagnostics.lastQualifiedTrade = {
-          symbol: trade.symbol,
-          optionType: trade.optionType,
-          premium: Number(trade.premium),
-          expirationDate: trade.expirationDate,
-          strikePrice: Number(trade.strikePrice),
+          symbol: last.symbol,
+          optionType: last.optionType,
+          premium: Number(last.premium),
+          expirationDate: last.expirationDate,
+          strikePrice: Number(last.strikePrice),
           at: Date.now(),
         };
-        scannerDiagnostics.rank.qualifiedCandidates += 1;
+        scannerDiagnostics.rank.qualifiedCandidates += qualifiedTrades.length;
       }
 
       if (rankDisabled) {
+        const trade = qualifiedTrades[0];
         if (!trade) return;
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
         const recentSameSymbol = await db
@@ -5489,7 +5352,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         return;
       }
 
-      if (trade) {
+      for (const trade of qualifiedTrades) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
         const tctx = await getRankThrottleContext(db, etNow, atMs);
@@ -5513,8 +5376,6 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         } else {
           const enqueueOutcome = enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
           if (enqueueOutcome === "rejected_low_score") {
-            // B-band signal rejected at the buffer door; record so the diagnostics panel
-            // attributes it correctly and we don't log a noisy emit-attempt downstream.
             bumpRankBlockReason("low_score_buffer_prune");
           }
         }
