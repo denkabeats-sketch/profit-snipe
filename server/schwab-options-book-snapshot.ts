@@ -5,6 +5,8 @@
 import WebSocket from "ws";
 
 const TRADER_V1 = "https://api.schwabapi.com/trader/v1";
+const SCHWAB_STREAM_CONNECT_TIMEOUT_MS = 8_000;
+const MIN_RECONNECT_DEBOUNCE_MS = 5_000;
 
 export type OptionsBookDepth = {
   schwabSymbol: string;
@@ -106,9 +108,12 @@ export async function snapshotSchwabOptionsBooks(
   const uniq = Array.from(new Set(optionSymbols.map(normalizeSchwabOptionKey).filter(Boolean)));
   if (uniq.length === 0) return out;
 
+  const prefAbort = new AbortController();
+  const prefTimer = setTimeout(() => prefAbort.abort(), SCHWAB_STREAM_CONNECT_TIMEOUT_MS);
   const prefRes = await fetch(`${TRADER_V1}/userPreference`, {
     headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
-  });
+    signal: prefAbort.signal,
+  }).finally(() => clearTimeout(prefTimer));
   if (!prefRes.ok) return out;
   const pref = (await prefRes.json()) as { streamerInfo?: StreamerInfo[] };
   const info = pref?.streamerInfo?.[0];
@@ -138,6 +143,7 @@ export async function snapshotSchwabOptionsBooks(
     let finished = false;
     let dataTimer: NodeJS.Timeout | null = null;
     let settled = false;
+    let lastReconnectAttemptAt = 0;
 
     const resolveOnce = () => {
       if (settled) return;
@@ -172,10 +178,20 @@ export async function snapshotSchwabOptionsBooks(
     }, hardCapMs);
 
     ws.on("error", () => {
+      const now = Date.now();
+      if (now - lastReconnectAttemptAt >= MIN_RECONNECT_DEBOUNCE_MS) {
+        lastReconnectAttemptAt = now;
+        console.warn("WEBSOCKET_RECONNECT", { at: new Date(now).toISOString(), reason: "error" });
+      }
       finish();
     });
 
     ws.on("close", () => {
+      const now = Date.now();
+      if (now - lastReconnectAttemptAt >= MIN_RECONNECT_DEBOUNCE_MS) {
+        lastReconnectAttemptAt = now;
+        console.warn("WEBSOCKET_RECONNECT", { at: new Date(now).toISOString(), reason: "close" });
+      }
       resolveOnce();
     });
 

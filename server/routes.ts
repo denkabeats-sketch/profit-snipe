@@ -573,9 +573,17 @@ async function refreshSchwabTokensTopLevelLocked(
   if (existing) return await existing;
   const p = (async () => {
     const now = new Date().toISOString();
+    console.warn("SCHWAB_AUTH_REFRESH", { userId, app, reason, at: now, phase: "start" });
     console.log(`🔄 Schwab token refresh start [user=${userId} app=${app} reason=${reason}] at ${now}`);
     try {
       const refreshed = await refreshSchwabTokensTopLevel(old, app);
+      console.warn("SCHWAB_AUTH_REFRESH", {
+        userId,
+        app,
+        reason,
+        phase: "success",
+        expiresAt: refreshed.expiresAt,
+      });
       console.log(
         `✅ Schwab token refresh success [user=${userId} app=${app} reason=${reason}] expiresAt=${new Date(
           refreshed.expiresAt,
@@ -583,6 +591,7 @@ async function refreshSchwabTokensTopLevelLocked(
       );
       return refreshed;
     } catch (e) {
+      console.warn("SCHWAB_AUTH_REFRESH", { userId, app, reason, phase: "failed" });
       console.error(`❌ Schwab token refresh failed [user=${userId} app=${app} reason=${reason}]`, e);
       throw e;
     }
@@ -617,7 +626,7 @@ async function safeSchwabFetchWithAuthRetry(params: {
     await tokenUpdate(active);
   }
 
-  let resp = await fetch(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
+  let resp = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
   if (resp.status !== 401) return resp;
 
   // Read body only on 401 so we can distinguish invalid_token.
@@ -628,7 +637,7 @@ async function safeSchwabFetchWithAuthRetry(params: {
   const refreshed = await refreshSchwabTokensTopLevelLocked(userId, appKind, active, "401");
   await tokenUpdate(refreshed);
   await sleep(150);
-  resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+  resp = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
 
   if (resp.status === 401) {
     console.error(`❌ Schwab auth retry failed twice [user=${userId} app=${appKind}]`);
@@ -717,6 +726,7 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
       }
       if (json != null) {
         oks++;
+        scannerLastSuccessfulFetchAt = Date.now();
         if (!schwabFirstSuccessfulFetchLogged) {
           schwabFirstSuccessfulFetchLogged = true;
           console.log(`✅ Schwab first successful data fetch path=${pathAndQuery} at=${new Date().toISOString()}`);
@@ -729,6 +739,13 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
   }
   if (isDebugPath) {
     console.warn(`⚠️ Schwab fetch empty for ${pathAndQuery} (candidates=${candidates.length}, attempts=${attempts}, ok=${oks})`);
+    console.warn("FEED_STALL_DETECTED", {
+      path: pathAndQuery,
+      candidates: candidates.length,
+      attempts,
+      ok: oks,
+      lastSuccessfulFetch: scannerLastSuccessfulFetchAt > 0 ? new Date(scannerLastSuccessfulFetchAt).toISOString() : null,
+    });
   }
   return null;
 }
@@ -1444,6 +1461,32 @@ function symbolIV(symbol: string): number {
 }
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const SCHWAB_REQUEST_TIMEOUT_MS = 8_000;
+
+function countActiveHandlesSafe(): number | null {
+  try {
+    const getter = (process as any)._getActiveHandles;
+    if (typeof getter !== "function") return null;
+    const handles = getter.call(process);
+    return Array.isArray(handles) ? handles.length : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = SCHWAB_REQUEST_TIMEOUT_MS,
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // In-memory only: return fresh Polygon quotes, never reboot-stale disk values.
 let livePrices: Record<string, number> = {};
@@ -1462,6 +1505,16 @@ let lastPriceFetch = 0;
 const PRICE_TTL = 15_000;
 const PRICE_MAX_AGE_MS = 45_000;
 let isFetchingPrices = false;
+let scannerIntervalHandle: NodeJS.Timeout | null = null;
+let scannerLastTickStartAt = 0;
+let scannerLastTickCompleteAt = Date.now();
+let scannerLastSuccessfulFetchAt = 0;
+let scannerSuccessfulChainFetches = 0;
+let scannerFailedChainFetches = 0;
+
+function logScannerInfra(event: string, payload: Record<string, unknown> = {}): void {
+  console.warn(event, payload);
+}
 
 // Schwab-only stock snapshot path.
 async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
@@ -1791,6 +1844,49 @@ function schwabOptionVolumeAndOi(row: any, quote: any): { vol: number; oi: numbe
   };
 }
 
+const chainParseSampleLastLogAtBySymbol = new Map<string, number>();
+const CHAIN_PARSE_SAMPLE_LOG_THROTTLE_MS = 60_000;
+
+function normalizeLikelyCentsToDollars(value: number, anchors: number[]): number {
+  if (!Number.isFinite(value) || value <= 0) return NaN;
+  // Some chain payloads occasionally return prices in cents (e.g. 70 for $0.70).
+  if (value >= 20) {
+    for (const a of anchors) {
+      if (!Number.isFinite(a) || a <= 0) continue;
+      const cents = value / 100;
+      const relErr = Math.abs(cents - a) / Math.max(a, 0.01);
+      if (relErr <= 0.5) return cents;
+    }
+  }
+  return value;
+}
+
+function pickSchwabChainPremium(raw: {
+  bid: number;
+  ask: number;
+  mark: number;
+  last: number;
+  close: number;
+}): { premium: number; source: string } {
+  const baseAnchors = [raw.mark, raw.last, raw.bid, raw.ask].filter((v) => Number.isFinite(v) && v > 0);
+  const bid = normalizeLikelyCentsToDollars(raw.bid, baseAnchors);
+  const ask = normalizeLikelyCentsToDollars(raw.ask, baseAnchors);
+  const mark = normalizeLikelyCentsToDollars(raw.mark, baseAnchors);
+  const last = normalizeLikelyCentsToDollars(raw.last, baseAnchors);
+  const close = normalizeLikelyCentsToDollars(raw.close, baseAnchors);
+  const mid =
+    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+      ? (bid + ask) / 2
+      : NaN;
+
+  if (Number.isFinite(mark) && mark > 0) return { premium: mark, source: "mark" };
+  if (Number.isFinite(mid) && mid > 0) return { premium: mid, source: "mid" };
+  if (Number.isFinite(ask) && ask > 0) return { premium: ask, source: "ask" };
+  if (Number.isFinite(last) && last > 0) return { premium: last, source: "last" };
+  if (Number.isFinite(close) && close > 0) return { premium: close, source: "close" };
+  return { premium: NaN, source: "none" };
+}
+
 async function fetchSchwabOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -1828,14 +1924,51 @@ async function fetchSchwabOptionChain(
       const row = schwabChainStrikeRow(arr);
       if (!row || typeof row !== "object") continue;
       const q = row.quote && typeof row.quote === "object" ? row.quote : {};
-      const bid = toQuoteNum(row.bid ?? row.bidPrice ?? q.bidPrice ?? q.bid);
-      const ask = toQuoteNum(row.ask ?? row.askPrice ?? q.askPrice ?? q.ask);
-      const mid =
-        Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
-          ? (bid + ask) / 2
-          : NaN;
-      const premium = Number.isFinite(ask) && ask > 0 ? ask : (Number.isFinite(mid) && mid > 0 ? mid : NaN);
+      const rawBid = toQuoteNum(row.bid ?? row.bidPrice ?? q.bidPrice ?? q.bid);
+      const rawAsk = toQuoteNum(row.ask ?? row.askPrice ?? q.askPrice ?? q.ask);
+      const rawMark = toQuoteNum(
+        row.mark ?? row.markPrice ?? row.markChange ?? q.mark ?? q.markPrice ?? q.markChange,
+      );
+      const rawLast = toQuoteNum(
+        row.last ?? row.lastPrice ?? row.lastTradePrice ?? q.last ?? q.lastPrice ?? q.regularMarketLastPrice,
+      );
+      const rawClose = toQuoteNum(row.closePrice ?? row.close ?? q.closePrice ?? q.close);
+      const picked = pickSchwabChainPremium({
+        bid: rawBid,
+        ask: rawAsk,
+        mark: rawMark,
+        last: rawLast,
+        close: rawClose,
+      });
+      const premium = picked.premium;
       if (!Number.isFinite(premium) || premium <= 0) continue;
+      const normalizedSymbol = String(symbol).toUpperCase();
+      const nowLog = Date.now();
+      const lastLogAt = chainParseSampleLastLogAtBySymbol.get(normalizedSymbol) ?? 0;
+      if (nowLog - lastLogAt >= CHAIN_PARSE_SAMPLE_LOG_THROTTLE_MS) {
+        chainParseSampleLastLogAtBySymbol.set(normalizedSymbol, nowLog);
+        if (normalizedSymbol === "APP") {
+          console.warn("CHAIN_PARSE_SAMPLE", {
+            symbol: normalizedSymbol,
+            contractType,
+            strikePrice: strike,
+            bid: rawBid,
+            ask: rawAsk,
+            mark: rawMark,
+            last: rawLast,
+            closePrice: rawClose,
+            quote: {
+              bid: toQuoteNum(q.bid ?? q.bidPrice),
+              ask: toQuoteNum(q.ask ?? q.askPrice),
+              mark: toQuoteNum(q.mark ?? q.markPrice),
+              lastPrice: toQuoteNum(q.last ?? q.lastPrice ?? q.regularMarketLastPrice),
+              closePrice: toQuoteNum(q.closePrice ?? q.close),
+            },
+            premiumUsedByScanner: premium,
+            premiumSource: picked.source,
+          });
+        }
+      }
       const ivRaw = toQuoteNum(row.volatility ?? row.iv ?? q.volatility);
       const iv = Number.isFinite(ivRaw) && ivRaw > 0 ? (ivRaw > 1 ? ivRaw / 100 : ivRaw) : 0.25;
       const { vol, oi } = schwabOptionVolumeAndOi(row, q);
@@ -2707,8 +2840,16 @@ async function updateRealPriceState(): Promise<void> {
   // Lock ORB from Schwab 1m history (9:30–9:45 ET). Keep retrying for symbols
   // that are not locked yet.
   if (minutesSinceOpen >= 15) {
-    await fetchAndLockRealOrb();
-    realOrbFetched = Object.keys(lockedOrbHigh).length >= SYMBOLS.length;
+    try {
+      const updated = await fetchAndLockRealOrb();
+      logScannerInfra("ORB_UPDATES", { updatedSymbols: updated, lockedSymbols: Object.keys(lockedOrbHigh).length });
+      realOrbFetched = Object.keys(lockedOrbHigh).length >= SYMBOLS.length;
+    } catch (err) {
+      logScannerInfra("ORB_UPDATE_FAILED", {
+        error: err instanceof Error ? err.message : String(err),
+        lockedSymbols: Object.keys(lockedOrbHigh).length,
+      });
+    }
   }
 
   // Safety fallback: if Schwab ORB is still unavailable for a symbol, use
@@ -2986,6 +3127,8 @@ let fallbackAlertsThisHour: number = 0;
 let fallbackModeActive: boolean = false;
 let currentHourKey: string = "";
 let signalsRejectedCount: number = 0;
+const SAME_SYMBOL_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
+const sameSymbolAlertCooldownUntilMs = new Map<string, number>();
 
 // Fallback mode configuration
 const ALERT_DROUGHT_THRESHOLD_MS = 90 * 60 * 1000; // 90 minutes
@@ -3058,6 +3201,7 @@ async function generateQualifiedTrade() {
 
   const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
   scannerDiagnostics.activeSymbols = activeSymbols.length;
+  logScannerInfra("ACTIVE_SYMBOL_COUNT", { count: activeSymbols.length });
   if (activeSymbols.length === 0) {
     scannerDiagnostics.lastOutcome = "no_active_symbols";
     scannerDiagnostics.blocked = { noActiveSymbols: 1 };
@@ -3081,6 +3225,7 @@ async function generateQualifiedTrade() {
   scannerRotationCursor++;
   const symbolScanOrder =
     nAct === 0 ? [] : [...sortedActive.slice(rot), ...sortedActive.slice(0, rot)];
+  logScannerInfra("ACTIVE_SYMBOLS_PROCESSED", { planned: symbolScanOrder.length });
   console.warn("SYMBOL_LOOP", symbolScanOrder.length);
   console.warn("SCANNER_TICK", {
     time: Date.now(),
@@ -3120,6 +3265,7 @@ async function generateQualifiedTrade() {
   for (const symbol of symbolScanOrder) {
     console.warn("PROCESSING_SYMBOL", symbol);
     console.warn("SCAN_PASS", symbol);
+    try {
 
     // ── ORB GATE: already guaranteed by activeSymbols filter above ──
     const orbHigh = lockedOrbHigh[symbol]!;
@@ -3234,7 +3380,15 @@ async function generateQualifiedTrade() {
     let contracts: OptionChainContract[] = [];
     try {
       contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+      scannerSuccessfulChainFetches += 1;
+      logScannerInfra("SUCCESSFUL_CHAIN_FETCHES", { total: scannerSuccessfulChainFetches, symbol });
     } catch (e) {
+      scannerFailedChainFetches += 1;
+      logScannerInfra("FAILED_CHAIN_FETCHES", {
+        total: scannerFailedChainFetches,
+        symbol,
+        error: e instanceof Error ? e.message : String(e),
+      });
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       blocked.noContracts++;
       continue;
@@ -3423,6 +3577,11 @@ async function generateQualifiedTrade() {
       selectedDistancePct: Number((Math.abs(selectedBest.strikePrice - S) / S * 100).toFixed(2)),
       filterHits: finalHits,
     });
+    logScannerInfra("CANDIDATE_GENERATION_COUNTS", {
+      symbolsWithCandidates: candidatesThisTick.length,
+      symbol,
+      contractsForSymbol: contracts.length,
+    });
 
     return {
       symbol,
@@ -3440,6 +3599,13 @@ async function generateQualifiedTrade() {
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
     };
+    } catch (err) {
+      logScannerInfra("SYMBOL_PROCESSING_FAILED", {
+        symbol,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
   }
 
   if (now - lastScannerDiagLogAt > 60_000) {
@@ -3448,6 +3614,10 @@ async function generateQualifiedTrade() {
   }
   scannerDiagnostics.lastOutcome = "blocked";
   scannerDiagnostics.blocked = { ...blocked };
+  logScannerInfra("CANDIDATE_GENERATION_COUNTS", {
+    symbolsWithCandidates: candidatesThisTick.length,
+    blocked,
+  });
   return null;
 }
 
@@ -5210,6 +5380,19 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     isFallback: boolean = false,
     queuedAtMs?: number,
   ) {
+    const symbol = String(trade?.symbol ?? "").toUpperCase();
+    if (!symbol) return;
+    const nowMs = Date.now();
+    const cooldownUntilMs = sameSymbolAlertCooldownUntilMs.get(symbol) ?? 0;
+    if (cooldownUntilMs > nowMs) {
+      const remainingMinutes = Math.max(1, Math.ceil((cooldownUntilMs - nowMs) / 60_000));
+      console.warn("COOLDOWN_BLOCKED", { symbol, remainingMinutes });
+      scannerDiagnostics.rank.lastBlockReason = "same_symbol_cooldown";
+      bumpRankBlockReason("same_symbol_cooldown");
+      scannerDiagnostics.lastOutcome = "rank_blocked";
+      scannerDiagnostics.rank.blockedByRank += 1;
+      return;
+    }
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
       console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
@@ -5237,11 +5420,27 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       ? { ...trade, premium: freshPremium.toFixed(2) }
       : trade;
 
-    const inserted = await storage.insertTrade({
-      ...tradeForInsert,
-      rankScore,
-      rankLabel,
-      alertMode: alertLabel, // Add alert mode labeling
+    let inserted: { id: number };
+    try {
+      inserted = await storage.insertTrade({
+        ...tradeForInsert,
+        rankScore,
+        rankLabel,
+        alertMode: alertLabel, // Add alert mode labeling
+      });
+    } catch (err) {
+      logScannerInfra("DB_INSERT_FAILED", {
+        stage: "insertTrade",
+        symbol: symbol ?? null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    const nextCooldownUntil = Date.now() + SAME_SYMBOL_ALERT_COOLDOWN_MS;
+    sameSymbolAlertCooldownUntilMs.set(symbol, nextCooldownUntil);
+    console.warn("COOLDOWN_SET", {
+      symbol,
+      cooldownUntil: new Date(nextCooldownUntil).toISOString(),
     });
 
     if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
@@ -5321,28 +5520,36 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
     if (existingOpenSameContract.length > 0) {
       console.warn(`↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice} ${trade.expirationDate}`);
     } else {
-      await storage.insertBacktestPosition({
-        alertId: inserted.id,
-        symbol: trade.symbol,
-        direction,
-        strategy: "SINGLE",
-        strikePrice: trade.strikePrice,
-        optionIV: trade.impliedVolatility,
-        expirationDate: trade.expirationDate,
-        optionType: trade.optionType,
-        stockEntryPrice: String(realStockNow),
-        entryPrice: entryPremium,
-        currentPrice: entryPremium,
-        exitPrice: null,
-        exitTime: null,
-        exitReason: null,
-        pnlPct: "0",
-        status: "OPEN",
-        tradeDate: todayET(),
-      });
-      console.log(
-        `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
-      );
+      try {
+        await storage.insertBacktestPosition({
+          alertId: inserted.id,
+          symbol: trade.symbol,
+          direction,
+          strategy: "SINGLE",
+          strikePrice: trade.strikePrice,
+          optionIV: trade.impliedVolatility,
+          expirationDate: trade.expirationDate,
+          optionType: trade.optionType,
+          stockEntryPrice: String(realStockNow),
+          entryPrice: entryPremium,
+          currentPrice: entryPremium,
+          exitPrice: null,
+          exitTime: null,
+          exitReason: null,
+          pnlPct: "0",
+          status: "OPEN",
+          tradeDate: todayET(),
+        });
+        console.log(
+          `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
+        );
+      } catch (err) {
+        logScannerInfra("DB_INSERT_FAILED", {
+          stage: "insertBacktestPosition",
+          symbol: trade?.symbol ?? null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
@@ -5362,10 +5569,17 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   }
 
   // Scan every 10s — qualifies candidates; with ranking on, enqueues into a rolling window and emits the best mature signal.
-  setInterval(async () => {
+  const runScannerCycle = async () => {
     if (!isMarketOpen()) return;
     if (scannerTickRunning) return;
     scannerTickRunning = true;
+    scannerLastTickStartAt = Date.now();
+    logScannerInfra("SCANNER_CYCLE_START", {
+      at: new Date(scannerLastTickStartAt).toISOString(),
+      successfulChainFetches: scannerSuccessfulChainFetches,
+      failedChainFetches: scannerFailedChainFetches,
+      lastSuccessfulFetch: scannerLastSuccessfulFetchAt > 0 ? new Date(scannerLastSuccessfulFetchAt).toISOString() : null,
+    });
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
       
@@ -5626,6 +5840,27 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       console.error("Error inserting qualified trade:", err);
     } finally {
       scannerTickRunning = false;
+      scannerLastTickCompleteAt = Date.now();
+      logScannerInfra("SCANNER_CYCLE_COMPLETE", {
+        durationMs: scannerLastTickCompleteAt - scannerLastTickStartAt,
+        successfulChainFetches: scannerSuccessfulChainFetches,
+        failedChainFetches: scannerFailedChainFetches,
+      });
+      logScannerInfra("LAST_SUCCESSFUL_FETCH", {
+        at: scannerLastSuccessfulFetchAt > 0 ? new Date(scannerLastSuccessfulFetchAt).toISOString() : null,
+      });
+      logScannerInfra("SCANNER_HEARTBEAT", {
+        tickRunning: scannerTickRunning,
+        lastCycleCompleteAt: new Date(scannerLastTickCompleteAt).toISOString(),
+      });
+      const sinceLastFetchMs = scannerLastSuccessfulFetchAt > 0 ? Date.now() - scannerLastSuccessfulFetchAt : Infinity;
+      if (sinceLastFetchMs > 60_000) {
+        logScannerInfra("FEED_STALL_DETECTED", {
+          sinceLastFetchMs,
+          failedChainFetches: scannerFailedChainFetches,
+          successfulChainFetches: scannerSuccessfulChainFetches,
+        });
+      }
       try {
         const hn = Date.now();
         if (hn - lastScannerHealthLogAt >= SCANNER_HEALTH_LOG_MS) {
@@ -5644,7 +5879,33 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         /* health logging is best-effort */
       }
     }
-  }, 10_000);
+  };
+  scannerIntervalHandle = setInterval(runScannerCycle, 10_000);
+  setInterval(() => {
+    const now = Date.now();
+    const usage = process.memoryUsage();
+    logScannerInfra("MEMORY_HEARTBEAT", {
+      heapUsedMb: Math.round((usage.heapUsed / 1024 / 1024) * 100) / 100,
+      rssMb: Math.round((usage.rss / 1024 / 1024) * 100) / 100,
+      scannerDurationMs: scannerLastTickCompleteAt - scannerLastTickStartAt,
+      activeTimers: countActiveHandlesSafe(),
+      activeListeners: process.listenerCount("uncaughtException") + process.listenerCount("unhandledRejection"),
+    });
+    const stalledForMs = now - Math.max(scannerLastTickStartAt, scannerLastTickCompleteAt);
+    if (stalledForMs > 60_000) {
+      logScannerInfra("FEED_STALL_DETECTED", {
+        stalledForMs,
+        scannerTickRunning,
+        lastTickStartAt: scannerLastTickStartAt > 0 ? new Date(scannerLastTickStartAt).toISOString() : null,
+        lastTickCompleteAt: new Date(scannerLastTickCompleteAt).toISOString(),
+      });
+      if (scannerIntervalHandle) {
+        clearInterval(scannerIntervalHandle);
+      }
+      scannerTickRunning = false;
+      scannerIntervalHandle = setInterval(runScannerCycle, 10_000);
+    }
+  }, 60_000);
 
   async function fetchSchwabOptionSnapshotRow(optionContract: string): Promise<any | null> {
     const q = await fetchSchwabOptionQuoteAnyUser(optionContract);
@@ -7255,7 +7516,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       try {
         const tokens = await getValidSchwabTokensForUser(c.userId, c.appKind);
         const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
-        let resp = await fetch(url, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
+        let resp = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
         if (resp.status === 401) {
           const body = await resp.text().catch(() => "");
           const isInvalidToken = /invalid_token/i.test(body);
@@ -7268,7 +7529,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
           await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
           await sleep(150);
-          resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+          resp = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
           if (resp.status === 401) {
             console.error(`❌ Schwab auth retry failed twice [user=${c.userId} app=${c.appKind}] — skipping candidate`);
             // "trigger alert" = emit a loud log line; external alerting can hook into logs.
