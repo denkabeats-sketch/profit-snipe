@@ -2921,6 +2921,7 @@ let lastScannerDiagLogAt = 0;
 let scannerRankDiagEtDate = "";
 let lastScannerHealthLogAt = 0;
 const SCANNER_HEALTH_LOG_MS = 120_000;
+let putPathDiagnosticsCyclesRemaining = 1;
 // Throttle for the MEMORY_PRESSURE warning emitted from /api/scanner/health.
 // Without throttling, a sustained pressure event would flood logs (the panel
 // polls every 10s).
@@ -3261,8 +3262,13 @@ async function generateQualifiedTrade() {
     premium: 0,
     momentum: 0,
   };
+  const putDiagThisCycle = putPathDiagnosticsCyclesRemaining > 0;
+  if (putDiagThisCycle) {
+    console.warn("PUT_DIAGNOSTICS_CYCLE_START", { at: new Date().toISOString() });
+  }
 
   for (const symbol of symbolScanOrder) {
+    console.warn("SYMBOL_SCAN_START", { symbol });
     console.warn("PROCESSING_SYMBOL", symbol);
     console.warn("SCAN_PASS", symbol);
     try {
@@ -3272,12 +3278,13 @@ async function generateQualifiedTrade() {
     const orbLow  = lockedOrbLow[symbol]!;
 
     // Per-symbol cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
-    if (false && symbolsInCooldown.has(symbol)) {
+    if (symbolsInCooldown.has(symbol)) {
       blocked.cooldown++;
       const lastTs = cooldownLastEmitBySymbol.get(symbol);
       if (lastTs !== undefined) {
         const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - (lastTs ?? now))) / 60_000));
         logSymbolCooldownSkip(symbol, remainMin, "scanner");
+        console.warn("SYMBOL_SKIPPED_COOLDOWN", { symbol, remainingMinutes: remainMin });
       }
       continue;
     }
@@ -3321,6 +3328,9 @@ async function generateQualifiedTrade() {
       );
     } else if (putBreakout && !callBreakout) {
       isCall = false;
+      if (putDiagThisCycle) {
+        console.warn("PUT_SCAN_TRIGGER", { symbol, close5m, low5m, putLevel });
+      }
       breakPct = Math.max(
         (orbLow - close5m) / orbLow,
         (orbLow - low5m) / orbLow,
@@ -3382,6 +3392,10 @@ async function generateQualifiedTrade() {
       contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
       scannerSuccessfulChainFetches += 1;
       logScannerInfra("SUCCESSFUL_CHAIN_FETCHES", { total: scannerSuccessfulChainFetches, symbol });
+      if (!isCall && putDiagThisCycle) {
+        console.warn("PUT_CHAIN_FETCHED", { symbol, contractCount: contracts.length });
+        console.warn("PUT_CONTRACTS_PARSED", { symbol, parsed: contracts.length });
+      }
     } catch (e) {
       scannerFailedChainFetches += 1;
       logScannerInfra("FAILED_CHAIN_FETCHES", {
@@ -3470,6 +3484,13 @@ async function generateQualifiedTrade() {
     });
 
     if (qualifying.length === 0) {
+      if (!isCall && putDiagThisCycle) {
+        console.warn("PUT_FILTER_FAIL_REASON", {
+          symbol,
+          contracts: contracts.length,
+          blockedSnapshot: { ...blocked },
+        });
+      }
       console.warn("FILTER_FAIL", {
         symbol,
         gamma: rawCandidate?.gamma ?? null,
@@ -3547,6 +3568,16 @@ async function generateQualifiedTrade() {
         const liqB = Math.min(b.c.volume, b.c.openInterest);
         return liqB - liqA;
       })[0].c;
+    if (!isCall && putDiagThisCycle) {
+      console.warn("PUT_CANDIDATE_CREATED", {
+        symbol,
+        selectedContract: selectedBest.ticker,
+        premium: selectedBest.premium,
+        gamma: selectedBest.gamma,
+        volume: selectedBest.volume,
+        openInterest: selectedBest.openInterest,
+      });
+    }
     const finalHits = LIVE_ALERT_FILTER_HITS_REQUIRED;
 
     const originalCandidate = [...contracts]
@@ -3605,6 +3636,8 @@ async function generateQualifiedTrade() {
         error: err instanceof Error ? err.message : String(err),
       });
       continue;
+    } finally {
+      console.warn("SYMBOL_SCAN_COMPLETE", { symbol });
     }
   }
 
@@ -5600,6 +5633,10 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       }
 
       const trade = await generateQualifiedTrade();
+      if (putPathDiagnosticsCyclesRemaining > 0) {
+        putPathDiagnosticsCyclesRemaining = Math.max(0, putPathDiagnosticsCyclesRemaining - 1);
+        console.warn("PUT_DIAGNOSTICS_CYCLE_COMPLETE", { at: new Date().toISOString() });
+      }
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
 
       if (trade) {
@@ -5694,6 +5731,10 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
         const duplicateGateImmediate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
         if (duplicateGateImmediate.blocked) {
+          console.warn("SYMBOL_SKIPPED_DUPLICATE", {
+            symbol: String(trade.symbol ?? "").toUpperCase(),
+            reason: duplicateGateImmediate.reason ?? "duplicate",
+          });
           duplicateAlertsBlockedCount += 1;
           scannerDiagnostics.rank.lastBlockReason = duplicateGateImmediate.reason ?? "duplicate";
           bumpRankBlockReason(duplicateGateImmediate.reason ?? "duplicate");
@@ -5807,6 +5848,10 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       const duplicateGateBuffered = await evaluateDuplicateAlertGate(selected.trade as any, selected.score, nowMs);
       if (duplicateGateBuffered.blocked) {
+        console.warn("SYMBOL_SKIPPED_DUPLICATE", {
+          symbol: String(selected.trade.symbol ?? "").toUpperCase(),
+          reason: duplicateGateBuffered.reason ?? "duplicate",
+        });
         duplicateAlertsBlockedCount += 1;
         scannerDiagnostics.rank.lastBlockReason = duplicateGateBuffered.reason ?? "duplicate";
         bumpRankBlockReason(duplicateGateBuffered.reason ?? "duplicate");
