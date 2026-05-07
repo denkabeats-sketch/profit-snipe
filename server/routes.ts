@@ -1407,12 +1407,19 @@ const DIRECTION_LOCK_MS = 15 * 60 * 1000;
 
 async function evaluateDuplicateAlertGate(trade: any, _score: number, atMs: number): Promise<{ blocked: boolean; reason?: string }> {
   const symbol = String(trade.symbol ?? "").toUpperCase();
+  const direction = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+  const cooldownKey = `${symbol}_${direction}`;
   const symbolCutoff = new Date(atMs - ALERT_COOLDOWN_MS);
 
   const recentSymbol = await db
     .select({ timestamp: optionTrades.timestamp })
     .from(optionTrades)
-    .where(and(eq(optionTrades.symbol, symbol), gt(optionTrades.timestamp, symbolCutoff), optionTradeIsVisible()))
+    .where(and(
+      eq(optionTrades.symbol, symbol),
+      eq(optionTrades.optionType, direction),
+      gt(optionTrades.timestamp, symbolCutoff),
+      optionTradeIsVisible(),
+    ))
     .orderBy(desc(optionTrades.timestamp))
     .limit(1);
 
@@ -1420,7 +1427,7 @@ async function evaluateDuplicateAlertGate(trade: any, _score: number, atMs: numb
     const lastTs = new Date(recentSymbol[0]!.timestamp as Date).getTime();
     const elapsed = atMs - lastTs;
     const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - elapsed) / 60_000));
-    logSymbolCooldownSkip(symbol, remainMin, "duplicate_gate");
+    logSymbolCooldownSkip(cooldownKey, remainMin, "duplicate_gate");
     return { blocked: true, reason: "symbol_cooldown" };
   }
 
@@ -5455,18 +5462,20 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
   ) {
     const symbol = String(trade?.symbol ?? "").toUpperCase();
     if (!symbol) return;
+    const optionDirection = String(trade?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    const cooldownKey = `${symbol}_${optionDirection}`;
     const nowMs = Date.now();
-    const cooldownUntilMs = sameSymbolAlertCooldownUntilMs.get(symbol) ?? 0;
+    const cooldownUntilMs = sameSymbolAlertCooldownUntilMs.get(cooldownKey) ?? 0;
     if (cooldownUntilMs > nowMs) {
       const remainingMinutes = Math.max(1, Math.ceil((cooldownUntilMs - nowMs) / 60_000));
-      console.warn("COOLDOWN_BLOCKED", { symbol, remainingMinutes });
+      console.warn("COOLDOWN_BLOCKED", { symbol, direction: optionDirection, cooldownKey, remainingMinutes });
       scannerDiagnostics.rank.lastBlockReason = "same_symbol_cooldown";
       bumpRankBlockReason("same_symbol_cooldown");
       scannerDiagnostics.lastOutcome = "rank_blocked";
       scannerDiagnostics.rank.blockedByRank += 1;
       return;
     }
-    console.warn("COOLDOWN_ALLOWED", symbol);
+    console.warn("COOLDOWN_ALLOWED", { symbol, direction: optionDirection, cooldownKey });
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
       console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
@@ -5511,9 +5520,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       return;
     }
     const nextCooldownUntil = Date.now() + SAME_SYMBOL_ALERT_COOLDOWN_MS;
-    sameSymbolAlertCooldownUntilMs.set(symbol, nextCooldownUntil);
+    sameSymbolAlertCooldownUntilMs.set(cooldownKey, nextCooldownUntil);
     console.warn("COOLDOWN_SET", {
       symbol,
+      direction: optionDirection,
+      cooldownKey,
       cooldownUntil: new Date(nextCooldownUntil).toISOString(),
     });
 
@@ -5696,10 +5707,16 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       if (rankDisabled) {
         if (!trade) return;
         const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
+        const direction = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
         const recentSameSymbol = await db
           .select({ timestamp: optionTrades.timestamp })
           .from(optionTrades)
-          .where(and(eq(optionTrades.symbol, trade.symbol), gt(optionTrades.timestamp, cutoff), optionTradeIsVisible()))
+          .where(and(
+            eq(optionTrades.symbol, trade.symbol),
+            eq(optionTrades.optionType, direction),
+            gt(optionTrades.timestamp, cutoff),
+            optionTradeIsVisible(),
+          ))
           .orderBy(desc(optionTrades.timestamp))
           .limit(1);
         if (recentSameSymbol.length > 0) {
@@ -5719,6 +5736,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           alertsSentToday: tctx.sentToday,
         });
         if (sideways.blocked) {
+          console.warn("GLOBAL_SUPPRESSION_CHECK", {
+            incomingTicker: trade.symbol,
+            blockedBy: "sideways_filter",
+            suppressionReason: `sideways_filter:${sideways.reason}`,
+          });
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5753,6 +5775,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         scannerDiagnostics.rank.bufferMaxCapacity = null;
 
         if (!ev.ok) {
+          console.warn("GLOBAL_SUPPRESSION_CHECK", {
+            incomingTicker: trade.symbol,
+            blockedBy: "rank_capital_gate",
+            suppressionReason: ev.reason,
+          });
           scannerDiagnostics.rank.lastBlockReason = ev.reason;
           bumpRankBlockReason(ev.reason);
           scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
@@ -5772,6 +5799,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
         const duplicateGateImmediate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
         if (duplicateGateImmediate.blocked) {
+          console.warn("GLOBAL_SUPPRESSION_CHECK", {
+            incomingTicker: trade.symbol,
+            blockedBy: String(trade.symbol ?? "").toUpperCase(),
+            suppressionReason: duplicateGateImmediate.reason ?? "duplicate",
+          });
           console.warn("SYMBOL_SKIPPED_DUPLICATE", {
             symbol: String(trade.symbol ?? "").toUpperCase(),
             reason: duplicateGateImmediate.reason ?? "duplicate",
@@ -5823,6 +5855,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
           alertsSentToday: tctx.sentToday,
         });
         if (sideways.blocked) {
+          console.warn("GLOBAL_SUPPRESSION_CHECK", {
+            incomingTicker: trade.symbol,
+            blockedBy: "sideways_filter",
+            suppressionReason: `sideways_filter:${sideways.reason}`,
+          });
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5837,6 +5874,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         } else {
           const enqueueOutcome = enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
           if (enqueueOutcome === "rejected_low_score") {
+            console.warn("GLOBAL_SUPPRESSION_CHECK", {
+              incomingTicker: trade.symbol,
+              blockedBy: "buffer_prune",
+              suppressionReason: "low_score_buffer_prune",
+            });
             // B-band signal rejected at the buffer door; record so the diagnostics panel
             // attributes it correctly and we don't log a noisy emit-attempt downstream.
             bumpRankBlockReason("low_score_buffer_prune");
@@ -5870,6 +5912,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
         alertsSentToday: tctx.sentToday,
       });
       if (sidewaysSelected.blocked) {
+        console.warn("GLOBAL_SUPPRESSION_CHECK", {
+          incomingTicker: selected.trade.symbol,
+          blockedBy: "sideways_filter",
+          suppressionReason: `sideways_filter:${sidewaysSelected.reason}`,
+        });
         logAlertControlDecision({
           symbol: selected.trade.symbol,
           score: selected.score,
@@ -5889,6 +5936,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       const duplicateGateBuffered = await evaluateDuplicateAlertGate(selected.trade as any, selected.score, nowMs);
       if (duplicateGateBuffered.blocked) {
+        console.warn("GLOBAL_SUPPRESSION_CHECK", {
+          incomingTicker: selected.trade.symbol,
+          blockedBy: String(selected.trade.symbol ?? "").toUpperCase(),
+          suppressionReason: duplicateGateBuffered.reason ?? "duplicate",
+        });
         console.warn("SYMBOL_SKIPPED_DUPLICATE", {
           symbol: String(selected.trade.symbol ?? "").toUpperCase(),
           reason: duplicateGateBuffered.reason ?? "duplicate",
@@ -5903,6 +5955,11 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
 
       const reservation = await reserveDailyCapitalForEmit(db, etNow, selected.capital.cost);
       if (!reservation.ok) {
+        console.warn("GLOBAL_SUPPRESSION_CHECK", {
+          incomingTicker: selected.trade.symbol,
+          blockedBy: "trade_cost_cap",
+          suppressionReason: "capital_limit",
+        });
         logAlertControlDecision({
           symbol: selected.trade.symbol,
           score: selected.score,

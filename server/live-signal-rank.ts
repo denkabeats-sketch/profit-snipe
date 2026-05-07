@@ -1507,6 +1507,14 @@ export type SelectedBufferedSignal = {
   capital: { used: number; cost: number; remaining: number };
 };
 
+function suppressionDirectionKey(optionType: string): "CALL" | "PUT" {
+  return String(optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+}
+
+function suppressionBufferKey(symbol: string, optionType: string): string {
+  return `${String(symbol ?? "").toUpperCase()}_${suppressionDirectionKey(optionType)}`;
+}
+
 export async function selectBestBufferedSignal(
   db: Db,
   etToday: string,
@@ -1528,13 +1536,13 @@ export async function selectBestBufferedSignal(
     }
   }
 
-  // Dedupe per symbol: keep highest score, but on ties prefer the OLDEST queuedAt so
-  // a symbol that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
+  // Dedupe per symbol+direction: keep highest score, but on ties prefer the OLDEST queuedAt so
+  // a key that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
   // Previously this preferred the newer entry, which reset maturity and caused the
   // matured set to stay empty under steady-state qualification (no alerts ever emitted).
   const bySymbol = new Map<string, BufferedLiveTrade>();
   for (const b of liveSignalBuffer) {
-    const sym = b.trade.symbol;
+    const sym = suppressionBufferKey(b.trade.symbol, b.trade.optionType);
     const prev = bySymbol.get(sym);
     if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt < prev.queuedAt)) {
       bySymbol.set(sym, b);
@@ -1574,13 +1582,24 @@ export async function selectBestBufferedSignal(
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
   for (const c of candidates) {
+    const direction = suppressionDirectionKey(c.trade.optionType);
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
-      .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff), optionTradeIsVisible()))
+      .where(and(
+        eq(optionTrades.symbol, c.trade.symbol),
+        eq(optionTrades.optionType, direction),
+        gt(optionTrades.timestamp, cooldownCutoff),
+        optionTradeIsVisible(),
+      ))
       .limit(1);
 
     if (recent.length > 0) {
+      console.warn("GLOBAL_SUPPRESSION_CHECK", {
+        incomingTicker: c.trade.symbol,
+        blockedBy: `${String(c.trade.symbol).toUpperCase()}_${direction}`,
+        suppressionReason: "cooldown_symbol",
+      });
       logAlertControlDecision({
         symbol: c.trade.symbol,
         score: c.score,
@@ -1603,10 +1622,19 @@ export async function selectBestBufferedSignal(
       nowMs,
       ctx,
     );
-    if (!ev.ok) continue;
+    if (!ev.ok) {
+      console.warn("GLOBAL_SUPPRESSION_CHECK", {
+        incomingTicker: c.trade.symbol,
+        blockedBy: "rank_capital_gate",
+        suppressionReason: ev.reason,
+      });
+      continue;
+    }
 
+    const selectedKey = suppressionBufferKey(c.trade.symbol, c.trade.optionType);
     for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-      if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
+      const cur = liveSignalBuffer[i]!;
+      if (suppressionBufferKey(cur.trade.symbol, cur.trade.optionType) === selectedKey) {
         liveSignalBuffer.splice(i, 1);
       }
     }
