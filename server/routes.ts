@@ -2922,6 +2922,7 @@ let scannerRankDiagEtDate = "";
 let lastScannerHealthLogAt = 0;
 const SCANNER_HEALTH_LOG_MS = 120_000;
 let putPathDiagnosticsCyclesRemaining = 1;
+let scannerIterationDiagnosticsCyclesRemaining = 1;
 // Throttle for the MEMORY_PRESSURE warning emitted from /api/scanner/health.
 // Without throttling, a sustained pressure event would flood logs (the panel
 // polls every 10s).
@@ -3262,12 +3263,21 @@ async function generateQualifiedTrade() {
     premium: 0,
     momentum: 0,
   };
+  let callCandidatesThisCycle = 0;
+  let putCandidatesThisCycle = 0;
   const putDiagThisCycle = putPathDiagnosticsCyclesRemaining > 0;
+  const iterationDiagThisCycle = scannerIterationDiagnosticsCyclesRemaining > 0;
   if (putDiagThisCycle) {
     console.warn("PUT_DIAGNOSTICS_CYCLE_START", { at: new Date().toISOString() });
   }
+  if (iterationDiagThisCycle) {
+    console.warn("SCANNER_SYMBOL_TOTAL", { total: symbolScanOrder.length });
+  }
 
   for (const symbol of symbolScanOrder) {
+    if (iterationDiagThisCycle) {
+      console.warn("SCANNER_SYMBOL_BEGIN", symbol);
+    }
     console.warn("SYMBOL_SCAN_START", { symbol });
     console.warn("PROCESSING_SYMBOL", symbol);
     console.warn("SCAN_PASS", symbol);
@@ -3310,6 +3320,19 @@ async function generateQualifiedTrade() {
     const close5m = lastClosedBar.close;
     const high5m = lastClosedBar.high;
     const low5m = lastClosedBar.low;
+    if (iterationDiagThisCycle) {
+      const hasOpeningRange = Number.isFinite(orbHigh) && Number.isFinite(orbLow) && orbHigh > orbLow;
+      const aboveOrb = hasOpeningRange && (close5m > orbHigh || high5m > orbHigh);
+      const belowOrb = hasOpeningRange && (close5m < orbLow || low5m < orbLow);
+      const insideRange = hasOpeningRange && !aboveOrb && !belowOrb;
+      console.warn("ORB_STATUS", {
+        ticker: symbol,
+        hasOpeningRange,
+        aboveOrb,
+        belowOrb,
+        insideRange,
+      });
+    }
 
     let isCall: boolean;
     let breakPct: number;
@@ -3383,6 +3406,8 @@ async function generateQualifiedTrade() {
     if (close5m < minStock) { blocked.minStock++; continue; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+    if (optionType === "CALL") callCandidatesThisCycle++;
+    else putCandidatesThisCycle++;
 
     // ── LIVE OPTION FLOW: Schwab option chains (includeQuotes=true) ──
     const { expGte, expLte } = getSnapshotExpirationRange();
@@ -3392,6 +3417,7 @@ async function generateQualifiedTrade() {
       contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
       scannerSuccessfulChainFetches += 1;
       logScannerInfra("SUCCESSFUL_CHAIN_FETCHES", { total: scannerSuccessfulChainFetches, symbol });
+      if (iterationDiagThisCycle) console.warn("CHAIN_FETCH_SUCCESS", symbol);
       if (!isCall && putDiagThisCycle) {
         console.warn("PUT_CHAIN_FETCHED", { symbol, contractCount: contracts.length });
         console.warn("PUT_CONTRACTS_PARSED", { symbol, parsed: contracts.length });
@@ -3403,6 +3429,7 @@ async function generateQualifiedTrade() {
         symbol,
         error: e instanceof Error ? e.message : String(e),
       });
+      if (iterationDiagThisCycle) console.warn("CHAIN_FETCH_FAILED", symbol);
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       blocked.noContracts++;
       continue;
@@ -3613,6 +3640,11 @@ async function generateQualifiedTrade() {
       symbol,
       contractsForSymbol: contracts.length,
     });
+    if (iterationDiagThisCycle) {
+      console.warn("CALL_CANDIDATES", callCandidatesThisCycle);
+      console.warn("PUT_CANDIDATES", putCandidatesThisCycle);
+      scannerIterationDiagnosticsCyclesRemaining = Math.max(0, scannerIterationDiagnosticsCyclesRemaining - 1);
+    }
 
     return {
       symbol,
@@ -3638,6 +3670,9 @@ async function generateQualifiedTrade() {
       continue;
     } finally {
       console.warn("SYMBOL_SCAN_COMPLETE", { symbol });
+      if (iterationDiagThisCycle) {
+        console.warn("SCANNER_SYMBOL_END", symbol);
+      }
     }
   }
 
@@ -3647,6 +3682,11 @@ async function generateQualifiedTrade() {
   }
   scannerDiagnostics.lastOutcome = "blocked";
   scannerDiagnostics.blocked = { ...blocked };
+  if (iterationDiagThisCycle) {
+    console.warn("CALL_CANDIDATES", callCandidatesThisCycle);
+    console.warn("PUT_CANDIDATES", putCandidatesThisCycle);
+    scannerIterationDiagnosticsCyclesRemaining = Math.max(0, scannerIterationDiagnosticsCyclesRemaining - 1);
+  }
   logScannerInfra("CANDIDATE_GENERATION_COUNTS", {
     symbolsWithCandidates: candidatesThisTick.length,
     blocked,
@@ -5426,6 +5466,7 @@ function pickCheaperContractForFallback(qualifying: OptionChainContract[], S: nu
       scannerDiagnostics.rank.blockedByRank += 1;
       return;
     }
+    console.warn("COOLDOWN_ALLOWED", symbol);
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
       console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
