@@ -5377,6 +5377,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           const enqueueOutcome = enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
           if (enqueueOutcome === "rejected_low_score") {
             bumpRankBlockReason("low_score_buffer_prune");
+          } else if (enqueueOutcome === "rejected_buffer_key_cap") {
+            bumpRankBlockReason("buffer_key_cap");
           }
         }
       }
