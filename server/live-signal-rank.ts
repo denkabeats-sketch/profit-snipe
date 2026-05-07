@@ -1430,7 +1430,7 @@ export function recordHourlyRankEmit(nowMs: number): void {
  * buffer wastes capacity that A/A+ candidates need. Drop them at enqueue and
  * return the action so the caller can record the block reason.
  */
-export type EnqueueOutcome = "queued" | "rejected_low_score" | "rejected_buffer_key_cap";
+export type EnqueueOutcome = "queued" | "rejected_low_score";
 
 export function enqueueLiveSignalBuffer(
   trade: LiveAlertInsertSnapshot,
@@ -1440,38 +1440,6 @@ export function enqueueLiveSignalBuffer(
 ): EnqueueOutcome {
   if (label !== "A+" && label !== "A") {
     return "rejected_low_score";
-  }
-  const incomingKey = suppressionBufferKey(trade.symbol, trade.optionType);
-  const sameKeyEntries = liveSignalBuffer.filter(
-    (e) => suppressionBufferKey(e.trade.symbol, e.trade.optionType) === incomingKey,
-  );
-  if (sameKeyEntries.length >= 2) {
-    let replaceIdx = -1;
-    for (let i = 0; i < liveSignalBuffer.length; i++) {
-      const cur = liveSignalBuffer[i]!;
-      if (suppressionBufferKey(cur.trade.symbol, cur.trade.optionType) !== incomingKey) continue;
-      if (
-        replaceIdx === -1 ||
-        cur.score < liveSignalBuffer[replaceIdx]!.score ||
-        (cur.score === liveSignalBuffer[replaceIdx]!.score && cur.queuedAt < liveSignalBuffer[replaceIdx]!.queuedAt)
-      ) {
-        replaceIdx = i;
-      }
-    }
-    if (replaceIdx >= 0) {
-      const existing = liveSignalBuffer[replaceIdx]!;
-      const incomingBetter =
-        score > existing.score || (score === existing.score && queuedAt > existing.queuedAt);
-      if (!incomingBetter) {
-        console.warn("GLOBAL_SUPPRESSION_CHECK", {
-          incomingTicker: trade.symbol,
-          blockedBy: incomingKey,
-          suppressionReason: "buffer_key_cap",
-        });
-        return "rejected_buffer_key_cap";
-      }
-      liveSignalBuffer.splice(replaceIdx, 1);
-    }
   }
   const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
   liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
@@ -1539,14 +1507,6 @@ export type SelectedBufferedSignal = {
   capital: { used: number; cost: number; remaining: number };
 };
 
-function suppressionDirectionKey(optionType: string): "CALL" | "PUT" {
-  return String(optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-}
-
-function suppressionBufferKey(symbol: string, optionType: string): string {
-  return `${String(symbol ?? "").toUpperCase()}_${suppressionDirectionKey(optionType)}`;
-}
-
 export async function selectBestBufferedSignal(
   db: Db,
   etToday: string,
@@ -1568,13 +1528,13 @@ export async function selectBestBufferedSignal(
     }
   }
 
-  // Dedupe per symbol+direction: keep highest score, but on ties prefer the OLDEST queuedAt so
-  // a key that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
+  // Dedupe per symbol: keep highest score, but on ties prefer the OLDEST queuedAt so
+  // a symbol that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
   // Previously this preferred the newer entry, which reset maturity and caused the
   // matured set to stay empty under steady-state qualification (no alerts ever emitted).
   const bySymbol = new Map<string, BufferedLiveTrade>();
   for (const b of liveSignalBuffer) {
-    const sym = suppressionBufferKey(b.trade.symbol, b.trade.optionType);
+    const sym = b.trade.symbol;
     const prev = bySymbol.get(sym);
     if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt < prev.queuedAt)) {
       bySymbol.set(sym, b);
@@ -1614,7 +1574,7 @@ export async function selectBestBufferedSignal(
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
   for (const c of candidates) {
-    const direction = suppressionDirectionKey(c.trade.optionType);
+    const direction = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
@@ -1627,11 +1587,6 @@ export async function selectBestBufferedSignal(
       .limit(1);
 
     if (recent.length > 0) {
-      console.warn("GLOBAL_SUPPRESSION_CHECK", {
-        incomingTicker: c.trade.symbol,
-        blockedBy: `${String(c.trade.symbol).toUpperCase()}_${direction}`,
-        suppressionReason: "cooldown_symbol",
-      });
       logAlertControlDecision({
         symbol: c.trade.symbol,
         score: c.score,
@@ -1654,19 +1609,10 @@ export async function selectBestBufferedSignal(
       nowMs,
       ctx,
     );
-    if (!ev.ok) {
-      console.warn("GLOBAL_SUPPRESSION_CHECK", {
-        incomingTicker: c.trade.symbol,
-        blockedBy: "rank_capital_gate",
-        suppressionReason: ev.reason,
-      });
-      continue;
-    }
+    if (!ev.ok) continue;
 
-    const selectedKey = suppressionBufferKey(c.trade.symbol, c.trade.optionType);
     for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-      const cur = liveSignalBuffer[i]!;
-      if (suppressionBufferKey(cur.trade.symbol, cur.trade.optionType) === selectedKey) {
+      if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
         liveSignalBuffer.splice(i, 1);
       }
     }

@@ -12,7 +12,6 @@ export const MAX_OPTION_CHAIN_ITEMS = 3; // Keep only top 3 candidates
 // In-memory bounded arrays
 const boundedArrays = new Map<string, any[]>();
 const cleanupTimestamps = new Map<string, number>();
-let memoryManagerInterval: NodeJS.Timeout | null = null;
 
 /**
  * Create or get a bounded array that automatically limits size
@@ -108,11 +107,8 @@ export function logMemoryStats(): void {
  * Initialize memory manager with cleanup interval
  */
 export function initMemoryManager(): void {
-  if (memoryManagerInterval) {
-    return;
-  }
   // Start cleanup interval
-  memoryManagerInterval = setInterval(() => {
+  setInterval(() => {
     cleanupStaleData();
     logMemoryStats();
     
