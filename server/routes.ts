@@ -5418,11 +5418,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               `BUFFER_INSERT symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
             );
           }
-          if (enqueueOutcome === "rejected_low_score") {
-            bumpRankBlockReason("low_score_buffer_prune");
-          } else if (enqueueOutcome === "rejected_buffer_key_cap") {
-            bumpRankBlockReason("buffer_key_cap");
-          }
         }
       }
 

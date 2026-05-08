@@ -1431,16 +1431,7 @@ export function recordHourlyRankEmit(nowMs: number): void {
  * buffer wastes capacity that A/A+ candidates need. Drop them at enqueue and
  * return the action so the caller can record the block reason.
  */
-export type EnqueueOutcome = "queued" | "rejected_low_score" | "rejected_buffer_key_cap";
-
-/** Cap buffered rows per ticker+direction so one name cannot crowd out the rest (not a score/rank rule). */
-const MAX_BUFFER_ROWS_PER_SYMBOL_DIRECTION = 1;
-
-function bufferTickerDirectionKey(trade: { symbol?: string; optionType?: string | null }): string {
-  const sym = String(trade.symbol ?? "").toUpperCase();
-  const dir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-  return `${sym}_${dir}`;
-}
+export type EnqueueOutcome = "queued";
 
 export function enqueueLiveSignalBuffer(
   trade: LiveAlertInsertSnapshot,
@@ -1448,33 +1439,9 @@ export function enqueueLiveSignalBuffer(
   label: RankLabel,
   queuedAt: number,
 ): EnqueueOutcome {
-  if (label !== "A+" && label !== "A") {
-    return "rejected_low_score";
-  }
-  const monopolyKey = bufferTickerDirectionKey(trade);
-  const sameKeyIdx: number[] = [];
-  for (let i = 0; i < liveSignalBuffer.length; i++) {
-    if (bufferTickerDirectionKey(liveSignalBuffer[i]!.trade) === monopolyKey) {
-      sameKeyIdx.push(i);
-    }
-  }
-  if (sameKeyIdx.length >= MAX_BUFFER_ROWS_PER_SYMBOL_DIRECTION) {
-    let worstIdx = sameKeyIdx[0]!;
-    for (const j of sameKeyIdx) {
-      const cur = liveSignalBuffer[j]!;
-      const w = liveSignalBuffer[worstIdx]!;
-      if (cur.score < w.score || (cur.score === w.score && cur.queuedAt < w.queuedAt)) {
-        worstIdx = j;
-      }
-    }
-    const worst = liveSignalBuffer[worstIdx]!;
-    const incomingBetter =
-      score > worst.score || (score === worst.score && queuedAt > worst.queuedAt);
-    if (!incomingBetter) {
-      return "rejected_buffer_key_cap";
-    }
-    liveSignalBuffer.splice(worstIdx, 1);
-  }
+  // Stable behavior: queue every qualified candidate and defer strict filtering
+  // to final selection/emit gates. This keeps the buffer populated and prevents
+  // enqueue-time starvation when score mix is broad intraday.
   const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
   liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
   // Capacity-bound prune: when over capacity, evict the lowest-score / oldest entry first
