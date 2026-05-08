@@ -780,6 +780,11 @@ const liveSignalBuffer: BufferedLiveTrade[] = [];
 const hourlyRankEmitAt: number[] = [];
 const FINAL_EMIT_WINDOW_SIZE = 6;
 
+/** Set `FINAL_EMIT_DIVERSITY_TRACE=1` for one session to log emit-pool construction (remove after validation). */
+const FINAL_EMIT_DIVERSITY_TRACE =
+  process.env.FINAL_EMIT_DIVERSITY_TRACE === "1" ||
+  process.env.FINAL_EMIT_DIVERSITY_TRACE === "true";
+
 /** Default 6/hr so a ~6.5h session can reach the 15–25/day band without starving the feed. */
 const MAX_PER_HOUR = Math.max(1, Math.min(12, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "6", 10) || 6));
 
@@ -1477,20 +1482,45 @@ export function enqueueLiveSignalBuffer(
   }
   const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
   liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
-  // Capacity-bound prune: when over capacity, evict the lowest-score / oldest entry first
-  // so a fresh higher-score signal never gets dropped in favor of an old A.
+  // Capacity-bound prune: prefer evicting the weaker leg when the same underlying already has
+  // CALL + PUT in the buffer (symbol+direction occupancy), so a lone AMD row is not replaced
+  // by a slightly higher mega-cap score before emit selection runs.
   if (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
-    let worstIdx = 0;
-    for (let i = 1; i < liveSignalBuffer.length; i++) {
-      const cur = liveSignalBuffer[i]!;
-      const worst = liveSignalBuffer[worstIdx]!;
-      if (cur.score < worst.score || (cur.score === worst.score && cur.queuedAt < worst.queuedAt)) {
-        worstIdx = i;
-      }
-    }
-    liveSignalBuffer.splice(worstIdx, 1);
+    liveSignalBuffer.splice(findBufferCapacityEvictionIndex(), 1);
   }
   return "queued";
+}
+
+/** Index of row to drop when buffer is over capacity (not a ranking/score rule change). */
+function findBufferCapacityEvictionIndex(): number {
+  const bySym = new Map<string, number[]>();
+  for (let i = 0; i < liveSignalBuffer.length; i++) {
+    const sym = String(liveSignalBuffer[i]!.trade.symbol ?? "").toUpperCase();
+    let arr = bySym.get(sym);
+    if (!arr) {
+      arr = [];
+      bySym.set(sym, arr);
+    }
+    arr.push(i);
+  }
+  for (const idxs of bySym.values()) {
+    if (idxs.length >= 2) {
+      let worst = idxs[0]!;
+      for (const j of idxs) {
+        const cur = liveSignalBuffer[j]!;
+        const w = liveSignalBuffer[worst]!;
+        if (cur.score < w.score || (cur.score === w.score && cur.queuedAt < w.queuedAt)) worst = j;
+      }
+      return worst;
+    }
+  }
+  let worstIdx = 0;
+  for (let i = 1; i < liveSignalBuffer.length; i++) {
+    const cur = liveSignalBuffer[i]!;
+    const worst = liveSignalBuffer[worstIdx]!;
+    if (cur.score < worst.score || (cur.score === worst.score && cur.queuedAt < worst.queuedAt)) worstIdx = i;
+  }
+  return worstIdx;
 }
 
 /** Memory + buffer + optional counters for ops dashboards (rate-limit logs externally if needed). */
@@ -1621,19 +1651,50 @@ export async function selectBestBufferedSignal(
   const rankedByScore = [...candidates].sort(
     (a, b) => b.score - a.score || b.queuedAt - a.queuedAt,
   );
-  const topWindow = rankedByScore.slice(0, FINAL_EMIT_WINDOW_SIZE);
 
-  const uniqueBySymbolDirection = new Map<string, BufferedLiveTrade>();
-  for (const c of topWindow) {
-    const sym = String(c.trade.symbol).toUpperCase();
-    const dir = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const key = `${sym}_${dir}`;
-    const prev = uniqueBySymbolDirection.get(key);
-    if (!prev || c.score > prev.score || (c.score === prev.score && c.queuedAt > prev.queuedAt)) {
-      uniqueBySymbolDirection.set(key, c);
+  // Suppression bug (fixed): `slice(0, FINAL_EMIT_WINDOW_SIZE)` on global score order could take
+  // six different symbol+direction rows that are still only mega-caps (e.g. NVDA_CALL, SPY_PUT,
+  // ...), so every other symbol never reached cooldown/capital checks. After ranking, build the
+  // emit pool by walking the full sorted list and taking at most one row per underlying symbol
+  // until the window is full — still pure score order, no weighting; enforces occupancy so one
+  // name cannot occupy every slot via CALL+PUT legs.
+  const emitPool: BufferedLiveTrade[] = [];
+  const poolSymbolUsed = new Set<string>();
+  for (const c of rankedByScore) {
+    const sym = String(c.trade.symbol ?? "").toUpperCase();
+    if (poolSymbolUsed.has(sym)) {
+      if (FINAL_EMIT_DIVERSITY_TRACE) {
+        const dir = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+        console.log(
+          `FINAL_EMIT_REJECT_REASON reason=symbol_already_in_emit_pool symbol=${sym} direction=${dir} score=${c.score}`,
+        );
+      }
+      continue;
     }
+    poolSymbolUsed.add(sym);
+    emitPool.push(c);
+    if (emitPool.length >= FINAL_EMIT_WINDOW_SIZE) break;
   }
-  const prioritized = [...uniqueBySymbolDirection.values()].sort((a, b) => {
+
+  if (FINAL_EMIT_DIVERSITY_TRACE) {
+    const occ: Record<string, number> = {};
+    for (const b of liveSignalBuffer) {
+      const s = String(b.trade.symbol ?? "").toUpperCase();
+      occ[s] = (occ[s] ?? 0) + 1;
+    }
+    console.log(`SYMBOL_OCCUPANCY ${JSON.stringify(occ)}`);
+    console.log(
+      `FINAL_EMIT_POOL ${JSON.stringify(
+        emitPool.map((x) => ({
+          symbol: String(x.trade.symbol ?? "").toUpperCase(),
+          direction: String(x.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL",
+          score: x.score,
+        })),
+      )}`,
+    );
+  }
+
+  const prioritized = [...emitPool].sort((a, b) => {
     const aSym = String(a.trade.symbol).toUpperCase();
     const bSym = String(b.trade.symbol).toUpperCase();
     const aDir = String(a.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
