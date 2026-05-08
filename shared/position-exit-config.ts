@@ -6,7 +6,8 @@
  *   POSITION_STOP_LOSS_PCT          default -50
  *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this
  *   POSITION_TRAIL_DRAWDOWN_PCT    default 5    — exit when current ≤ peak − this (percentage points)
- *   POSITION_FIXED_TAKE_PROFIT_PCT unset       — NO fixed “bank profit at X%” exit (removes legacy 15%)
+ *   POSITION_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — only while peak < trail arm: bank on retrace through this % (never arms if peak reached trail activate first)
+ *   POSITION_FIXED_TAKE_PROFIT_PCT unset       — optional extra fixed TP (rare); pre-trail bank is separate
  *   POSITION_MAX_HOLD_DAYS          default 13
  *   POSITION_DISABLE_TRAILING_EXIT  true/1     — only stop-loss / expiry / manual (no trail)
  */
@@ -15,6 +16,11 @@ export type ResolvedPositionExitConfig = {
   stopLossPct: number;
   trailActivatePct: number;
   trailDrawdownPct: number;
+  /**
+   * Bank profit at this % only before trailing arms (peak never reached `trailActivatePct`).
+   * Exit when peak has reached at least this level and current P&L retraces to this level (percentage points).
+   */
+  preTrailTakeProfitPct: number;
   /** If set, historical-style exit can lock gains when price retraces through this level (percent). */
   fixedTakeProfitPct: number | null;
   maxHoldDays: number;
@@ -41,6 +47,7 @@ export function resolvePositionExitConfig(
     stopLossPct: parseNum(env.POSITION_STOP_LOSS_PCT, -50),
     trailActivatePct: parseNum(env.POSITION_TRAIL_ACTIVATE_PCT, 25),
     trailDrawdownPct: parseNum(env.POSITION_TRAIL_DRAWDOWN_PCT, 5),
+    preTrailTakeProfitPct: parseNum(env.POSITION_PRE_TRAIL_TAKE_PROFIT_PCT, 20),
     fixedTakeProfitPct,
     maxHoldDays: Math.max(1, Math.floor(parseNum(env.POSITION_MAX_HOLD_DAYS, 13))),
     trailingDisabled:

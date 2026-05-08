@@ -1427,7 +1427,6 @@ let scannerRotationCursor = 0;
 const SCANNER_IGNORE_MARKET_REGIME =
   process.env.SCANNER_IGNORE_MARKET_REGIME === "1" ||
   process.env.SCANNER_IGNORE_MARKET_REGIME === "true";
-
 async function fetchVix(): Promise<number> {
   try {
     const res = await fetch(
@@ -3388,7 +3387,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
 // ---------------------------------------------------------------------------
 // Simulate intraday exit from 5-min bars using shared POSITION_* exit config.
-// Stop-loss, optional trailing (activate % / drawdown pp), no hidden fixed TP.
+// Stop-loss, pre-trail +20% bank (peak < trail arm), then trailing (activate % / drawdown pp).
 // ---------------------------------------------------------------------------
 function simulateIntradayExit(
   symbol: string,
@@ -3406,6 +3405,7 @@ function simulateIntradayExit(
   const HIGH_TRIGGER = cfg.trailActivatePct / 100;
   const TRAIL_PCT = cfg.trailDrawdownPct / 100;
   const STOP_LOSS_PCT = cfg.stopLossPct / 100;
+  const PRE_TRAIL_TP = cfg.preTrailTakeProfitPct / 100;
   const EPS = 1e-9;
 
   const subsequentTs = sortedTs.filter(t => t > entryBarTime);
@@ -3439,6 +3439,20 @@ function simulateIntradayExit(
           return { exitPremium: exitVal, pnlPct: exitPnl * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
         }
         continue;
+      }
+
+      if (
+        peakPnl + EPS < HIGH_TRIGGER &&
+        peakPnl + EPS >= PRE_TRAIL_TP &&
+        closePnl <= PRE_TRAIL_TP + EPS
+      ) {
+        const exitVal = entryPremium * (1 + PRE_TRAIL_TP);
+        return {
+          exitPremium: exitVal,
+          pnlPct: cfg.preTrailTakeProfitPct,
+          exitReason: "PROFIT_TARGET",
+          exitBarTime: t,
+        };
       }
 
       if (cfg.fixedTakeProfitPct != null) {
@@ -3990,6 +4004,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       stopLossPct: c.stopLossPct,
       trailActivatePct: c.trailActivatePct,
       trailDrawdownPct: c.trailDrawdownPct,
+      preTrailTakeProfitPct: c.preTrailTakeProfitPct,
       fixedTakeProfitPct: c.fixedTakeProfitPct,
       maxHoldDays: c.maxHoldDays,
       trailingDisabled: c.trailingDisabled,
@@ -5721,6 +5736,44 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             exitPremium: Number(currentPremium),
           });
           console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
+        } else if (
+          !inTrailingRegime &&
+          peak + EPS >= exitCfg.preTrailTakeProfitPct &&
+          peak + EPS < HIGH_TRIGGER &&
+          pnlPct <= exitCfg.preTrailTakeProfitPct + EPS
+        ) {
+          delete peakPnlByPosId[pos.id];
+          const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
+          const tgtPct = exitCfg.preTrailTakeProfitPct;
+          const bankPx =
+            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
+          const bankStr = bankPx.toFixed(2);
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: bankStr,
+            exitPrice: bankStr,
+            exitTime: now,
+            exitReason: "PROFIT_TARGET",
+            pnlPct: tgtPct.toFixed(2),
+            status: "CLOSED",
+          });
+          void fillExitOnSheet({
+            symbol: pos.symbol,
+            expiration: pos.expirationDate as string,
+            strike: pos.strikePrice as string,
+            entryPrice: pos.entryPrice as string,
+            entryTime: (pos.entryTime as any)?.toString() ?? "",
+            exitPrice: bankStr,
+            exitTime: now.toISOString(),
+            pnlPct: tgtPct.toFixed(2),
+            optionType: pos.optionType as string,
+            alertId: pos.alertId ?? null,
+          });
+          await recordPaperCloseFromPosition({
+            sourceAlertId: Number(pos.alertId ?? 0),
+            symbol: String(pos.symbol),
+            exitPremium: Number(bankPx),
+          });
+          console.log(`✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`);
         } else if (
           !inTrailingRegime &&
           exitCfg.fixedTakeProfitPct != null &&
