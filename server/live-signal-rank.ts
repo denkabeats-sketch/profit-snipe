@@ -1470,6 +1470,8 @@ export type SelectedBufferedSignal = {
   trade: LiveAlertInsertSnapshot;
   score: number;
   label: RankLabel;
+  /** When the buffered candidate was first queued (emit delay telemetry). */
+  queuedAt: number;
   capital: { used: number; cost: number; remaining: number };
 };
 
@@ -1567,6 +1569,7 @@ export async function selectBestBufferedSignal(
       trade: c.trade,
       score: c.score,
       label: c.label,
+      queuedAt: c.queuedAt,
       capital: {
         used: ev.dailyCapitalUsed,
         cost: ev.tradeCost,
