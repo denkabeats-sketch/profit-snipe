@@ -81,7 +81,7 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-const LIVE_ALERT_FILTER_HITS_REQUIRED = 5;
+const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let latestTradeCache: TimedCache<any | null> | null = null;
@@ -3319,23 +3319,27 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         premium: c.premium,
       }),
     }));
-    const fiveHits = withHits.filter((x) => x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED);
-    if (fiveHits.length === 0) {
+    const eligibleHits = withHits.filter((x) => x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED);
+    if (eligibleHits.length === 0) {
       blocked.finalGate++;
       signalsRejectedCount++;
       const bestHits = withHits.reduce((m, x) => Math.max(m, x.hits), 0);
-      console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_5_of_5 got_best=${bestHits}/5`);
+      console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_3_of_5 got_best=${bestHits}/5`);
       continue;
     }
-    // Too-strict fallback within 5/5-only model: use the cheapest liquid 5/5 contract.
-    const selectedBest = [...fiveHits]
+    // Restore stable contract choice: prioritize stronger setups, then ATM proximity.
+    const selected = [...eligibleHits]
       .sort((a, b) => {
-        if (a.c.premium !== b.c.premium) return a.c.premium - b.c.premium;
+        if (a.hits !== b.hits) return b.hits - a.hits;
+        const aDist = Math.abs(a.c.strikePrice - S);
+        const bDist = Math.abs(b.c.strikePrice - S);
+        if (aDist !== bDist) return aDist - bDist;
         const liqA = Math.min(a.c.volume, a.c.openInterest);
         const liqB = Math.min(b.c.volume, b.c.openInterest);
         return liqB - liqA;
-      })[0].c;
-    const finalHits = LIVE_ALERT_FILTER_HITS_REQUIRED;
+      })[0];
+    const selectedBest = selected.c;
+    const finalHits = selected.hits;
 
     const originalCandidate = [...contracts]
       .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
@@ -5064,7 +5068,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   ) {
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
-      console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
+      console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_3_of_5_on_emit filterHits=${strictHits}`);
       return;
     }
     if (LIVE_ALERT_TRACE) {
@@ -5407,8 +5411,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           });
           bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
         } else {
-          const enqueueOutcome = enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
-          if (LIVE_ALERT_TRACE && enqueueOutcome === "queued") {
+          enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
+          if (LIVE_ALERT_TRACE) {
             const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
             console.warn(
               `BUFFER_INSERT symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
