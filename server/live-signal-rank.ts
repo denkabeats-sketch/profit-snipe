@@ -1522,9 +1522,8 @@ export async function selectBestBufferedSignal(
 
   for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
     const e = liveSignalBuffer[i]!;
-    // Prune by age + drop any straggler B-band entry that may have been queued
-    // before the enqueue-time low-score gate landed. B-band is never emittable.
-    if (e.queuedAt < windowCutoff || (e.label !== "A+" && e.label !== "A")) {
+    // Stable behavior: prune by age only; quality gates apply at emit evaluation.
+    if (e.queuedAt < windowCutoff) {
       liveSignalBuffer.splice(i, 1);
     }
   }
