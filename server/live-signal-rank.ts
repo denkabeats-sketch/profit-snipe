@@ -1630,6 +1630,17 @@ export async function selectBestBufferedSignal(
         decision: "BLOCKED",
         reason: "cooldown_symbol",
       });
+      // Prevent a cooled-down symbol from monopolizing the buffer and starving
+      // other tickers while it is ineligible to emit.
+      for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
+        const b = liveSignalBuffer[i]!;
+        const bDir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P")
+          ? "PUT"
+          : "CALL";
+        if (b.trade.symbol === c.trade.symbol && bDir === direction) {
+          liveSignalBuffer.splice(i, 1);
+        }
+      }
       continue;
     }
 

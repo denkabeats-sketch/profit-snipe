@@ -3175,13 +3175,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       if (reversed) { blocked.insideOrb++; continue; }
     }
 
-    // DIRECTIONAL LOCK: if the last alert on this symbol was in the opposite direction
-    // within the past 15 minutes, skip. Prevents CALL then PUT on same stock within
-    // one trend window (the DIS CALL→PUT pattern that drove today's losses).
-    const lastDir = lastAlertDirection[symbol];
-    const thisDir: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
-    if (lastDir && lastDir !== thisDir && lastAlertTime[symbol] && now - lastAlertTime[symbol] < DIRECTION_LOCK_MS) { blocked.directionLock++; continue; }
-
     if (!Number.isFinite(breakPct)) continue;
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
@@ -5075,7 +5068,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       rankLabel,
       alertMode: alertLabel, // Add alert mode labeling
     });
-
     if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
       const delayMs = Math.max(0, Date.now() - queuedAtMs);
       recordAlertEmitDelayMs(delayMs);
@@ -5391,7 +5383,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const nowMs = Date.now();
       const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
       if (!selected) return;
-
       const tctx = await getRankThrottleContext(db, etNow, nowMs);
       scannerDiagnostics.rank.lastScore = selected.score;
       scannerDiagnostics.rank.lastLabel = selected.label;
