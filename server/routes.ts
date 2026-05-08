@@ -2431,7 +2431,9 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
 const SIDEWAYS_RANGE_MAX = 0.01; // <1% range over recent window
 const SIDEWAYS_VWAP_DIST_MAX = 0.004; // within 0.4% of VWAP
 const SIDEWAYS_ORB_BREAK_MAX = 0.003; // no >0.3% strong breakout
-const SIDEWAYS_MIN_SCORE = 80;
+// Sideways guard should align with A-tier handling so quality is preserved
+// without choking buffer participation before ranking/emit stages.
+const SIDEWAYS_MIN_SCORE = 68;
 const SIDEWAYS_MIN_ORB_EXTENSION = 0.0035; // require >=0.35% extension in sideways mode
 const SIDEWAYS_CACHE_TTL_MS = 60_000;
 
@@ -2623,18 +2625,26 @@ async function evaluateSidewaysPreTradeFilter(params: {
   const snap = await isSidewaysMarket(trade.symbol);
   if (snap.marketCondition !== "SIDEWAYS") return { blocked: false, marketCondition: "TRENDING" };
 
+  const block = (reason: string): { blocked: boolean; reason: string; marketCondition: "SIDEWAYS" } => {
+    if (LIVE_ALERT_TRACE) {
+      const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+      console.warn(`SIDEWAYS_BLOCK symbol=${trade.symbol} direction=${d} score=${score} reason=${reason}`);
+    }
+    return { blocked: true, reason, marketCondition: "SIDEWAYS" };
+  };
+
   if (score < SIDEWAYS_MIN_SCORE) {
-    return { blocked: true, reason: "sideways_min_score", marketCondition: "SIDEWAYS" };
+    return block("sideways_min_score");
   }
 
   // Reduce alert flow by ~50% while chop persists.
   if (alertsSentToday % 2 === 1) {
-    return { blocked: true, reason: "sideways_alert_throttle", marketCondition: "SIDEWAYS" };
+    return block("sideways_alert_throttle");
   }
 
   const ext = orbExtensionPct(trade);
   if (ext < SIDEWAYS_MIN_ORB_EXTENSION) {
-    return { blocked: true, reason: "sideways_weak_orb_extension", marketCondition: "SIDEWAYS" };
+    return block("sideways_weak_orb_extension");
   }
 
   const orbHigh = Number(trade.openingHigh ?? 0);
@@ -2643,10 +2653,10 @@ async function evaluateSidewaysPreTradeFilter(params: {
     const bars = await getRecentFiveMinuteBars(trade.symbol, 60);
     const conf = hasTwoClosedBarsOutsideOrb(bars, trade.optionType, orbHigh, orbLow);
     if (!conf.ok) {
-      return { blocked: true, reason: "sideways_orb_not_held_2_candles", marketCondition: "SIDEWAYS" };
+      return block("sideways_orb_not_held_2_candles");
     }
     if (conf.snappedBack) {
-      return { blocked: true, reason: "sideways_orb_snapback", marketCondition: "SIDEWAYS" };
+      return block("sideways_orb_snapback");
     }
   }
 
