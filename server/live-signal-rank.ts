@@ -1462,7 +1462,7 @@ export function getLiveBufferStats(): {
 }
 
 /**
- * Prune by age, dedupe by symbol (keep best score; tie → newer queue time).
+ * Prune by age, dedupe by symbol+direction (keep best score; tie → newer queue time).
  * Among entries at least MIN_AGE old, pick highest score ≥ floor that passes DB cooldown.
  * At most one emit per call (hourly cap + daily cap enforced by caller context).
  */
@@ -1491,20 +1491,22 @@ export async function selectBestBufferedSignal(
     }
   }
 
-  // Dedupe per symbol: keep highest score, but on ties prefer the OLDEST queuedAt so
+  // Dedupe per symbol+direction: keep highest score, but on ties prefer the OLDEST queuedAt so
   // a symbol that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
   // Previously this preferred the newer entry, which reset maturity and caused the
   // matured set to stay empty under steady-state qualification (no alerts ever emitted).
-  const bySymbol = new Map<string, BufferedLiveTrade>();
+  const bySymbolDirection = new Map<string, BufferedLiveTrade>();
   for (const b of liveSignalBuffer) {
-    const sym = b.trade.symbol;
-    const prev = bySymbol.get(sym);
+    const sym = String(b.trade.symbol ?? "").toUpperCase();
+    const dir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    const key = `${sym}_${dir}`;
+    const prev = bySymbolDirection.get(key);
     if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt < prev.queuedAt)) {
-      bySymbol.set(sym, b);
+      bySymbolDirection.set(key, b);
     }
   }
 
-  const matured = [...bySymbol.values()].filter((b) => nowMs - b.queuedAt >= minAgeMs);
+  const matured = [...bySymbolDirection.values()].filter((b) => nowMs - b.queuedAt >= minAgeMs);
   if (matured.length === 0) return null;
 
   const ctx = await getRankThrottleContext(db, etToday, nowMs);
@@ -1517,10 +1519,15 @@ export async function selectBestBufferedSignal(
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
   for (const c of matured) {
+    const direction = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
-      .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff)))
+      .where(and(
+        eq(optionTrades.symbol, c.trade.symbol),
+        eq(optionTrades.optionType, direction),
+        gt(optionTrades.timestamp, cooldownCutoff),
+      ))
       .limit(1);
 
     if (recent.length > 0) {
@@ -1549,7 +1556,9 @@ export async function selectBestBufferedSignal(
     if (!ev.ok) continue;
 
     for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-      if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
+      const b = liveSignalBuffer[i]!;
+      const bDir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+      if (b.trade.symbol === c.trade.symbol && bDir === direction) {
         liveSignalBuffer.splice(i, 1);
       }
     }

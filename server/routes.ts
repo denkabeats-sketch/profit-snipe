@@ -3327,10 +3327,19 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_3_of_5 got_best=${bestHits}/5`);
       continue;
     }
-    // Restore stable contract choice: prioritize stronger setups, then ATM proximity.
+    // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
     const selected = [...eligibleHits]
       .sort((a, b) => {
         if (a.hits !== b.hits) return b.hits - a.hits;
+        const aNotional = (Number(a.c.volume ?? 0) * Number(a.c.premium ?? 0) * 100);
+        const bNotional = (Number(b.c.volume ?? 0) * Number(b.c.premium ?? 0) * 100);
+        if (aNotional !== bNotional) return bNotional - aNotional;
+        const aGamma = Number(a.c.gamma ?? 0);
+        const bGamma = Number(b.c.gamma ?? 0);
+        if (aGamma !== bGamma) return bGamma - aGamma;
+        const aVolOi = Number(a.c.openInterest ?? 0) > 0 ? Number(a.c.volume ?? 0) / Number(a.c.openInterest ?? 1) : 0;
+        const bVolOi = Number(b.c.openInterest ?? 0) > 0 ? Number(b.c.volume ?? 0) / Number(b.c.openInterest ?? 1) : 0;
+        if (aVolOi !== bVolOi) return bVolOi - aVolOi;
         const aDist = Math.abs(a.c.strikePrice - S);
         const bDist = Math.abs(b.c.strikePrice - S);
         if (aDist !== bDist) return aDist - bDist;
