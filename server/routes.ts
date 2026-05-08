@@ -2848,6 +2848,10 @@ function bumpRankBlockReason(reason: string | null | undefined): void {
     (scannerDiagnostics.rank.blockedReasonCounts[k] ?? 0) + 1;
 }
 
+/** Set `LIVE_ALERT_TRACE=1` on the server for exactly these live-path lines (uses warn so prod log filter still shows them). */
+const LIVE_ALERT_TRACE =
+  process.env.LIVE_ALERT_TRACE === "1" || process.env.LIVE_ALERT_TRACE === "true";
+
 // Rolling sample of buffer→emit delays (ms) for the diagnostics panel.
 const alertEmitDelaySamplesMs: number[] = [];
 const ALERT_DELAY_SAMPLE_MAX = 50;
@@ -5083,6 +5087,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       rankLabel,
       alertMode: alertLabel, // Add alert mode labeling
     });
+    if (LIVE_ALERT_TRACE) {
+      console.warn(
+        `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} source=${source} score=${rankScore}`,
+      );
+    }
     if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
       const delayMs = Math.max(0, Date.now() - queuedAtMs);
       recordAlertEmitDelayMs(delayMs);
@@ -5203,8 +5212,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (scannerTickRunning) return;
     scannerTickRunning = true;
     try {
+      if (LIVE_ALERT_TRACE) console.warn(`SCANNER_TICK at=${Date.now()}`);
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
-      
+
       const etNow = todayET();
       const pauseRemainingMs = await getLossStreakPauseRemainingMs(Date.now());
       if (pauseRemainingMs > 0) {
@@ -5220,6 +5230,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       const qualifiedTrades = await generateQualifiedTrades();
+      if (LIVE_ALERT_TRACE) {
+        const uniq = [...new Set(qualifiedTrades.map((t) => String(t.symbol ?? "").toUpperCase()))];
+        console.warn(
+          `CANDIDATE_CREATED count=${qualifiedTrades.length} uniqueSymbols=${uniq.length} sample=${uniq.slice(0, 12).join(",")}`,
+        );
+      }
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
 
       if (qualifiedTrades.length > 0) {
@@ -5391,6 +5407,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       const buf = getLiveBufferStats();
+      if (LIVE_ALERT_TRACE) {
+        console.warn(`BUFFER_SIZE size=${buf.size} maxScore=${buf.maxScore ?? "null"} maxCap=${buf.maxCapacity}`);
+      }
       scannerDiagnostics.rank.bufferSize = buf.size;
       scannerDiagnostics.rank.bufferMaxScore = buf.maxScore;
       scannerDiagnostics.rank.bufferMaxCapacity = buf.maxCapacity;

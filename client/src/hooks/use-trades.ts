@@ -33,10 +33,10 @@ export function useTrades(isPaused: boolean = false) {
       const data = await res.json();
       const rows = Array.isArray(data) ? data : [];
       const normalized = rows.map((r) => normalizeTradeRow(r));
-      // Console log removed (2026-05-01): emitted on every poll, allocating an
-      // object literal + first-row clone per request. With 10s polling that's
-      // 6/min in browser; in dev it's still fine if you need to debug — re-enable
-      // by adding ?verbose=1 to the dashboard URL and reading window.location.
+      if (typeof window !== "undefined" && window.localStorage.getItem("LIVE_ALERT_TRACE") === "1") {
+        const sym = String(normalized[0]?.symbol ?? "");
+        console.warn(`FRONTEND_TRADES_RECEIVED count=${normalized.length} latestSymbol=${sym}`);
+      }
       if (typeof window !== "undefined" && window.location.search.includes("verbose=1")) {
         // eslint-disable-next-line no-console
         console.log("LIVE_ORDER_FLOW_FEED", {
