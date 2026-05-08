@@ -25,7 +25,6 @@ export function useTrades(isPaused: boolean = false) {
   return useQuery({
     queryKey: [api.trades.list.path],
     queryFn: async () => {
-      const requestUrl = api.trades.list.path;
       const res = await apiRequest("GET", api.trades.list.path);
       if (!res.ok) {
         throw new Error("Failed to fetch live trades");
@@ -36,15 +35,6 @@ export function useTrades(isPaused: boolean = false) {
       if (typeof window !== "undefined" && window.localStorage.getItem("LIVE_ALERT_TRACE") === "1") {
         const sym = String(normalized[0]?.symbol ?? "");
         console.warn(`FRONTEND_TRADES_RECEIVED count=${normalized.length} latestSymbol=${sym}`);
-      }
-      if (typeof window !== "undefined" && window.location.search.includes("verbose=1")) {
-        // eslint-disable-next-line no-console
-        console.log("LIVE_ORDER_FLOW_FEED", {
-          requestUrl,
-          status: res.status,
-          rowCount: normalized.length,
-          firstRow: normalized[0] ?? null,
-        });
       }
       return normalized as OptionTradesListResponse;
     },

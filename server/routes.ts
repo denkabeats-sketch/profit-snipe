@@ -5059,6 +5059,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_5_of_5_on_emit filterHits=${strictHits}`);
       return;
     }
+    if (LIVE_ALERT_TRACE) {
+      console.warn(
+        `EMIT_ELIGIBLE symbol=${trade?.symbol ?? ""} direction=${trade?.optionType ?? ""} source=${source} score=${rankScore} label=${rankLabel} filterHits=${strictHits}`,
+      );
+    }
     const alertLabel = isFallback ? "FALLBACK MODE" : "HIGH CONFIDENCE";
     const filterHits = trade.filterHits || 5;
 
@@ -5090,6 +5095,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (LIVE_ALERT_TRACE) {
       console.warn(
         `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} source=${source} score=${rankScore}`,
+      );
+      console.warn(
+        `INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType}`,
       );
     }
     if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
@@ -5368,6 +5376,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
         try {
+          if (LIVE_ALERT_TRACE) {
+            const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+            console.warn(
+              `FINAL_SELECTION mode=rank_disabled symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
+            );
+          }
           await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
@@ -5398,6 +5412,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
         } else {
           const enqueueOutcome = enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
+          if (LIVE_ALERT_TRACE && enqueueOutcome === "queued") {
+            const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+            console.warn(
+              `BUFFER_INSERT symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
+            );
+          }
           if (enqueueOutcome === "rejected_low_score") {
             bumpRankBlockReason("low_score_buffer_prune");
           } else if (enqueueOutcome === "rejected_buffer_key_cap") {
@@ -5407,15 +5427,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       const buf = getLiveBufferStats();
-      if (LIVE_ALERT_TRACE) {
-        console.warn(`BUFFER_SIZE size=${buf.size} maxScore=${buf.maxScore ?? "null"} maxCap=${buf.maxCapacity}`);
-      }
       scannerDiagnostics.rank.bufferSize = buf.size;
       scannerDiagnostics.rank.bufferMaxScore = buf.maxScore;
       scannerDiagnostics.rank.bufferMaxCapacity = buf.maxCapacity;
 
       const nowMs = Date.now();
       const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
+      if (LIVE_ALERT_TRACE) {
+        if (selected) {
+          const d = String(selected.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+          console.warn(
+            `FINAL_SELECTION mode=buffer symbol=${selected.trade.symbol} direction=${d} score=${selected.score} label=${selected.label}`,
+          );
+        } else {
+          console.warn("FINAL_SELECTION selected=null");
+        }
+      }
       if (!selected) return;
       const tctx = await getRankThrottleContext(db, etNow, nowMs);
       scannerDiagnostics.rank.lastScore = selected.score;
@@ -7358,11 +7385,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       recordTradesApiResponse(out);
 
-      if (Date.now() - lastDashboardTelemetryAt > 30_000) {
-        lastDashboardTelemetryAt = Date.now();
-        console.warn(
-          `DASHBOARD_FEED trades_count=${out.length} db_count=${trades.length} page=${page} page_size=${pageSize}`,
-        );
+      if (LIVE_ALERT_TRACE) {
+        const nowT = Date.now();
+        if (nowT - lastDashboardTelemetryAt > 30_000) {
+          lastDashboardTelemetryAt = nowT;
+          console.warn(
+            `API_TRADES_COUNT out=${out.length} dbFetched=${trades.length} page=${page} pageSize=${pageSize}`,
+          );
+        }
       }
 
       res.json(out);
