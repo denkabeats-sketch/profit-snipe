@@ -12,8 +12,6 @@ import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
-import { getSymbolAlertCooldownMs } from "@shared/symbol-alert-cooldown";
-import { optionTradeIsVisible } from "./option-trade-visible";
 
 const { optionTrades, brokerPaperOrders } = schema;
 
@@ -369,9 +367,8 @@ export async function countRankedAlertsEtDate(db: Db, etDate: string): Promise<n
     .from(optionTrades)
     .where(
       and(
-        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
+        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
-        optionTradeIsVisible(),
       ),
     );
   return Number(row?.c ?? 0);
@@ -485,9 +482,8 @@ async function countYesterdayRanked(db: Db, etYesterday: string): Promise<number
     .from(optionTrades)
     .where(
       and(
-        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etYesterday}`,
+        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etYesterday}`,
         isNotNull(optionTrades.rankScore),
-        optionTradeIsVisible(),
       ),
     );
   return Number(row?.c ?? 0);
@@ -727,9 +723,8 @@ async function getLatestRankedAlertAtMsEtDate(db: Db, etDate: string): Promise<n
     .from(optionTrades)
     .where(
       and(
-        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
+        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
-        optionTradeIsVisible(),
       ),
     );
   const raw = row?.ts ? new Date(row.ts as any).getTime() : NaN;
@@ -778,7 +773,6 @@ const LIVE_SIGNAL_BUFFER_MAX = Math.max(
 
 const liveSignalBuffer: BufferedLiveTrade[] = [];
 const hourlyRankEmitAt: number[] = [];
-const FINAL_EMIT_WINDOW_SIZE = 6;
 
 /** Default 6/hr so a ~6.5h session can reach the 15–25/day band without starving the feed. */
 const MAX_PER_HOUR = Math.max(1, Math.min(12, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "6", 10) || 6));
@@ -830,9 +824,8 @@ async function getDailyAlertAllocatedUsd(db: Db, etDate: string): Promise<number
     .from(optionTrades)
     .where(
       and(
-        sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
+        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etDate}`,
         isNotNull(optionTrades.rankScore),
-        optionTradeIsVisible(),
       ),
     );
   return Number(row?.s ?? 0);
@@ -846,7 +839,7 @@ async function getDailyOrderAllocatedUsd(db: Db, etDate: string): Promise<number
     .from(brokerPaperOrders)
     .where(
       and(
-        sql`DATE((${brokerPaperOrders.createdAt} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
+        sql`DATE(timezone('America/New_York', ${brokerPaperOrders.createdAt})) = ${etDate}`,
         sql`upper(${brokerPaperOrders.side}) = 'BUY'`,
         sql`upper(${brokerPaperOrders.status}) in ('FILLED','OPEN','SUBMITTED','PARTIAL_FILLED','PENDING')`,
       ),
@@ -1385,13 +1378,9 @@ function parseBufferWindowMs(): number {
 
 function parseMinBufferAgeMs(windowMs: number): number {
   const raw = parseInt(process.env.LIVE_RANK_MIN_BUFFER_AGE_MS ?? "", 10);
-  // Default lowered to 30s so fills are timely; A+ scores skip wait entirely (see selectBestBufferedSignal).
-  const ms = Number.isFinite(raw) && raw > 0 ? raw : 30_000;
-  return Math.max(15_000, Math.min(Math.floor(windowMs * 0.9), ms));
+  const ms = Number.isFinite(raw) && raw > 0 ? raw : 2 * 60 * 1000;
+  return Math.max(30_000, Math.min(Math.floor(windowMs * 0.9), ms));
 }
-
-/** A+ candidates emit on the very next scanner tick (no maturity wait) so high-conviction fills are not stale. */
-const A_PLUS_INSTANT_EMIT_SCORE = 83;
 
 function pruneHourlyEmits(nowMs: number): void {
   const cutoff = nowMs - 60 * 60 * 1000;
@@ -1425,39 +1414,17 @@ export function recordHourlyRankEmit(nowMs: number): void {
   }
 }
 
-/**
- * B-band (score < 68) signals are guaranteed to be blocked at emit time by the
- * `low_score` gate in `evaluateLiveAlertEmit`, so admitting them to the rolling
- * buffer wastes capacity that A/A+ candidates need. Drop them at enqueue and
- * return the action so the caller can record the block reason.
- */
-export type EnqueueOutcome = "queued";
-
 export function enqueueLiveSignalBuffer(
   trade: LiveAlertInsertSnapshot,
   score: number,
   label: RankLabel,
   queuedAt: number,
-): EnqueueOutcome {
-  // Stable behavior: queue every qualified candidate and defer strict filtering
-  // to final selection/emit gates. This keeps the buffer populated and prevents
-  // enqueue-time starvation when score mix is broad intraday.
+): void {
   const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
   liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
-  // Capacity-bound prune: when over capacity, evict the lowest-score / oldest entry first
-  // so a fresh higher-score signal never gets dropped in favor of an old A.
-  if (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
-    let worstIdx = 0;
-    for (let i = 1; i < liveSignalBuffer.length; i++) {
-      const cur = liveSignalBuffer[i]!;
-      const worst = liveSignalBuffer[worstIdx]!;
-      if (cur.score < worst.score || (cur.score === worst.score && cur.queuedAt < worst.queuedAt)) {
-        worstIdx = i;
-      }
-    }
-    liveSignalBuffer.splice(worstIdx, 1);
+  while (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
+    liveSignalBuffer.shift();
   }
-  return "queued";
 }
 
 /** Memory + buffer + optional counters for ops dashboards (rate-limit logs externally if needed). */
@@ -1495,7 +1462,7 @@ export function getLiveBufferStats(): {
 }
 
 /**
- * Prune by age, dedupe by symbol+direction (keep best score; tie → oldest queue time).
+ * Prune by age, dedupe by symbol (keep best score; tie → newer queue time).
  * Among entries at least MIN_AGE old, pick highest score ≥ floor that passes DB cooldown.
  * At most one emit per call (hourly cap + daily cap enforced by caller context).
  */
@@ -1503,8 +1470,6 @@ export type SelectedBufferedSignal = {
   trade: LiveAlertInsertSnapshot;
   score: number;
   label: RankLabel;
-  /** When the candidate was first observed in this ranking window. */
-  queuedAt: number;
   capital: { used: number; cost: number; remaining: number };
 };
 
@@ -1521,114 +1486,41 @@ export async function selectBestBufferedSignal(
   const windowCutoff = nowMs - windowMs;
 
   for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-    const e = liveSignalBuffer[i]!;
-    // Stable behavior: prune by age only; quality gates apply at emit evaluation.
-    if (e.queuedAt < windowCutoff) {
+    if (liveSignalBuffer[i]!.queuedAt < windowCutoff) {
       liveSignalBuffer.splice(i, 1);
     }
   }
 
-  // Dedupe per symbol+direction: keep highest score, but on ties prefer the OLDEST queuedAt so
+  // Dedupe per symbol: keep highest score, but on ties prefer the OLDEST queuedAt so
   // a symbol that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
   // Previously this preferred the newer entry, which reset maturity and caused the
   // matured set to stay empty under steady-state qualification (no alerts ever emitted).
-  const bySymbolDirection = new Map<string, BufferedLiveTrade>();
+  const bySymbol = new Map<string, BufferedLiveTrade>();
   for (const b of liveSignalBuffer) {
-    const sym = String(b.trade.symbol ?? "").toUpperCase();
-    const dir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const key = `${sym}_${dir}`;
-    const prev = bySymbolDirection.get(key);
+    const sym = b.trade.symbol;
+    const prev = bySymbol.get(sym);
     if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt < prev.queuedAt)) {
-      bySymbolDirection.set(key, b);
+      bySymbol.set(sym, b);
     }
   }
 
-  // A+ candidates emit immediately (no maturity wait); everything else waits for minAgeMs.
-  const candidates = [...bySymbolDirection.values()].filter(
-    (b) => b.score >= A_PLUS_INSTANT_EMIT_SCORE || nowMs - b.queuedAt >= minAgeMs,
-  );
-  if (candidates.length === 0) return null;
+  const matured = [...bySymbol.values()].filter((b) => nowMs - b.queuedAt >= minAgeMs);
+  if (matured.length === 0) return null;
 
   const ctx = await getRankThrottleContext(db, etToday, nowMs);
   if (ctx.dailyBlocked) return null;
   logCapitalUtilizationThrottle(ctx);
   if (!canEmitWithinHourlyCap(nowMs, ctx.dailyCapitalUsed)) return null;
 
-  // Final emit-stage diversity guard:
-  // - Build a top-ranked window first (quality preserved).
-  // - Within that window, keep at most one emit-eligible row per symbol+direction.
-  // - Prefer the least-recently-emitted symbols first inside this window.
-  // This prevents a small set of names from repeatedly occupying all emit-eligible slots.
-  const RECENT_EMIT_WINDOW_MS = getSymbolAlertCooldownMs();
-  const recentEmits = await db
-    .select({
-      symbol: optionTrades.symbol,
-      optionType: optionTrades.optionType,
-      timestamp: optionTrades.timestamp,
-    })
-    .from(optionTrades)
-    .where(and(gt(optionTrades.timestamp, new Date(nowMs - RECENT_EMIT_WINDOW_MS)), optionTradeIsVisible()))
-    .limit(200);
-
-  const lastEmitBySymbolDirection = new Map<string, number>();
-  const lastEmitBySymbol = new Map<string, number>();
-  for (const r of recentEmits) {
-    const sym = String(r.symbol).toUpperCase();
-    const dir = String(r.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const key = `${sym}_${dir}`;
-    const ts = new Date(r.timestamp as any).getTime();
-    if (!Number.isFinite(ts)) continue;
-    const prevKey = lastEmitBySymbolDirection.get(key) ?? 0;
-    if (ts > prevKey) lastEmitBySymbolDirection.set(key, ts);
-    const prevSym = lastEmitBySymbol.get(sym) ?? 0;
-    if (ts > prevSym) lastEmitBySymbol.set(sym, ts);
-  }
-
-  const rankedByScore = [...candidates].sort(
-    (a, b) => b.score - a.score || b.queuedAt - a.queuedAt,
-  );
-  const topWindow = rankedByScore.slice(0, FINAL_EMIT_WINDOW_SIZE);
-
-  const uniqueBySymbolDirection = new Map<string, BufferedLiveTrade>();
-  for (const c of topWindow) {
-    const sym = String(c.trade.symbol).toUpperCase();
-    const dir = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const key = `${sym}_${dir}`;
-    const prev = uniqueBySymbolDirection.get(key);
-    if (!prev || c.score > prev.score || (c.score === prev.score && c.queuedAt > prev.queuedAt)) {
-      uniqueBySymbolDirection.set(key, c);
-    }
-  }
-
-  const prioritized = [...uniqueBySymbolDirection.values()].sort((a, b) => {
-    const aSym = String(a.trade.symbol).toUpperCase();
-    const bSym = String(b.trade.symbol).toUpperCase();
-    const aDir = String(a.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const bDir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const aKey = `${aSym}_${aDir}`;
-    const bKey = `${bSym}_${bDir}`;
-    const aLastDir = lastEmitBySymbolDirection.get(aKey) ?? 0;
-    const bLastDir = lastEmitBySymbolDirection.get(bKey) ?? 0;
-    if (aLastDir !== bLastDir) return aLastDir - bLastDir;
-    const aLastSym = lastEmitBySymbol.get(aSym) ?? 0;
-    const bLastSym = lastEmitBySymbol.get(bSym) ?? 0;
-    if (aLastSym !== bLastSym) return aLastSym - bLastSym;
-    return b.score - a.score || b.queuedAt - a.queuedAt;
-  });
+  matured.sort((a, b) => b.score - a.score || b.queuedAt - a.queuedAt);
 
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
-  for (const c of prioritized) {
-    const direction = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+  for (const c of matured) {
     const recent = await db
       .select({ id: optionTrades.id })
       .from(optionTrades)
-      .where(and(
-        eq(optionTrades.symbol, c.trade.symbol),
-        eq(optionTrades.optionType, direction),
-        gt(optionTrades.timestamp, cooldownCutoff),
-        optionTradeIsVisible(),
-      ))
+      .where(and(eq(optionTrades.symbol, c.trade.symbol), gt(optionTrades.timestamp, cooldownCutoff)))
       .limit(1);
 
     if (recent.length > 0) {
@@ -1642,17 +1534,6 @@ export async function selectBestBufferedSignal(
         decision: "BLOCKED",
         reason: "cooldown_symbol",
       });
-      // Prevent a cooled-down symbol from monopolizing the buffer and starving
-      // other tickers while it is ineligible to emit.
-      for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-        const b = liveSignalBuffer[i]!;
-        const bDir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P")
-          ? "PUT"
-          : "CALL";
-        if (b.trade.symbol === c.trade.symbol && bDir === direction) {
-          liveSignalBuffer.splice(i, 1);
-        }
-      }
       continue;
     }
 
@@ -1668,11 +1549,7 @@ export async function selectBestBufferedSignal(
     if (!ev.ok) continue;
 
     for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-      const b = liveSignalBuffer[i]!;
-      const bDir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P")
-        ? "PUT"
-        : "CALL";
-      if (b.trade.symbol === c.trade.symbol && bDir === direction) {
+      if (liveSignalBuffer[i]!.trade.symbol === c.trade.symbol) {
         liveSignalBuffer.splice(i, 1);
       }
     }
@@ -1681,7 +1558,6 @@ export async function selectBestBufferedSignal(
       trade: c.trade,
       score: c.score,
       label: c.label,
-      queuedAt: c.queuedAt,
       capital: {
         used: ev.dailyCapitalUsed,
         cost: ev.tradeCost,

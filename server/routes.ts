@@ -2625,13 +2625,11 @@ async function evaluateSidewaysPreTradeFilter(params: {
   const snap = await isSidewaysMarket(trade.symbol);
   if (snap.marketCondition !== "SIDEWAYS") return { blocked: false, marketCondition: "TRENDING" };
 
-  const block = (reason: string): { blocked: boolean; reason: string; marketCondition: "SIDEWAYS" } => {
-    if (LIVE_ALERT_TRACE) {
-      const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-      console.warn(`SIDEWAYS_BLOCK symbol=${trade.symbol} direction=${d} score=${score} reason=${reason}`);
-    }
-    return { blocked: true, reason, marketCondition: "SIDEWAYS" };
-  };
+  const block = (reason: string): { blocked: boolean; reason: string; marketCondition: "SIDEWAYS" } => ({
+    blocked: true,
+    reason,
+    marketCondition: "SIDEWAYS",
+  });
 
   if (score < SIDEWAYS_MIN_SCORE) {
     return block("sideways_min_score");
@@ -5248,12 +5246,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       const qualifiedTrades = await generateQualifiedTrades();
-      if (LIVE_ALERT_TRACE) {
-        const uniq = [...new Set(qualifiedTrades.map((t) => String(t.symbol ?? "").toUpperCase()))];
-        console.warn(
-          `CANDIDATE_CREATED count=${qualifiedTrades.length} uniqueSymbols=${uniq.length} sample=${uniq.slice(0, 12).join(",")}`,
-        );
-      }
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
 
       if (qualifiedTrades.length > 0) {
@@ -5386,12 +5378,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
         try {
-          if (LIVE_ALERT_TRACE) {
-            const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-            console.warn(
-              `FINAL_SELECTION mode=rank_disabled symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
-            );
-          }
           await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
@@ -5438,16 +5424,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const nowMs = Date.now();
       const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
-      if (LIVE_ALERT_TRACE) {
-        if (selected) {
-          const d = String(selected.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-          console.warn(
-            `FINAL_SELECTION mode=buffer symbol=${selected.trade.symbol} direction=${d} score=${selected.score} label=${selected.label}`,
-          );
-        } else {
-          console.warn("FINAL_SELECTION selected=null");
-        }
-      }
       if (!selected) return;
       const tctx = await getRankThrottleContext(db, etNow, nowMs);
       scannerDiagnostics.rank.lastScore = selected.score;
