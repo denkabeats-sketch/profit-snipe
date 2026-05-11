@@ -5091,7 +5091,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   ) {
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
-      console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_3_of_5_on_emit filterHits=${strictHits}`);
       return;
     }
 
@@ -5122,6 +5121,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     });
     console.warn(
       `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} source=${source} score=${rankScore}`,
+    );
+    console.warn(
+      `INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType}`,
     );
     if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
       const delayMs = Math.max(0, Date.now() - queuedAtMs);
@@ -5212,8 +5214,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('CRITICAL') ||
         msg.includes('MEMORY') ||
         msg.includes('SCANNER_TICK') ||
+        msg.includes('CANDIDATE_CREATED') ||
+        msg.includes('SIDEWAYS_BLOCK') ||
         msg.includes('BUFFER_INSERT') ||
-        msg.includes('ALERT_EMITTED')
+        msg.includes('FINAL_SELECTION') ||
+        msg.includes('ALERT_EMITTED') ||
+        msg.includes('INSERT_TRADE_SUCCESS') ||
+        msg.includes('FRONTEND_TRADES_RECEIVED')
       ) {
         originalLog(...args);
       }
@@ -5233,7 +5240,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (pauseRemainingMs > 0) {
         scannerDiagnostics.lastOutcome = "blocked";
         scannerDiagnostics.blocked = { lossStreakPause: 1 };
-        console.warn(`🚫 SCANNER_PAUSED reason=loss_streak_3 pauseRemainingMs=${pauseRemainingMs}`);
+        console.warn(`CANDIDATE_CREATED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
         return;
       }
       if (etNow !== scannerRankDiagEtDate) {
@@ -5244,6 +5251,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const qualifiedTrades = await generateQualifiedTrades();
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
+      const sampleSyms = qualifiedTrades
+        .slice(0, 5)
+        .map((t) => String(t.symbol ?? "").toUpperCase())
+        .filter(Boolean)
+        .join(",");
+      console.warn(
+        `CANDIDATE_CREATED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} sample=${sampleSyms || "none"}`,
+      );
 
       if (qualifiedTrades.length > 0) {
         scannerDiagnostics.lastOutcome = "qualified";
@@ -5292,6 +5307,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           alertsSentToday: tctx.sentToday,
         });
         if (sideways.blocked) {
+          console.warn(
+            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=rank_disabled reason=${sideways.reason ?? "unknown"}`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5374,6 +5392,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           scannerDiagnostics.lastOutcome = "capital_blocked";
           return;
         }
+        console.warn(
+          `FINAL_SELECTION symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} score=${ranked.score} source=immediate`,
+        );
         try {
           await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
         } finally {
@@ -5392,6 +5413,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           alertsSentToday: tctx.sentToday,
         });
         if (sideways.blocked) {
+          console.warn(
+            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=buffer_enqueue reason=${sideways.reason ?? "unknown"}`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5419,7 +5443,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const nowMs = Date.now();
       const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
-      if (!selected) return;
+      if (!selected) {
+        console.warn("FINAL_SELECTION winner=null");
+        return;
+      }
+      const selDir = String(selected.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+      console.warn(
+        `FINAL_SELECTION symbol=${selected.trade.symbol} direction=${selDir} score=${selected.score} source=buffer`,
+      );
       const tctx = await getRankThrottleContext(db, etNow, nowMs);
       scannerDiagnostics.rank.lastScore = selected.score;
       scannerDiagnostics.rank.lastLabel = selected.label;
@@ -5437,6 +5468,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         alertsSentToday: tctx.sentToday,
       });
       if (sidewaysSelected.blocked) {
+        console.warn(
+          `SIDEWAYS_BLOCK symbol=${selected.trade.symbol} path=buffer_winner reason=${sidewaysSelected.reason ?? "unknown"}`,
+        );
         logAlertControlDecision({
           symbol: selected.trade.symbol,
           score: selected.score,

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type OptionTradesListResponse } from "@shared/routes";
 import { apiRequest } from "@/lib/queryClient";
@@ -22,6 +23,7 @@ function normalizeTradeRow(row: AnyRow): AnyRow {
 }
 
 export function useTrades(isPaused: boolean = false) {
+  const lastLoggedCountRef = useRef<number | null>(null);
   return useQuery({
     queryKey: [api.trades.list.path],
     queryFn: async () => {
@@ -32,9 +34,11 @@ export function useTrades(isPaused: boolean = false) {
       const data = await res.json();
       const rows = Array.isArray(data) ? data : [];
       const normalized = rows.map((r) => normalizeTradeRow(r));
-      if (typeof window !== "undefined" && window.localStorage.getItem("LIVE_ALERT_TRACE") === "1") {
-        const sym = String(normalized[0]?.symbol ?? "");
-        console.warn(`FRONTEND_TRADES_RECEIVED count=${normalized.length} latestSymbol=${sym}`);
+      const c = normalized.length;
+      const topId = normalized[0]?.id ?? normalized[0]?.symbol ?? "";
+      if (lastLoggedCountRef.current !== c) {
+        lastLoggedCountRef.current = c;
+        console.warn(`FRONTEND_TRADES_RECEIVED count=${c} top=${String(topId)}`);
       }
       return normalized as OptionTradesListResponse;
     },
