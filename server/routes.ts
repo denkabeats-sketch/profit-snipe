@@ -2837,10 +2837,6 @@ function bumpRankBlockReason(reason: string | null | undefined): void {
     (scannerDiagnostics.rank.blockedReasonCounts[k] ?? 0) + 1;
 }
 
-/** Set `LIVE_ALERT_TRACE=1` on the server for exactly these live-path lines (uses warn so prod log filter still shows them). */
-const LIVE_ALERT_TRACE =
-  process.env.LIVE_ALERT_TRACE === "1" || process.env.LIVE_ALERT_TRACE === "true";
-
 // Rolling sample of buffer→emit delays (ms) for the diagnostics panel.
 const alertEmitDelaySamplesMs: number[] = [];
 const ALERT_DELAY_SAMPLE_MAX = 50;
@@ -4899,14 +4895,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   let lastPnlDisplayTraceEtOpen: boolean | null = null;
   function tracePnlDisplaySession(open: boolean): void {
-    if (lastPnlDisplayTraceEtOpen === null) {
-      lastPnlDisplayTraceEtOpen = open;
-      return;
-    }
+    const on = process.env.PNL_DISPLAY_TRACE === "1" || process.env.PNL_DISPLAY_TRACE === "true";
+    if (!on) return;
     if (lastPnlDisplayTraceEtOpen === open) return;
-    const was = lastPnlDisplayTraceEtOpen;
     lastPnlDisplayTraceEtOpen = open;
-    if (was === true && open === false) console.warn("AFTER_HOURS_PNL_FREEZE");
+    console.warn(open ? "MARKET_HOURS_RESUMED" : "AFTER_HOURS_PNL_FREEZE");
   }
 
   // Market status endpoint — frontend polls this so it always matches server truth
@@ -5093,17 +5086,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     rankScore: number,
     rankLabel: string,
     source: "buffer" | "immediate",
+    _isFallback: boolean = false,
     queuedAtMs?: number,
   ) {
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
       console.warn(`BLOCKED ALERT ${trade?.symbol ?? "UNKNOWN"} reason=require_3_of_5_on_emit filterHits=${strictHits}`);
       return;
-    }
-    if (LIVE_ALERT_TRACE) {
-      console.warn(
-        `EMIT_ELIGIBLE symbol=${trade?.symbol ?? ""} direction=${trade?.optionType ?? ""} source=${source} score=${rankScore} label=${rankLabel} filterHits=${strictHits}`,
-      );
     }
 
     // Freshness: re-quote the option immediately before insert so the row's premium
@@ -5212,7 +5201,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Initialize memory manager for leak prevention
   initMemoryManager();
 
-  // Limit logging in production to prevent memory bloat (allow mandated pipeline tags).
+  // Limit logging in production to prevent memory bloat
   if (process.env.NODE_ENV === 'production') {
     const originalLog = console.log;
     console.log = (...args: any[]) => {
@@ -5224,8 +5213,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('MEMORY') ||
         msg.includes('SCANNER_TICK') ||
         msg.includes('BUFFER_INSERT') ||
-        msg.includes('ALERT_EMITTED') ||
-        msg.includes('AFTER_HOURS_PNL_FREEZE')
+        msg.includes('ALERT_EMITTED')
       ) {
         originalLog(...args);
       }
@@ -5387,7 +5375,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
         try {
-          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", atMs);
+          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
@@ -5492,7 +5480,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return;
       }
       try {
-        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", selected.queuedAt);
+        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5, selected.queuedAt);
       } finally {
         releaseDailyCapitalReservation(etNow, selected.capital.cost);
       }
@@ -7328,16 +7316,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const out = trades.slice(offset, offset + pageSize);
 
       recordTradesApiResponse(out);
-
-      if (LIVE_ALERT_TRACE) {
-        const nowT = Date.now();
-        if (nowT - lastDashboardTelemetryAt > 30_000) {
-          lastDashboardTelemetryAt = nowT;
-          console.warn(
-            `API_TRADES_COUNT out=${out.length} dbFetched=${trades.length} page=${page} pageSize=${pageSize}`,
-          );
-        }
-      }
 
       res.json(out);
     } catch (err) {

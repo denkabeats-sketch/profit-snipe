@@ -15,10 +15,10 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 
 const { optionTrades, brokerPaperOrders } = schema;
 
-/** DEPLOY-MARKER: bump when shipping control-plane changes (throttle / capital / buffer wiring only). */
-export const ALERT_SYSTEM_VERSION = "v2.4";
+/** DEPLOY-MARKER: reverted live pipeline base 57f1b7e + stripped runtime failsafe layers (bump on control-plane edits). */
+export const ALERT_SYSTEM_VERSION = "v2.5-revert57f1";
 
-/** Lightweight counters for `/api/scanner/health` only (no runtime auto-repair / relax modes). */
+/** Counters for `/api/scanner/health` only (no relax / dry-state machinery). */
 export type SignalFlowMetrics = {
   signalsGenerated: number;
   signalsBlocked: number;
@@ -695,7 +695,7 @@ export type AlertControlLogReason =
   | "trade_cost_cap"
   | "trade_cost_range";
 
-/** Kept for call-site compatibility; runtime logs are limited to SCANNER_TICK / BUFFER_INSERT / ALERT_EMITTED / AFTER_HOURS_PNL_FREEZE. */
+/** Kept for callers; live temp logs are SCANNER_TICK / BUFFER_INSERT / ALERT_EMITTED only (routes). */
 export function logAlertControlDecision(_entry: {
   symbol: string;
   score: number;
@@ -709,7 +709,7 @@ export function logAlertControlDecision(_entry: {
   baseThreshold?: number;
   thresholdReason?: string;
 }): void {
-  /* intentionally quiet */
+  /* quiet */
 }
 
 const pendingCapitalReservationsUsd = new Map<string, number>();
@@ -763,7 +763,7 @@ export function getDailyCapitalMinTargetUsd(): number {
 }
 
 export function logCapitalUtilizationThrottle(_ctx: RankThrottleContext): void {
-  /* intentionally quiet */
+  /* quiet */
 }
 
 export type LiveEmitEvaluation =
@@ -1147,7 +1147,7 @@ function pruneHourlyEmits(nowMs: number): void {
   }
 }
 
-/** Fixed hourly emit budget (no dynamic widening). */
+/** Fixed hourly cap (no adaptive widening). */
 export function effectiveMaxEmitsPerHour(_dailyCapitalUsed: number): number {
   return MAX_PER_HOUR;
 }
@@ -1181,9 +1181,9 @@ export function enqueueLiveSignalBuffer(
   }
 }
 
-/** @deprecated No-op; buffer stats ride on SCANNER_TICK in routes. */
+/** @deprecated No-op; buffer depth is on SCANNER_TICK in routes. */
 export function logScannerHealthSnapshot(_extra: Record<string, unknown> = {}): void {
-  /* intentionally quiet */
+  /* quiet */
 }
 
 export function getLiveBufferStats(): {
