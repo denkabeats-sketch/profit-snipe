@@ -15,181 +15,33 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 
 const { optionTrades, brokerPaperOrders } = schema;
 
-/** DEPLOY-MARKER: alert throttle + $10k capital gate + rank floor + zero alert failsafe (bump when shipping control-plane changes). */
-export const ALERT_SYSTEM_VERSION = "v2.3";
+/** DEPLOY-MARKER: bump when shipping control-plane changes (throttle / capital / buffer wiring only). */
+export const ALERT_SYSTEM_VERSION = "v2.4";
 
-// Zero Alert Failsafe System
-type SignalFlowMetrics = {
+/** Lightweight counters for `/api/scanner/health` only (no runtime auto-repair / relax modes). */
+export type SignalFlowMetrics = {
   signalsGenerated: number;
   signalsBlocked: number;
   alertsSent: number;
   lastAlertTime: number;
-  dryStateStartTime: number | null;
-  relaxModeActive: boolean;
-  relaxModeType: "filter_hits" | "score_threshold" | "premium_range" | null;
-  relaxModeStartTime: number | null;
 };
 
-// Global tracking for signal flow (in production, this would be persisted)
-let signalMetrics: SignalFlowMetrics = {
+const signalMetrics: SignalFlowMetrics = {
   signalsGenerated: 0,
   signalsBlocked: 0,
   alertsSent: 0,
   lastAlertTime: 0,
-  dryStateStartTime: null,
-  relaxModeActive: false,
-  relaxModeType: null,
-  relaxModeStartTime: null,
 };
-
-// Configuration constants
-const DRY_STATE_THRESHOLD_MINUTES = 60; // 60 minutes of no alerts triggers relax mode
-const HIGH_BLOCK_RATE_THRESHOLD = 0.9; // 90% block rate triggers relax mode
-const MIN_ALERTS_TO_RESET = 3; // Need 3 alerts to exit relax mode
-const RESET_WINDOW_MINUTES = 30; // 3 alerts within 30 minutes to reset
-
-function detectDryState(): boolean {
-  const now = Date.now();
-  const timeSinceLastAlert = now - signalMetrics.lastAlertTime;
-  const blockRate = signalMetrics.signalsGenerated > 0 ? signalMetrics.signalsBlocked / signalMetrics.signalsGenerated : 0;
-  
-  // Check for dry state conditions
-  const noAlertsForTooLong = signalMetrics.lastAlertTime > 0 && timeSinceLastAlert > DRY_STATE_THRESHOLD_MINUTES * 60 * 1000;
-  const highBlockRate = signalMetrics.signalsGenerated >= 10 && blockRate > HIGH_BLOCK_RATE_THRESHOLD;
-  
-  if (noAlertsForTooLong || highBlockRate) {
-    if (!signalMetrics.dryStateStartTime) {
-      signalMetrics.dryStateStartTime = now;
-    }
-    
-    // Only activate relax mode if dry state persists for 10+ minutes
-    if (now - signalMetrics.dryStateStartTime > 10 * 60 * 1000 && !signalMetrics.relaxModeActive) {
-      return true;
-    }
-  } else {
-    signalMetrics.dryStateStartTime = null;
-  }
-  
-  return false;
-}
-
-function activateRelaxMode(): "filter_hits" | "score_threshold" | "premium_range" {
-  // Priority order: 1) Filter hits, 2) Score threshold, 3) Premium range
-  if (!signalMetrics.relaxModeActive) {
-    signalMetrics.relaxModeActive = true;
-    signalMetrics.relaxModeStartTime = Date.now();
-    
-    // Determine which rule to relax based on current blocking patterns
-    const blockRate = signalMetrics.signalsGenerated > 0 ? signalMetrics.signalsBlocked / signalMetrics.signalsGenerated : 0;
-    
-    let relaxType: "filter_hits" | "score_threshold" | "premium_range";
-    
-    if (blockRate > 0.95) {
-      relaxType = "filter_hits"; // Most restrictive - allow 4/5 instead of 5/5
-    } else if (blockRate > 0.85) {
-      relaxType = "score_threshold"; // Moderate - lower score threshold
-    } else {
-      relaxType = "premium_range"; // Least restrictive - expand premium range
-    }
-    
-    signalMetrics.relaxModeType = relaxType;
-    
-    console.log("ZERO ALERT FAILSAFE: RELAX MODE ACTIVATED", {
-      relaxType,
-      timeSinceLastAlert: Date.now() - signalMetrics.lastAlertTime,
-      blockRate,
-      signalsGenerated: signalMetrics.signalsGenerated,
-      signalsBlocked: signalMetrics.signalsBlocked,
-      alertsSent: signalMetrics.alertsSent,
-      reason: blockRate > HIGH_BLOCK_RATE_THRESHOLD ? "high_block_rate" : "no_alerts_too_long"
-    });
-    
-    return relaxType;
-  }
-  
-  return signalMetrics.relaxModeType || "filter_hits";
-}
-
-function getRelaxedThresholds(originalType: "filter_hits" | "score_threshold" | "premium_range"): {
-  minFilterHits?: number;
-  scoreAdjustment?: number;
-  premiumMultiplier?: number;
-} {
-  switch (originalType) {
-    case "filter_hits":
-      return { minFilterHits: 4 }; // Allow 4/5 instead of 5/5
-    case "score_threshold":
-      return { scoreAdjustment: -5 }; // Lower score threshold by 5 points
-    case "premium_range":
-      return { premiumMultiplier: 1.2 }; // Expand acceptable premium range by 20%
-    default:
-      return {};
-  }
-}
 
 export function getSignalFlowMetrics(): SignalFlowMetrics {
   return { ...signalMetrics };
 }
 
 export function resetSignalFlowMetrics(): void {
-  signalMetrics = {
-    signalsGenerated: 0,
-    signalsBlocked: 0,
-    alertsSent: 0,
-    lastAlertTime: 0,
-    dryStateStartTime: null,
-    relaxModeActive: false,
-    relaxModeType: null,
-    relaxModeStartTime: null,
-  };
-}
-
-export function logSignalFlow(action: "generated" | "blocked" | "sent", details?: any) {
-  const now = Date.now();
-  
-  switch (action) {
-    case "generated":
-      signalMetrics.signalsGenerated++;
-      break;
-    case "blocked":
-      signalMetrics.signalsBlocked++;
-      break;
-    case "sent":
-      signalMetrics.alertsSent++;
-      signalMetrics.lastAlertTime = now;
-      break;
-  }
-  
-  // Check for auto-reset condition
-  if (signalMetrics.relaxModeActive && signalMetrics.alertsSent >= MIN_ALERTS_TO_RESET) {
-    const timeSinceLastAlert = now - signalMetrics.lastAlertTime;
-    if (timeSinceLastAlert <= RESET_WINDOW_MINUTES * 60 * 1000) {
-      // Reset to strict mode
-      console.log("ZERO ALERT FAILSAFE: AUTO-RESET - Resuming strict mode", {
-        alertsSent: signalMetrics.alertsSent,
-        timeInRelaxMode: now - (signalMetrics.relaxModeStartTime || 0),
-        reason: "sufficient_alert_flow_restored"
-      });
-      signalMetrics.relaxModeActive = false;
-      signalMetrics.relaxModeType = null;
-      signalMetrics.relaxModeStartTime = null;
-    }
-  }
-  
-  // Debug logging
-  if (details) {
-    console.log(`SIGNAL FLOW: ${action.toUpperCase()}`, {
-      ...details,
-      metrics: {
-        generated: signalMetrics.signalsGenerated,
-        blocked: signalMetrics.signalsBlocked,
-        sent: signalMetrics.alertsSent,
-        blockRate: signalMetrics.signalsGenerated > 0 ? signalMetrics.signalsBlocked / signalMetrics.signalsGenerated : 0,
-        relaxMode: signalMetrics.relaxModeActive,
-        relaxType: signalMetrics.relaxModeType
-      }
-    });
-  }
+  signalMetrics.signalsGenerated = 0;
+  signalMetrics.signalsBlocked = 0;
+  signalMetrics.alertsSent = 0;
+  signalMetrics.lastAlertTime = 0;
 }
 
 type Db = NodePgDatabase<typeof schema>;
@@ -308,27 +160,6 @@ export function computeLiveSignalScore(trade: {
     });
   }
 
-  // Check for dry state and activate relax mode if needed
-  let relaxedThresholds: {
-    minFilterHits?: number;
-    scoreAdjustment?: number;
-    premiumMultiplier?: number;
-  } = {};
-  if (detectDryState()) {
-    const relaxType = activateRelaxMode();
-    relaxedThresholds = getRelaxedThresholds(relaxType);
-    
-    // Apply relaxed filter hits threshold if in filter_hits relax mode
-    if (relaxType === "filter_hits" && relaxedThresholds.minFilterHits && hits >= relaxedThresholds.minFilterHits) {
-      console.log("ZERO ALERT FAILSAFE: Using relaxed filter hits threshold", {
-        originalHits: hits,
-        relaxedMin: relaxedThresholds.minFilterHits,
-        relaxType
-      });
-      hits = Math.max(hits, relaxedThresholds.minFilterHits);
-    }
-  }
-
   const notional = volume * prem * 100;
   const sGamma = scoreGamma(gamma);
   const sHits = scoreFilterHits(hits);
@@ -337,7 +168,7 @@ export function computeLiveSignalScore(trade: {
   const sOrb = scoreOrbExtension(spot, openingHigh, openingLow, isCall);
   const sTime = scoreTimeOfDay(minutesSinceMarketOpenEt(atMs));
 
-  let score = Math.round(
+  const score = Math.round(
     W_GAMMA * sGamma +
       W_FILTERS * sHits +
       W_NOTIONAL * sNotional +
@@ -345,17 +176,6 @@ export function computeLiveSignalScore(trade: {
       W_ORB * sOrb +
       W_TIME * sTime,
   );
-
-  // Apply relaxed score threshold if needed
-  if (signalMetrics.relaxModeType === "score_threshold" && relaxedThresholds.scoreAdjustment) {
-    score += relaxedThresholds.scoreAdjustment;
-    console.log("ZERO ALERT FAILSAFE: Using relaxed score threshold", {
-      originalScore: score - relaxedThresholds.scoreAdjustment,
-      adjustedScore: score,
-      adjustment: relaxedThresholds.scoreAdjustment,
-      relaxType: signalMetrics.relaxModeType
-    });
-  }
 
   const clamped = Math.max(0, Math.min(100, score));
   return { score: clamped, label: labelFromScore(clamped) };
@@ -875,8 +695,8 @@ export type AlertControlLogReason =
   | "trade_cost_cap"
   | "trade_cost_range";
 
-/** Structured line for observability: every emit evaluation and every post-insert SENT. */
-export function logAlertControlDecision(entry: {
+/** Kept for call-site compatibility; runtime logs are limited to SCANNER_TICK / BUFFER_INSERT / ALERT_EMITTED / AFTER_HOURS_PNL_FREEZE. */
+export function logAlertControlDecision(_entry: {
   symbol: string;
   score: number;
   label: RankLabel | string;
@@ -889,20 +709,7 @@ export function logAlertControlDecision(entry: {
   baseThreshold?: number;
   thresholdReason?: string;
 }): void {
-  const dailyBudget = getDailyCapitalLimitUsd();
-  const alreadyAllocated = roundUsd(entry.dailyCapitalUsed);
-  const remainingBuyingPower = roundUsd(Math.max(0, dailyBudget - alreadyAllocated));
-  const projectedAfter = roundUsd(Math.max(0, dailyBudget - (alreadyAllocated + Math.max(0, entry.tradeCost))));
-  console.log(
-    `ALERT_CONTROL ${JSON.stringify({
-      ...entry,
-      dailyBudgetUsd: dailyBudget,
-      alreadyAllocatedUsd: alreadyAllocated,
-      remainingBuyingPowerUsd: remainingBuyingPower,
-      projectedRemainingAfterThisTradeUsd: projectedAfter,
-      at: new Date().toISOString(),
-    })}`,
-  );
+  /* intentionally quiet */
 }
 
 const pendingCapitalReservationsUsd = new Map<string, number>();
@@ -955,22 +762,8 @@ export function getDailyCapitalMinTargetUsd(): number {
   return getAlertSystemMode() === "legacy" ? LEGACY_MIN_CAPITAL_TARGET_USD : MIN_CAPITAL_TARGET_USD;
 }
 
-export function logCapitalUtilizationThrottle(ctx: RankThrottleContext): void {
-  if (process.env.LIVE_RANK_DISABLED === "1") return;
-  const mode = getAlertSystemMode();
-  console.log(
-    `CAPITAL_UTIL ${JSON.stringify({
-      effectiveScoreThreshold: ctx.floor,
-      baseScoreThreshold: ctx.baseFloor,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      minCapitalTargetUsd: mode === "legacy" ? LEGACY_MIN_CAPITAL_TARGET_USD : MIN_CAPITAL_TARGET_USD,
-      maxCapitalLimitUsd: mode === "legacy" ? LEGACY_DAILY_CAPITAL_LIMIT_USD : MAX_CAPITAL_LIMIT_USD,
-      thresholdAdjustedForBudget: ctx.utilRelaxApplied,
-      utilRelaxPoints: ctx.pointsRelaxed,
-      alertsSentToday: ctx.sentToday,
-      at: new Date().toISOString(),
-    })}`,
-  );
+export function logCapitalUtilizationThrottle(_ctx: RankThrottleContext): void {
+  /* intentionally quiet */
 }
 
 export type LiveEmitEvaluation =
@@ -1152,53 +945,18 @@ export async function evaluateLiveAlertEmit(
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
   const baseFloor = Math.max(ctx.floor, MIN_SCORE);
   const lateUnderutilized = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && minutesSinceOpen >= LATE_DAY_MINUTES_SINCE_OPEN;
-  let effectiveFloor = lateUnderutilized ? MIN_SCORE : baseFloor;
-  const isAfterThirtyMinutes = minutesSinceOpen >= 30;
-  const isFirstAlertDeadlock = ctx.sentToday === 0 && isAfterThirtyMinutes;
-  const noAlertInLastHour = ctx.lastAlertAtMs != null && (atMs - ctx.lastAlertAtMs) >= 60 * 60 * 1000;
-  const initialFlowWindow = ctx.sentToday < 3;
-  if (ctx.dailyCapitalUsed <= 0) {
-    // No budget pressure before first deployment.
-    effectiveFloor = Math.min(effectiveFloor, ctx.baseFloor);
-  }
-  if (initialFlowWindow) {
-    // First 3 alerts get a slight entry relaxation to establish flow.
-    effectiveFloor = Math.min(effectiveFloor, Math.max(50, ctx.baseFloor - 5));
-  }
-  if (isFirstAlertDeadlock) {
-    // Zero-alert failsafe after 30 minutes from open.
-    effectiveFloor = Math.min(effectiveFloor, Math.max(50, ctx.baseFloor - 10));
-  }
-  if (noAlertInLastHour) {
-    // Drought failsafe until one alert gets through.
-    effectiveFloor = Math.min(effectiveFloor, Math.max(50, effectiveFloor - 5));
-  }
-  let adjustedScore = score;
-  const filterHits = Number((trade as any)?.filterHits ?? 0);
-  const volume = Number((trade as any)?.volume ?? 0);
-  const openInterest = Number((trade as any)?.openInterest ?? 0);
-  const premium = Number((trade as any)?.premium ?? 0);
-  const goodLiquidity = Number.isFinite(volume) && Number.isFinite(openInterest) && volume >= 500 && openInterest >= 150;
-  const premiumInRange = Number.isFinite(premium) && premium > 0 && premium <= 20;
-  if (filterHits >= 5 && goodLiquidity && premiumInRange) {
-    adjustedScore = Math.min(100, score + 5);
-  }
+  const effectiveFloor = lateUnderutilized ? MIN_SCORE : baseFloor;
+
   const baseLog = {
     symbol: trade.symbol,
-    score: adjustedScore,
+    score,
     label,
     tradeCost,
     dailyCapitalUsed: ctx.dailyCapitalUsed,
     alertsSentToday: ctx.sentToday,
     threshold: effectiveFloor,
     baseThreshold: ctx.baseFloor,
-    thresholdReason: isFirstAlertDeadlock
-      ? "zero_alert_failsafe"
-      : noAlertInLastHour
-        ? "hourly_drought_failsafe"
-        : initialFlowWindow
-          ? "first_three_relax"
-          : "normal",
+    thresholdReason: "normal",
   };
 
   // Early session protection: no sends in first 15 minutes.
@@ -1231,7 +989,7 @@ export async function evaluateLiveAlertEmit(
   }
 
   // Hard score floor.
-  if (adjustedScore < Math.max(50, MIN_SCORE - 20)) {
+  if (score < Math.max(50, MIN_SCORE - 20)) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1289,7 +1047,7 @@ export async function evaluateLiveAlertEmit(
     }
   }
 
-  if (adjustedScore < effectiveFloor) {
+  if (score < effectiveFloor) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
@@ -1301,7 +1059,7 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
-  const cap = await checkLiveCapitalBudget(db, etToday, trade, adjustedScore, { precomputedUsed: ctx.dailyCapitalUsed });
+  const cap = await checkLiveCapitalBudget(db, etToday, trade, score, { precomputedUsed: ctx.dailyCapitalUsed });
   if (!cap.ok) {
     const reason: AlertControlLogReason = cap.reason === "low_score" ? "low_score" : "capital_limit";
     logAlertControlDecision({
@@ -1389,12 +1147,8 @@ function pruneHourlyEmits(nowMs: number): void {
   }
 }
 
-/** Wider hourly window while capital is under target so the session can keep filling toward $7k+ / 25 alerts. */
-export function effectiveMaxEmitsPerHour(dailyCapitalUsed: number): number {
-  const minTarget = getAlertSystemMode() === "legacy" ? LEGACY_MIN_CAPITAL_TARGET_USD : MIN_CAPITAL_TARGET_USD;
-  if (dailyCapitalUsed < minTarget) {
-    return Math.min(24, MAX_PER_HOUR * 2);
-  }
+/** Fixed hourly emit budget (no dynamic widening). */
+export function effectiveMaxEmitsPerHour(_dailyCapitalUsed: number): number {
   return MAX_PER_HOUR;
 }
 
@@ -1427,23 +1181,9 @@ export function enqueueLiveSignalBuffer(
   }
 }
 
-/** Memory + buffer + optional counters for ops dashboards (rate-limit logs externally if needed). */
-export function logScannerHealthSnapshot(extra: Record<string, unknown> = {}): void {
-  const b = getLiveBufferStats();
-  const m = process.memoryUsage();
-  console.log(
-    `SCANNER_HEALTH ${JSON.stringify({
-      alertSystemVersion: ALERT_SYSTEM_VERSION,
-      heapUsedMb: Math.round(m.heapUsed / 1024 / 1024),
-      rssMb: Math.round(m.rss / 1024 / 1024),
-      externalMb: Math.round((m.external ?? 0) / 1024 / 1024),
-      activeSignalsInBuffer: b.size,
-      bufferMaxCapacity: b.maxCapacity,
-      bufferMaxScore: b.maxScore,
-      ...extra,
-      at: new Date().toISOString(),
-    })}`,
-  );
+/** @deprecated No-op; buffer stats ride on SCANNER_TICK in routes. */
+export function logScannerHealthSnapshot(_extra: Record<string, unknown> = {}): void {
+  /* intentionally quiet */
 }
 
 export function getLiveBufferStats(): {

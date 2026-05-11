@@ -20,11 +20,8 @@ import {
   releaseDailyCapitalReservation,
   logAlertControlDecision,
   getDailyCapitalLimitUsd,
-  logScannerHealthSnapshot,
   ALERT_SYSTEM_VERSION,
   getSignalFlowMetrics,
-  resetSignalFlowMetrics,
-  logSignalFlow,
 } from "./live-signal-rank";
 import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./memory-manager";
 import { api } from "@shared/routes";
@@ -1261,20 +1258,6 @@ function toPaperOrder(row: any): PaperOrder {
     sourceAlertId: Number(row.sourceAlertId),
     createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : new Date(0).toISOString(),
   };
-}
-
-function openPositionKey(p: {
-  symbol?: string | null;
-  optionType?: string | null;
-  strikePrice?: string | null;
-  expirationDate?: string | null;
-}): string {
-  return [
-    String(p.symbol ?? "").toUpperCase().trim(),
-    String(p.optionType ?? "").toUpperCase().trim(),
-    String(p.strikePrice ?? "").trim(),
-    String(p.expirationDate ?? "").trim(),
-  ].join("|");
 }
 
 async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: string; alerts: number; existing: number; created: number; missingAfter: number }> {
@@ -2795,8 +2778,6 @@ const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
 let scannerRankDiagEtDate = "";
-let lastScannerHealthLogAt = 0;
-const SCANNER_HEALTH_LOG_MS = 120_000;
 // Throttle for the MEMORY_PRESSURE warning emitted from /api/scanner/health.
 // Without throttling, a sustained pressure event would flood logs (the panel
 // polls every 10s).
@@ -4918,11 +4899,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   let lastPnlDisplayTraceEtOpen: boolean | null = null;
   function tracePnlDisplaySession(open: boolean): void {
-    const on = process.env.PNL_DISPLAY_TRACE === "1" || process.env.PNL_DISPLAY_TRACE === "true";
-    if (!on) return;
+    if (lastPnlDisplayTraceEtOpen === null) {
+      lastPnlDisplayTraceEtOpen = open;
+      return;
+    }
     if (lastPnlDisplayTraceEtOpen === open) return;
+    const was = lastPnlDisplayTraceEtOpen;
     lastPnlDisplayTraceEtOpen = open;
-    console.warn(open ? "MARKET_HOURS_RESUMED" : "AFTER_HOURS_PNL_FREEZE");
+    if (was === true && open === false) console.warn("AFTER_HOURS_PNL_FREEZE");
   }
 
   // Market status endpoint — frontend polls this so it always matches server truth
@@ -5109,7 +5093,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     rankScore: number,
     rankLabel: string,
     source: "buffer" | "immediate",
-    isFallback: boolean = false,
     queuedAtMs?: number,
   ) {
     const strictHits = Number(trade?.filterHits ?? 0);
@@ -5122,8 +5105,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         `EMIT_ELIGIBLE symbol=${trade?.symbol ?? ""} direction=${trade?.optionType ?? ""} source=${source} score=${rankScore} label=${rankLabel} filterHits=${strictHits}`,
       );
     }
-    const alertLabel = isFallback ? "FALLBACK MODE" : "HIGH CONFIDENCE";
-    const filterHits = trade.filterHits || 5;
 
     // Freshness: re-quote the option immediately before insert so the row's premium
     // reflects current Schwab market, not the buffered snapshot from up to ~window minutes ago.
@@ -5148,46 +5129,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       ...tradeForInsert,
       rankScore,
       rankLabel,
-      alertMode: alertLabel, // Add alert mode labeling
+      alertMode: "HIGH CONFIDENCE",
     });
-    if (LIVE_ALERT_TRACE) {
-      console.warn(
-        `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} source=${source} score=${rankScore}`,
-      );
-      console.warn(
-        `INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType}`,
-      );
-    }
+    console.warn(
+      `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} source=${source} score=${rankScore}`,
+    );
     if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
       const delayMs = Math.max(0, Date.now() - queuedAtMs);
       recordAlertEmitDelayMs(delayMs);
     }
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
-    
-    console.log(
-      `Alert (${source}): ${trade.symbol} ${trade.optionType} $${trade.strikePrice} - ${filterHits}/5 filters · ${alertLabel} · rank ${rankLabel} ${rankScore}`,
-    );
-
-    try {
-      const etDate = todayET();
-      const [alertsSentToday, dailyCapitalUsed] = await Promise.all([
-        countRankedAlertsEtDate(db, etDate),
-        getDailyCapitalUsedUsd(db, etDate),
-      ]);
-      logAlertControlDecision({
-        symbol: trade.symbol,
-        score: rankScore,
-        label: rankLabel,
-        tradeCost: estimateLiveTradeCapitalUsd(trade),
-        dailyCapitalUsed,
-        alertsSentToday,
-        decision: "SENT",
-        reason: "accepted",
-      });
-    } catch (e) {
-      console.warn("ALERT_CONTROL post-insert log failed:", e);
-    }
 
     const direction = "LONG";
     const livePrices = await fetchLivePrices();
@@ -5260,13 +5212,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Initialize memory manager for leak prevention
   initMemoryManager();
 
-  // Limit logging in production to prevent memory bloat
+  // Limit logging in production to prevent memory bloat (allow mandated pipeline tags).
   if (process.env.NODE_ENV === 'production') {
     const originalLog = console.log;
     console.log = (...args: any[]) => {
-      // Only allow critical logs in production
       const msg = args.join(' ');
-      if (msg.includes('ERROR') || msg.includes('WARN') || msg.includes('CRITICAL') || msg.includes('MEMORY')) {
+      if (
+        msg.includes('ERROR') ||
+        msg.includes('WARN') ||
+        msg.includes('CRITICAL') ||
+        msg.includes('MEMORY') ||
+        msg.includes('SCANNER_TICK') ||
+        msg.includes('BUFFER_INSERT') ||
+        msg.includes('ALERT_EMITTED') ||
+        msg.includes('AFTER_HOURS_PNL_FREEZE')
+      ) {
         originalLog(...args);
       }
     };
@@ -5278,7 +5238,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (scannerTickRunning) return;
     scannerTickRunning = true;
     try {
-      if (LIVE_ALERT_TRACE) console.warn(`SCANNER_TICK at=${Date.now()}`);
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
 
       const etNow = todayET();
@@ -5428,7 +5387,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
         try {
-          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
+          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", atMs);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
@@ -5458,12 +5417,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
         } else {
           enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
-          if (LIVE_ALERT_TRACE) {
-            const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-            console.warn(
-              `BUFFER_INSERT symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
-            );
-          }
+          const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+          console.warn(
+            `BUFFER_INSERT symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
+          );
         }
       }
 
@@ -5535,7 +5492,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return;
       }
       try {
-        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5, selected.queuedAt);
+        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", selected.queuedAt);
       } finally {
         releaseDailyCapitalReservation(etNow, selected.capital.cost);
       }
@@ -5545,21 +5502,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } finally {
       scannerTickRunning = false;
       try {
-        const hn = Date.now();
-        if (hn - lastScannerHealthLogAt >= SCANNER_HEALTH_LOG_MS) {
-          lastScannerHealthLogAt = hn;
-          const etH = todayET();
-          const [sentH, usedH] = await Promise.all([
-            countRankedAlertsEtDate(db, etH),
-            getDailyCapitalUsedUsd(db, etH),
-          ]);
-          logScannerHealthSnapshot({
-            alertsSentToday: sentH,
-            dailyCapitalUsedUsd: usedH,
-          });
-        }
+        const b = getLiveBufferStats();
+        console.warn(
+          `SCANNER_TICK at=${Date.now()} activeSignalsInBuffer=${b.size} bufferMaxCapacity=${b.maxCapacity}`,
+        );
       } catch {
-        /* health logging is best-effort */
+        console.warn(`SCANNER_TICK at=${Date.now()} activeSignalsInBuffer=?`);
       }
     }
   }, 10_000);
@@ -5690,31 +5638,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       for (const k of Object.keys(peakPnlByPosId)) {
         if (!openIdSet.has(Number(k))) delete peakPnlByPosId[Number(k)];
       }
-
-      // Active dedupe for OPEN rows: keep newest row per exact contract key.
-      const byContract = new Map<string, typeof open>();
-      for (const p of open) {
-        const k = openPositionKey(p as any);
-        if (!byContract.has(k)) byContract.set(k, []);
-        byContract.get(k)!.push(p);
-      }
-      for (const [k, positions] of byContract.entries()) {
-        if (positions.length <= 1) continue;
-        const sorted = [...positions].sort((a, b) => {
-          const ta = new Date((a.entryTime as any) ?? 0).getTime();
-          const tb = new Date((b.entryTime as any) ?? 0).getTime();
-          return tb - ta;
-        });
-        const keep = sorted[0];
-        const closeDupes = sorted.slice(1);
-        console.warn(`⚠️ Duplicate OPEN contract ${k}: ${positions.length}. Keeping id=${keep.id}, closing ${closeDupes.length} duplicates.`);
-        for (const dup of closeDupes) {
-          delete peakPnlByPosId[dup.id];
-          await db.delete(backtestPositions).where(eq(backtestPositions.id, dup.id));
-        }
-      }
-      open = await storage.getOpenBacktestPositions();
-      if (open.length === 0) return;
 
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
@@ -7199,16 +7122,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       candidates.push({ userId, appKind: "default" }, { userId, appKind: "paper" });
     }
 
-    // Always include hydrated global fallback candidates when session user id and token owner diverge.
-    await hydrateSchwabTokenMapFromState("default");
-    await hydrateSchwabTokenMapFromState("paper");
-    for (const [uid] of schwabTokensByUserId.entries()) {
-      candidates.push({ userId: uid, appKind: "default" });
-    }
-    for (const [uid] of schwabPaperTokensByUserId.entries()) {
-      candidates.push({ userId: uid, appKind: "paper" });
-    }
-
     const seen = new Set<string>();
     for (const c of candidates) {
       const key = `${c.userId}:${c.appKind}`;
@@ -7222,19 +7135,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           const body = await resp.text().catch(() => "");
           const isInvalidToken = /invalid_token/i.test(body);
           if (!isInvalidToken) {
-            console.warn(`⚠️ Schwab 401 non invalid_token — skipping candidate [user=${c.userId} app=${c.appKind}]`);
             continue;
           }
-          console.warn(`⚠️ Schwab 401 invalid_token — refreshing and retrying once [user=${c.userId} app=${c.appKind}]`);
           const refreshed = await refreshSchwabTokensTopLevelLocked(c.userId, c.appKind, tokens, "401");
           getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
           await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
           await sleep(150);
           resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
-          if (resp.status === 401) {
-            console.error(`❌ Schwab auth retry failed twice [user=${c.userId} app=${c.appKind}] — skipping candidate`);
-            // "trigger alert" = emit a loud log line; external alerting can hook into logs.
-          }
         }
         if (!resp.ok) continue;
         return await resp.json();
