@@ -78,7 +78,8 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
+/** Must match `ALERT_MIN_FILTER_HITS` in `server/storage.ts` (insert rejects < 5). */
+const LIVE_ALERT_FILTER_HITS_REQUIRED = 5;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let latestTradeCache: TimedCache<any | null> | null = null;
