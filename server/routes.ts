@@ -3302,7 +3302,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       blocked.finalGate++;
       signalsRejectedCount++;
       const bestHits = withHits.reduce((m, x) => Math.max(m, x.hits), 0);
-      console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_3_of_5 got_best=${bestHits}/5`);
+      console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_5_of_5 got_best=${bestHits}/5`);
       continue;
     }
     // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
