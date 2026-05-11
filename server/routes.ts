@@ -78,8 +78,10 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Must match `ALERT_MIN_FILTER_HITS` in `server/storage.ts` (insert rejects < 5). */
-const LIVE_ALERT_FILTER_HITS_REQUIRED = 5;
+/** Live scanner buffer gate (Friday behavior): require 3 of 5 conditions.
+ * Storage insert still enforces ALERT_MIN_FILTER_HITS=5 as a stricter emit gate.
+ */
+const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let latestTradeCache: TimedCache<any | null> | null = null;
