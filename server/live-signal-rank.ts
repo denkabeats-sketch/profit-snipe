@@ -12,6 +12,7 @@ import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
+import { optionTradeIsVisible } from "./option-trade-visible";
 
 const { optionTrades, brokerPaperOrders } = schema;
 
@@ -1181,6 +1182,18 @@ export function enqueueLiveSignalBuffer(
   }
 }
 
+/** Remove queued buffer rows for a symbol+direction (caller after finalist blocked post-pick). */
+export function removeLiveSignalBufferForSymbolDirection(symbol: string, direction: "CALL" | "PUT"): void {
+  const symU = String(symbol ?? "").toUpperCase();
+  for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
+    const b = liveSignalBuffer[i]!;
+    const d = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    if (String(b.trade.symbol ?? "").toUpperCase() === symU && d === direction) {
+      liveSignalBuffer.splice(i, 1);
+    }
+  }
+}
+
 /** @deprecated No-op; buffer depth is on SCANNER_TICK in routes. */
 export function logScannerHealthSnapshot(_extra: Record<string, unknown> = {}): void {
   /* quiet */
@@ -1256,7 +1269,8 @@ export async function selectBestBufferedSignal(
   logCapitalUtilizationThrottle(ctx);
   if (!canEmitWithinHourlyCap(nowMs, ctx.dailyCapitalUsed)) return null;
 
-  matured.sort((a, b) => b.score - a.score || b.queuedAt - a.queuedAt);
+  // Same score → prefer the entry that matured first (FIFO). Newer re-queues were monopolizing ties.
+  matured.sort((a, b) => b.score - a.score || a.queuedAt - b.queuedAt);
 
   const cooldownCutoff = new Date(nowMs - cooldownMs);
 
@@ -1269,6 +1283,7 @@ export async function selectBestBufferedSignal(
         eq(optionTrades.symbol, c.trade.symbol),
         eq(optionTrades.optionType, direction),
         gt(optionTrades.timestamp, cooldownCutoff),
+        optionTradeIsVisible(),
       ))
       .limit(1);
 
@@ -1283,6 +1298,11 @@ export async function selectBestBufferedSignal(
         decision: "BLOCKED",
         reason: "cooldown_symbol",
       });
+      // Drop stale queue rows: scanner already excludes visible cooldown; keep buffer aligned with emit gates.
+      removeLiveSignalBufferForSymbolDirection(String(c.trade.symbol ?? ""), direction);
+      console.warn(
+        `REJECT_REASON path=buffer_pick symbol=${String(c.trade.symbol ?? "")} direction=${direction} reason=cooldown_symbol_stale_queue`,
+      );
       continue;
     }
 

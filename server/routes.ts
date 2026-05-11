@@ -10,6 +10,7 @@ import {
   evaluateLiveAlertEmit,
   enqueueLiveSignalBuffer,
   selectBestBufferedSignal,
+  removeLiveSignalBufferForSymbolDirection,
   getRankThrottleContext,
   getLiveBufferStats,
   recordHourlyRankEmit,
@@ -5471,6 +5472,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         alertsSentToday: tctx.sentToday,
       });
       if (sidewaysSelected.blocked) {
+        removeLiveSignalBufferForSymbolDirection(
+          String(selected.trade.symbol ?? ""),
+          selDir,
+        );
+        console.warn(
+          `REJECT_REASON path=buffer_winner symbol=${selected.trade.symbol} direction=${selDir} reason=sideways_filter:${sidewaysSelected.reason ?? "unknown"}`,
+        );
         console.warn(
           `SIDEWAYS_BLOCK symbol=${selected.trade.symbol} path=buffer_winner reason=${sidewaysSelected.reason ?? "unknown"}`,
         );
@@ -5493,6 +5501,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const duplicateGateBuffered = await evaluateDuplicateAlertGate(selected.trade as any, selected.score, nowMs);
       if (duplicateGateBuffered.blocked) {
+        removeLiveSignalBufferForSymbolDirection(
+          String(selected.trade.symbol ?? ""),
+          selDir,
+        );
+        console.warn(
+          `REJECT_REASON path=buffer_winner symbol=${selected.trade.symbol} direction=${selDir} reason=${duplicateGateBuffered.reason ?? "symbol_cooldown"}`,
+        );
         duplicateAlertsBlockedCount += 1;
         scannerDiagnostics.rank.lastBlockReason = duplicateGateBuffered.reason ?? "duplicate";
         bumpRankBlockReason(duplicateGateBuffered.reason ?? "duplicate");
@@ -5503,6 +5518,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const reservation = await reserveDailyCapitalForEmit(db, etNow, selected.capital.cost);
       if (!reservation.ok) {
+        removeLiveSignalBufferForSymbolDirection(
+          String(selected.trade.symbol ?? ""),
+          selDir,
+        );
+        console.warn(
+          `REJECT_REASON path=buffer_winner symbol=${selected.trade.symbol} direction=${selDir} reason=capital_limit`,
+        );
         logAlertControlDecision({
           symbol: selected.trade.symbol,
           score: selected.score,
