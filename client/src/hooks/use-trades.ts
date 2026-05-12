@@ -23,7 +23,7 @@ function normalizeTradeRow(row: AnyRow): AnyRow {
 }
 
 export function useTrades(isPaused: boolean = false) {
-  const lastLoggedCountRef = useRef<number | null>(null);
+  const lastLoggedFeedSigRef = useRef<string | null>(null);
   return useQuery({
     queryKey: [api.trades.list.path],
     queryFn: async () => {
@@ -36,8 +36,9 @@ export function useTrades(isPaused: boolean = false) {
       const normalized = rows.map((r) => normalizeTradeRow(r));
       const c = normalized.length;
       const topId = normalized[0]?.id ?? normalized[0]?.symbol ?? "";
-      if (lastLoggedCountRef.current !== c) {
-        lastLoggedCountRef.current = c;
+      const sigKey = `${c}:${String(topId)}`;
+      if (lastLoggedFeedSigRef.current !== sigKey) {
+        lastLoggedFeedSigRef.current = sigKey;
         console.warn(`FRONTEND_TRADES_RECEIVED count=${c} top=${String(topId)}`);
       }
       return normalized as OptionTradesListResponse;

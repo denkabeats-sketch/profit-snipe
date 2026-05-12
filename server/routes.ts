@@ -3244,7 +3244,9 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       b.finalGate++;
       sigDelta++;
       const bestHits = withHits.reduce((m, x) => Math.max(m, x.hits), 0);
-      console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_5_of_5 got_best=${bestHits}/5`);
+      console.warn(
+        `REJECT_REASON code=require_5_of_5 symbol=${symbol} direction=${optionType} bestHits=${bestHits}`,
+      );
       return { trade: null, b, sigDelta };
     }
     // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
@@ -5155,6 +5157,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('CRITICAL') ||
         msg.includes('MEMORY') ||
         msg.includes('SCANNER_TICK') ||
+        msg.includes('REJECT_REASON') ||
+        msg.includes('CANDIDATE_CREATED') ||
+        msg.includes('BUFFER_INSERT') ||
         msg.includes('SCAN_QUALIFIED') ||
         msg.includes('SIDEWAYS_BLOCK') ||
         msg.includes('FINAL_SELECTION') ||
@@ -5192,6 +5197,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.warn(
         `SCAN_QUALIFIED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} sample=${sampleSyms || "none"}`,
       );
+      if (qualifiedTrades.length > 0) {
+        const symDir = qualifiedTrades
+          .map((t) => `${String(t.symbol ?? "").toUpperCase()}_${String(t.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}`)
+          .join(",");
+        console.warn(`CANDIDATE_CREATED count=${qualifiedTrades.length} syms=${symDir}`);
+        console.warn(`BUFFER_INSERT count=${qualifiedTrades.length} syms=${symDir}`);
+      }
 
       const sortMs = Date.now();
       const emitOrder = rankDisabled
@@ -5215,6 +5227,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           alertsSentToday: tctx.sentToday,
         });
         if (sideways.blocked) {
+          console.warn(
+            `REJECT_REASON code=sideways_filter symbol=${trade.symbol} detail=${sideways.reason ?? "unknown"}`,
+          );
           console.warn(
             `SIDEWAYS_BLOCK symbol=${trade.symbol} path=live_emit reason=${sideways.reason ?? "unknown"}`,
           );
@@ -5242,6 +5257,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         );
 
         if (!ev.ok) {
+          console.warn(
+            `REJECT_REASON code=rank_or_capital_gate symbol=${trade.symbol} reason=${ev.reason}`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5258,11 +5276,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const duplicateGate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
         if (duplicateGate.blocked) {
           duplicateAlertsBlockedCount += 1;
+          console.warn(
+            `REJECT_REASON code=duplicate_gate symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} detail=${duplicateGate.reason ?? "symbol_cooldown"}`,
+          );
           continue;
         }
 
         const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
         if (!reservation.ok) {
+          console.warn(
+            `REJECT_REASON code=capital_reservation symbol=${trade.symbol} reason=capital_limit`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
