@@ -17,7 +17,6 @@ import {
   logAlertControlDecision,
   getDailyCapitalLimitUsd,
   ALERT_SYSTEM_VERSION,
-  getSignalFlowMetrics,
 } from "./live-signal-rank";
 import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./memory-manager";
 import { api } from "@shared/routes";
@@ -2755,9 +2754,7 @@ async function updateRealPriceState(): Promise<void> {
 
 // ---------------------------------------------------------------------------
 // Trade generator — only emits a trade when at least 3 of 5 conditions are satisfied.
-// Tries up to MAX_ATTEMPTS candidates per interval; skips cycle if none qualify.
 // ---------------------------------------------------------------------------
-const MAX_ATTEMPTS = 20;
 
 // Quality thresholds — compromise between strict backtest settings and the
 // more active behavior you liked this morning.
@@ -5218,138 +5215,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         scannerDiagnostics.lastOutcome = "qualified";
       }
 
-      if (rankDisabled) {
-        const trade = qualifiedTrades[0];
-        if (!trade) return;
-        const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
-        const recentSameSymbol = await db
-          .select({ timestamp: optionTrades.timestamp })
-          .from(optionTrades)
-          .where(and(
-            eq(optionTrades.symbol, trade.symbol),
-            eq(optionTrades.optionType, String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"),
-            gt(optionTrades.timestamp, cutoff),
-            optionTradeIsVisible(),
-          ))
-          .orderBy(desc(optionTrades.timestamp))
-          .limit(1);
-        if (recentSameSymbol.length > 0) {
-          const nowRankOff = Date.now();
-          const lastTs = new Date(recentSameSymbol[0]!.timestamp as Date).getTime();
-          const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (nowRankOff - lastTs)) / 60_000));
-          const direction = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-          logSymbolCooldownSkip(`${String(trade.symbol).toUpperCase()}_${direction}`, remainMin, "rank_disabled_precheck");
-          return;
-        }
-
-        const atMs = Date.now();
-        const ranked = computeLiveSignalScore(trade, atMs);
-        const tctx = await getRankThrottleContext(db, etNow, atMs);
-        const sideways = await evaluateSidewaysPreTradeFilter({
-          trade: trade as any,
-          score: ranked.score,
-          alertsSentToday: tctx.sentToday,
-        });
-        if (sideways.blocked) {
-          console.warn(
-            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=rank_disabled reason=${sideways.reason ?? "unknown"}`,
-          );
-          logAlertControlDecision({
-            symbol: trade.symbol,
-            score: ranked.score,
-            label: ranked.label,
-            tradeCost: estimateLiveTradeCapitalUsd(trade),
-            dailyCapitalUsed: tctx.dailyCapitalUsed,
-            alertsSentToday: tctx.sentToday,
-            decision: "BLOCKED",
-            reason: `sideways_filter:${sideways.reason}`,
-          });
-          scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sideways.reason}`;
-          bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
-          scannerDiagnostics.lastOutcome = "rank_blocked";
-          return;
-        }
-        const ev = await evaluateLiveAlertEmit(
-          db,
-          etNow,
-          { ...trade, symbol: trade.symbol },
-          ranked.score,
-          ranked.label,
-          atMs,
-          tctx,
-        );
-        scannerDiagnostics.rank.lastScore = ranked.score;
-        scannerDiagnostics.rank.lastLabel = ranked.label;
-        scannerDiagnostics.rank.sentTodayAtLastDecision = ev.alertsSentToday;
-        scannerDiagnostics.rank.floorAtLastDecision = ev.floor;
-
-        if (!ev.ok) {
-          scannerDiagnostics.rank.lastBlockReason = ev.reason;
-          bumpRankBlockReason(ev.reason);
-          scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
-          scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
-          scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
-            0,
-            getDailyCapitalLimitUsd() - ev.dailyCapitalUsed,
-          );
-          if (ev.reason === "capital_limit") {
-            scannerDiagnostics.lastOutcome = "capital_blocked";
-          } else {
-            scannerDiagnostics.lastOutcome = "rank_blocked";
-          }
-          return;
-        }
-
-        const duplicateGateImmediate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
-        if (duplicateGateImmediate.blocked) {
-          duplicateAlertsBlockedCount += 1;
-          scannerDiagnostics.rank.lastBlockReason = duplicateGateImmediate.reason ?? "duplicate";
-          bumpRankBlockReason(duplicateGateImmediate.reason ?? "duplicate");
-          scannerDiagnostics.lastOutcome = "rank_blocked";
-          return;
-        }
-
-        scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
-        scannerDiagnostics.rank.capitalRemainingUsd = ev.remainingAfter;
-        scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
-        scannerDiagnostics.rank.lastCapitalReason = null;
-        scannerDiagnostics.rank.lastBlockReason = null;
-
-        const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
-        if (!reservation.ok) {
-          logAlertControlDecision({
-            symbol: trade.symbol,
-            score: ranked.score,
-            label: ranked.label,
-            tradeCost: ev.tradeCost,
-            dailyCapitalUsed: reservation.alreadyAllocatedUsd + reservation.pendingReservedUsd,
-            alertsSentToday: ev.alertsSentToday,
-            decision: "BLOCKED",
-            reason: "capital_limit",
-          });
-          scannerDiagnostics.lastOutcome = "capital_blocked";
-          return;
-        }
-        console.warn(
-          `FINAL_SELECTION symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} score=${ranked.score}`,
-        );
-        try {
-          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, (trade.filterHits || 5) < 5);
-        } finally {
-          releaseDailyCapitalReservation(etNow, ev.tradeCost);
-        }
-        return;
-      }
-
       const sortMs = Date.now();
-      const rankedOrder = [...qualifiedTrades]
-        .map((trade) => ({
-          trade,
-          ranked: computeLiveSignalScore(trade, sortMs),
-        }))
-        .sort((a, b) => b.ranked.score - a.ranked.score);
+      const emitOrder = rankDisabled
+        ? qualifiedTrades
+        : [...qualifiedTrades]
+            .map((trade) => ({
+              trade,
+              ranked: computeLiveSignalScore(trade, sortMs),
+            }))
+            .sort((a, b) => b.ranked.score - a.ranked.score)
+            .map(({ trade }) => trade);
 
-      for (const { trade } of rankedOrder) {
+      for (const trade of emitOrder) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
         let tctx = await getRankThrottleContext(db, etNow, atMs);
@@ -5361,7 +5238,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         });
         if (sideways.blocked) {
           console.warn(
-            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=scanner_emit reason=${sideways.reason ?? "unknown"}`,
+            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=live_emit reason=${sideways.reason ?? "unknown"}`,
           );
           logAlertControlDecision({
             symbol: trade.symbol,
@@ -6006,7 +5883,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
       const priced = Object.keys(prices).length;
       const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
-      const flow = getSignalFlowMetrics();
       const etDate = todayET();
       const [tradesSavedToday, fiveOfFiveSavedToday, alertsSentToday] = await Promise.all([
         db
@@ -6085,9 +5961,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         connectedSchwabUsers: connectedUsers,
         diagnostics: scannerDiagnostics,
         debug: {
-          signalsScannedToday: flow.signalsGenerated,
           fiveOfFiveStrictAlertsToday: fiveOfFiveSavedToday,
-          alertsSent: flow.alertsSent,
           rankedAlertsSentToday: alertsSentToday,
           duplicatesBlocked: duplicateAlertsBlockedCount,
           tradesSaved: tradesSavedToday,

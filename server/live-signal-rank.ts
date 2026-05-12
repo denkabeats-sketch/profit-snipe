@@ -18,32 +18,6 @@ const { optionTrades, brokerPaperOrders } = schema;
 /** DEPLOY-MARKER: reverted live pipeline base 57f1b7e + stripped runtime failsafe layers (bump on control-plane edits). */
 export const ALERT_SYSTEM_VERSION = "v2.5-revert57f1";
 
-/** Counters for `/api/scanner/health` only (no relax / dry-state machinery). */
-export type SignalFlowMetrics = {
-  signalsGenerated: number;
-  signalsBlocked: number;
-  alertsSent: number;
-  lastAlertTime: number;
-};
-
-const signalMetrics: SignalFlowMetrics = {
-  signalsGenerated: 0,
-  signalsBlocked: 0,
-  alertsSent: 0,
-  lastAlertTime: 0,
-};
-
-export function getSignalFlowMetrics(): SignalFlowMetrics {
-  return { ...signalMetrics };
-}
-
-export function resetSignalFlowMetrics(): void {
-  signalMetrics.signalsGenerated = 0;
-  signalMetrics.signalsBlocked = 0;
-  signalMetrics.alertsSent = 0;
-  signalMetrics.lastAlertTime = 0;
-}
-
 type Db = NodePgDatabase<typeof schema>;
 
 function toNum(v: unknown): number {
