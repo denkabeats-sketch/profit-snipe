@@ -246,7 +246,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       qc.invalidateQueries({ queryKey: ["/api/pnl-summary"] });
       qc.invalidateQueries({ queryKey: ["/api/score-buckets"] });
       qc.invalidateQueries({ queryKey: ["/api/session-review"] });
-      qc.invalidateQueries({ queryKey: ["/api/scanner/health"] });
       qc.invalidateQueries({ queryKey: ["/api/backfill/stats"] });
     },
   });
@@ -298,7 +297,6 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       qc.invalidateQueries({ queryKey: ["/api/pnl-summary"] });
       qc.invalidateQueries({ queryKey: ["/api/score-buckets"] });
       qc.invalidateQueries({ queryKey: ["/api/session-review"] });
-      qc.invalidateQueries({ queryKey: ["/api/scanner/health"] });
       qc.invalidateQueries({ queryKey: ["/api/backfill/stats"] });
       toast({ title: "Alerts cleared", description: "Alert history is hidden from the UI; live scanning continues." });
     },

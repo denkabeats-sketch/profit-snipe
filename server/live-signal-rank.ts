@@ -15,7 +15,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 
 const { optionTrades, brokerPaperOrders } = schema;
 
-/** DEPLOY-MARKER: reverted live pipeline base 57f1b7e + stripped runtime failsafe layers (bump on control-plane edits). */
+/** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
 export const ALERT_SYSTEM_VERSION = "v2.5-revert57f1";
 
 type Db = NodePgDatabase<typeof schema>;

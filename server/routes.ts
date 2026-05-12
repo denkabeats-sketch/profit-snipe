@@ -2773,52 +2773,7 @@ const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
-// Throttle for the MEMORY_PRESSURE warning emitted from /api/scanner/health.
-// Without throttling, a sustained pressure event would flood logs (the panel
-// polls every 10s).
-let lastMemoryPressureLogAt = 0;
-const scannerDiagnostics: {
-  lastRunAt: number;
-  activeSymbols: number;
-  blocked: Record<string, number>;
-  lastOutcome: "no_active_symbols" | "blocked" | "qualified" | "rank_blocked" | "capital_blocked";
-  rank: {
-    blockedReasonCounts: Record<string, number>;
-    lastBlockReason: string | null;
-    lastScore: number | null;
-    lastLabel: string | null;
-    sentTodayAtLastDecision: number | null;
-    floorAtLastDecision: number | null;
-    capitalUsedUsd: number | null;
-    capitalRemainingUsd: number | null;
-    lastTradeCostUsd: number | null;
-    lastCapitalReason: string | null;
-  };
-} = {
-  lastRunAt: 0,
-  activeSymbols: 0,
-  blocked: {},
-  lastOutcome: "blocked",
-  rank: {
-    blockedReasonCounts: {},
-    lastBlockReason: null,
-    lastScore: null,
-    lastLabel: null,
-    sentTodayAtLastDecision: null,
-    floorAtLastDecision: null,
-    capitalUsedUsd: null,
-    capitalRemainingUsd: null,
-    lastTradeCostUsd: null,
-    lastCapitalReason: null,
-  },
-};
-
-function bumpRankBlockReason(reason: string | null | undefined): void {
-  if (!reason) return;
-  const k = String(reason);
-  scannerDiagnostics.rank.blockedReasonCounts[k] =
-    (scannerDiagnostics.rank.blockedReasonCounts[k] ?? 0) + 1;
-}
+let lastScannerCycleAt = 0;
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
@@ -2958,7 +2913,7 @@ type ScannerQualifiedTrade = {
 
 /** Qualify every active symbol each tick when possible; emits flow fans out from this list. */
 async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
-  scannerDiagnostics.lastRunAt = Date.now();
+  lastScannerCycleAt = Date.now();
   const now = Date.now();
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
@@ -2993,10 +2948,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   }
 
   const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
-  scannerDiagnostics.activeSymbols = activeSymbols.length;
   if (activeSymbols.length === 0) {
-    scannerDiagnostics.lastOutcome = "no_active_symbols";
-    scannerDiagnostics.blocked = { noActiveSymbols: 1 };
     if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrades: 0 active symbols (ORB not locked or no prices)");
     return [];
   }
@@ -3050,7 +3002,35 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
   const trades: ScannerQualifiedTrade[] = [];
 
-  for (const symbol of symbolScanOrder) {
+  type ScannerBlockTally = typeof blocked;
+  const emptyScannerBlockTally = (): ScannerBlockTally => ({
+    noBar: 0,
+    insideOrb: 0,
+    cooldown: 0,
+    directionLock: 0,
+    regime: 0,
+    minStock: 0,
+    noContracts: 0,
+    noQualifying: 0,
+    imbalance: 0,
+    finalGate: 0,
+    dte: 0,
+    zeroDte: 0,
+    liquidity: 0,
+    atmDistance: 0,
+    premium: 0,
+    momentum: 0,
+  });
+  const mergeScannerBlockTally = (into: ScannerBlockTally, from: ScannerBlockTally) => {
+    (Object.keys(into) as (keyof ScannerBlockTally)[]).forEach((k) => {
+      into[k] += from[k];
+    });
+  };
+
+  const partResults = await Promise.all(
+    symbolScanOrder.map(async (symbol) => {
+      const b = emptyScannerBlockTally();
+      let sigDelta = 0;
 
     // ── ORB GATE: already guaranteed by activeSymbols filter above ──
     const orbHigh = lockedOrbHigh[symbol]!;
@@ -3069,10 +3049,10 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (!lastClosedBar && Number.isFinite(S) && S != null && S > 0) {
       lastClosedBar = { close: S, high: S, low: S };
     }
-    if (!lastClosedBar) { blocked.noBar++; continue; }
+    if (!lastClosedBar) { b.noBar++; return { trade: null, b, sigDelta }; }
     if (!Number.isFinite(S) || S == null || S <= 0) {
-      blocked.noBar++;
-      continue;
+      b.noBar++;
+      return { trade: null, b, sigDelta };
     }
     const close5m = lastClosedBar.close;
     const high5m = lastClosedBar.high;
@@ -3110,8 +3090,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         breakPct = dn;
       }
     } else {
-      blocked.insideOrb++;
-      continue;
+      b.insideOrb++;
+      return { trade: null, b, sigDelta };
     }
 
     // Primary ORB signal is the last closed 5m breakout candle.
@@ -3120,33 +3100,33 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const ORB_REVERSAL_TOL = 0.0025; // 0.25%
     if (isCall) {
       const reversed = S < orbHigh * (1 - ORB_REVERSAL_TOL);
-      if (reversed) { blocked.insideOrb++; continue; }
+      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta }; }
     } else {
       const reversed = S > orbLow * (1 + ORB_REVERSAL_TOL);
-      if (reversed) { blocked.insideOrb++; continue; }
+      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta }; }
     }
 
-    if (!Number.isFinite(breakPct)) continue;
+    if (!Number.isFinite(breakPct)) return { trade: null, b, sigDelta };
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
     const regime = SCANNER_IGNORE_MARKET_REGIME ? ("NEUTRAL" as const) : getMarketRegime();
-    if (regime === "BULL" && !isCall) { blocked.regime++; continue; }
-    if (regime === "BEAR" && isCall) { blocked.regime++; continue; }
+    if (regime === "BULL" && !isCall) { b.regime++; return { trade: null, b, sigDelta }; }
+    if (regime === "BEAR" && isCall) { b.regime++; return { trade: null, b, sigDelta }; }
 
     const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-    if (close5m < minStock) { blocked.minStock++; continue; }
+    if (close5m < minStock) { b.minStock++; return { trade: null, b, sigDelta }; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
     const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
     // Per-symbol+direction cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
     if (symbolsInCooldown.has(cooldownKey)) {
-      blocked.cooldown++;
+      b.cooldown++;
       const lastTs = cooldownLastEmitBySymbol.get(cooldownKey);
       if (lastTs !== undefined) {
         const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - lastTs)) / 60_000));
         logSymbolCooldownSkip(cooldownKey, remainMin, "scanner");
       }
-      continue;
+      return { trade: null, b, sigDelta };
     }
 
     // ── LIVE OPTION FLOW: Schwab option chains (includeQuotes=true) ──
@@ -3157,8 +3137,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
-      blocked.noContracts++;
-      continue;
+      b.noContracts++;
+      return { trade: null, b, sigDelta };
     }
 
     if (contracts.length === 0 && Date.now() % 90000 < 5000) {
@@ -3179,24 +3159,24 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const qualifying = contracts.filter((c) => {
       const dte = contractDte(c);
       if (dte === 0) {
-        blocked.zeroDte++;
+        b.zeroDte++;
         return false;
       }
       if (dte < MIN_DTE || dte > MAX_DTE) {
-        blocked.dte++;
+        b.dte++;
         return false;
       }
       if (c.premium < dynamicMinPremium || c.premium > MAX_PREMIUM) {
-        blocked.premium++;
+        b.premium++;
         return false;
       }
       const atmDist = Math.abs(c.strikePrice - S) / S;
       if (atmDist < MIN_ATM_DISTANCE || atmDist > MAX_ATM_DISTANCE) {
-        blocked.atmDistance++;
+        b.atmDistance++;
         return false;
       }
       if (c.volume < MIN_CONTRACT_VOLUME || c.openInterest < MIN_CONTRACT_OI) {
-        blocked.liquidity++;
+        b.liquidity++;
         return false;
       }
       if (!basicOk(c)) return false;
@@ -3211,7 +3191,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     });
 
     if (qualifying.length === 0) {
-      blocked.noQualifying++;
+      b.noQualifying++;
       if (Date.now() % 90000 < 5000 && contracts.length > 0) {
         let failGamma = 0, failVolOI = 0, failNotional = 0, failBlock = 0;
         for (const c of contracts) {
@@ -3245,7 +3225,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           },
         );
       }
-      continue;
+      return { trade: null, b, sigDelta };
     }
 
     // Hard live-alert requirement: public/live alerts must be 5/5 only.
@@ -3261,11 +3241,11 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }));
     const eligibleHits = withHits.filter((x) => x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED);
     if (eligibleHits.length === 0) {
-      blocked.finalGate++;
-      signalsRejectedCount++;
+      b.finalGate++;
+      sigDelta++;
       const bestHits = withHits.reduce((m, x) => Math.max(m, x.hits), 0);
       console.warn(`BLOCKED ALERT ${symbol} ${optionType} - reason=require_5_of_5 got_best=${bestHits}/5`);
-      continue;
+      return { trade: null, b, sigDelta };
     }
     // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
     const selected = [...eligibleHits]
@@ -3319,7 +3299,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       filterHits: finalHits,
     });
 
-    trades.push({
+    const row: ScannerQualifiedTrade = {
       symbol,
       strikePrice:       selectedBest.strikePrice.toFixed(2),
       expirationDate:    selectedBest.expirationDate,
@@ -3334,17 +3314,21 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       openingHigh:       orbHigh.toFixed(2),
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
-    });
-    continue;
+    };
+    return { trade: row, b, sigDelta };
+    }),
+  );
+  for (const pr of partResults) {
+    if (pr.trade) trades.push(pr.trade);
+    mergeScannerBlockTally(blocked, pr.b);
+    signalsRejectedCount += pr.sigDelta;
   }
 
   if (now - lastScannerDiagLogAt > 60_000) {
     lastScannerDiagLogAt = now;
     console.log("ℹ️ Scanner blocked breakdown:", blocked);
   }
-  scannerDiagnostics.blocked = { ...blocked };
   if (trades.length === 0) {
-    scannerDiagnostics.lastOutcome = "blocked";
     return [];
   }
   return trades;
@@ -5195,8 +5179,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const etNow = todayET();
       const pauseRemainingMs = await getLossStreakPauseRemainingMs(Date.now());
       if (pauseRemainingMs > 0) {
-        scannerDiagnostics.lastOutcome = "blocked";
-        scannerDiagnostics.blocked = { lossStreakPause: 1 };
         console.warn(`SCAN_QUALIFIED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
         return;
       }
@@ -5210,10 +5192,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.warn(
         `SCAN_QUALIFIED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} sample=${sampleSyms || "none"}`,
       );
-
-      if (qualifiedTrades.length > 0) {
-        scannerDiagnostics.lastOutcome = "qualified";
-      }
 
       const sortMs = Date.now();
       const emitOrder = rankDisabled
@@ -5250,7 +5228,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             decision: "BLOCKED",
             reason: `sideways_filter:${sideways.reason}`,
           });
-          bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
           continue;
         }
 
@@ -5263,42 +5240,26 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           atMs,
           tctx,
         );
-        scannerDiagnostics.rank.lastScore = ranked.score;
-        scannerDiagnostics.rank.lastLabel = ranked.label;
-        scannerDiagnostics.rank.sentTodayAtLastDecision = ev.alertsSentToday;
-        scannerDiagnostics.rank.floorAtLastDecision = ev.floor;
 
         if (!ev.ok) {
-          scannerDiagnostics.rank.lastBlockReason = ev.reason;
-          bumpRankBlockReason(ev.reason);
-          scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
-          scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
-          scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
-            0,
-            getDailyCapitalLimitUsd() - ev.dailyCapitalUsed,
-          );
-          if (ev.reason === "capital_limit") {
-            scannerDiagnostics.lastOutcome = "capital_blocked";
-          } else {
-            scannerDiagnostics.lastOutcome = "rank_blocked";
-          }
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: ev.tradeCost,
+            dailyCapitalUsed: ev.dailyCapitalUsed,
+            alertsSentToday: ev.alertsSentToday,
+            decision: "BLOCKED",
+            reason: ev.reason,
+          });
           continue;
         }
 
         const duplicateGate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
         if (duplicateGate.blocked) {
           duplicateAlertsBlockedCount += 1;
-          scannerDiagnostics.rank.lastBlockReason = duplicateGate.reason ?? "duplicate";
-          bumpRankBlockReason(duplicateGate.reason ?? "duplicate");
-          scannerDiagnostics.lastOutcome = "rank_blocked";
           continue;
         }
-
-        scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
-        scannerDiagnostics.rank.capitalRemainingUsd = ev.remainingAfter;
-        scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
-        scannerDiagnostics.rank.lastCapitalReason = null;
-        scannerDiagnostics.rank.lastBlockReason = null;
 
         const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
         if (!reservation.ok) {
@@ -5312,7 +5273,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             decision: "BLOCKED",
             reason: "capital_limit",
           });
-          scannerDiagnostics.lastOutcome = "capital_blocked";
           continue;
         }
 
@@ -5327,13 +5287,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
         emittedThisTick += 1;
 
-        tctx = await getRankThrottleContext(db, etNow, Date.now());
-        scannerDiagnostics.rank.sentTodayAtLastDecision = tctx.sentToday;
-        scannerDiagnostics.rank.capitalUsedUsd = tctx.dailyCapitalUsed;
-        scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
-          0,
-          getDailyCapitalLimitUsd() - tctx.dailyCapitalUsed,
-        );
+        await getRankThrottleContext(db, etNow, Date.now());
       }
 
       if (qualifiedTrades.length > 0 && emittedThisTick === 0) {
@@ -5883,127 +5837,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
       const priced = Object.keys(prices).length;
       const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
-      const etDate = todayET();
-      const [tradesSavedToday, fiveOfFiveSavedToday, alertsSentToday] = await Promise.all([
-        db
-          .select({ c: sql<number>`count(*)::int` })
-          .from(optionTrades)
-          .where(and(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`, optionTradeIsVisible()))
-          .then((rows) => Number(rows[0]?.c ?? 0)),
-        db
-          .select({ c: sql<number>`count(*)::int` })
-          .from(optionTrades)
-          .where(and(
-            sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`,
-            sql`coalesce(${optionTrades.filterHits}, 0) >= 5`,
-            optionTradeIsVisible(),
-          ))
-          .then((rows) => Number(rows[0]?.c ?? 0)),
-        countRankedAlertsEtDate(db, etDate),
-      ]);
-      const rowsRenderedHint = await storage.getLatestTrades(50).then((rows) => rows.length).catch(() => 0);
-      const volumeRowsUsed = await storage.getLatestTrades(600).then((rows) => {
-        const set = new Set<string>();
-        for (const r of rows) {
-          const symbol = String((r as any).symbol ?? "").toUpperCase();
-          if (!symbol) continue;
-          const vol = Number((r as any).volume ?? 0);
-          if (vol > 0) set.add(symbol);
-        }
-        return set.size;
-      }).catch(() => 0);
-      const latestTrade = await storage.getLatestTrades(1).then((rows) => rows[0] ?? null).catch(() => null);
-      const memUsage = process.memoryUsage();
-      const heapMb = Math.round(memUsage.heapUsed / 1024 / 1024);
-      const rssMb = Math.round(memUsage.rss / 1024 / 1024);
-      const heapTotalMb = Math.round(memUsage.heapTotal / 1024 / 1024);
-      const arrayBuffersMb = Math.round((memUsage.arrayBuffers ?? 0) / 1024 / 1024);
-      const externalMb = Math.round((memUsage.external ?? 0) / 1024 / 1024);
-      // Node 17+ exposes the active handle/resource list. Use it best-effort
-      // so a regression that leaks intervals or open sockets surfaces here.
-      let activeIntervals = 0;
-      let activeTimers = 0;
-      let activeSockets = 0;
-      try {
-        const fn = (process as any).getActiveResourcesInfo as undefined | (() => string[]);
-        if (typeof fn === "function") {
-          const list = fn();
-          for (const r of list) {
-            if (r === "Immediate" || r === "Timeout") activeTimers++;
-            else if (r === "TCPServerWrap" || r === "TCPSocketWrap" || r === "TCPWRAP") activeSockets++;
-            else if (r === "TickObject") { /* noise, skip */ }
-          }
-          // Intervals are reported as "Timeout" by Node — we cannot distinguish
-          // setInterval from setTimeout via this API. activeTimers is the union.
-          activeIntervals = activeTimers;
-        }
-      } catch { /* best-effort only */ }
-      // Memory pressure thresholds (tunable via env). Defaults sized for a 512 MB
-      // Render plan: warn at 380 MB heap and 460 MB rss so we still have ~50 MB
-      // breathing room before the platform OOM-kills the process.
-      const heapWarnMb = Number(process.env.MEMORY_HEAP_WARN_MB ?? 380);
-      const rssWarnMb = Number(process.env.MEMORY_RSS_WARN_MB ?? 460);
-      const memoryPressure = heapMb >= heapWarnMb || rssMb >= rssWarnMb;
-      if (memoryPressure) {
-        // Throttle: only warn every 60s so we don't fill logs while pressure
-        // is sustained.
-        const nowMs = Date.now();
-        if (nowMs - lastMemoryPressureLogAt > 60_000) {
-          lastMemoryPressureLogAt = nowMs;
-          console.warn(`MEMORY_PRESSURE heap=${heapMb}MB (warn>=${heapWarnMb}) rss=${rssMb}MB (warn>=${rssWarnMb}) heapTotal=${heapTotalMb}MB external=${externalMb}MB uptime=${Math.round(process.uptime())}s`);
-        }
-      }
       const out = {
         ok: true,
         marketOpen: isMarketOpen(),
         pricedSymbols: priced,
         orbLockedSymbols: locked,
         connectedSchwabUsers: connectedUsers,
-        diagnostics: scannerDiagnostics,
-        debug: {
-          fiveOfFiveStrictAlertsToday: fiveOfFiveSavedToday,
-          rankedAlertsSentToday: alertsSentToday,
-          duplicatesBlocked: duplicateAlertsBlockedCount,
-          tradesSaved: tradesSavedToday,
-          tradesReturnedByApi: rowsRenderedHint,
-          volumeRowsUsed,
-          uiRowsRenderedHint: rowsRenderedHint,
-          lastTradeSymbol: latestTrade?.symbol ?? null,
-          lastTradeTime: latestTrade?.timestamp ?? null,
-          activeTab: "ALL/CALLS/PUTS",
-          // Operations diagnostics panel:
-          memory: {
-            heapUsedMb: heapMb,
-            heapTotalMb,
-            rssMb,
-            externalMb,
-            arrayBuffersMb,
-            uptimeSec: Math.round(process.uptime()),
-            pressure: memoryPressure,
-            heapWarnMb,
-            rssWarnMb,
-            activeIntervals,
-            activeTimers,
-            activeSockets,
-            // Internal cache sizes (bounded); surfaced for memory regression visibility.
-            cacheSizes: {
-              contractCacheSymbols: Object.keys(contractCache).length,
-              ohlcCacheSymbols: Object.keys(ohlcCache).length,
-              sidewaysCacheSymbols: sidewaysBySymbolCache.size,
-              lastAlertTimeKeys: Object.keys(lastAlertTime).length,
-              schwabTokenUsers: schwabTokensByUserId.size,
-              schwabPaperTokenUsers: schwabPaperTokensByUserId.size,
-              rankBlockReasonKeys: Object.keys(scannerDiagnostics.rank.blockedReasonCounts).length,
-            },
-          },
-          lastTickAt: scannerDiagnostics.lastRunAt,
-          feedHealth: {
-            schwabUsers: connectedUsers,
-            pricedSymbols: priced,
-            orbLockedSymbols: locked,
-            marketOpen: isMarketOpen(),
-          },
-        },
+        symbolsMonitored: SYMBOLS.length,
+        lastScanCycleAt: lastScannerCycleAt,
       };
       scannerHealthCache = { value: out, expiresAt: Date.now() + 5_000 };
       res.json(out);
@@ -6013,7 +5854,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   // Daily summary: per-ET-date aggregate over the last N sessions for multi-day validation.
-  // Used by the dashboard diagnostics panel + by humans comparing trend / sideways / volatile / news days.
   let dailySummaryCache: { value: any; expiresAt: number } | null = null;
   app.get("/api/daily-summary", async (req, res) => {
     try {
@@ -6677,7 +6517,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           "max_drawdown_pct = worst single closed trade pnl% for the day (negative number).",
           "best_hour_et = ET hour with highest win rate (tie-break: most closed trades).",
           "capital_used = sum(premium * 100) over all alerts that day; sizing currently 1 contract.",
-          "Crashes/memory: live snapshot at /api/scanner/health; crash counts via Render logs.",
+          "Crashes/memory: check Render logs and host metrics.",
         ],
       };
       sessionReviewCache = { value: out, expiresAt: Date.now() + 30_000 };
@@ -6726,7 +6566,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const flowTapeSample = largeFlowTapeCache.data.slice(0, 8);
       return res.json({
         phase1_raw_samples: schwabDebugSamples.slice(-12),
-        phase2_pipeline: {
+        phase2_live: {
           alert_system_version: ALERT_SYSTEM_VERSION,
           parsed_live_prices_count: Object.keys(livePrices).length,
           parsed_live_prices_sample: Object.entries(livePrices).slice(0, 8).map(([symbol, price]) => ({ symbol, price })),
@@ -6736,7 +6576,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           ui_orb_payload_sample: orbSample,
           ui_trades_payload_sample: latestTrades,
           stored_backtest_positions_sample: latestPositions,
-          scanner_diagnostics: scannerDiagnostics,
+          last_scan_cycle_at: lastScannerCycleAt,
         },
       });
     } catch (err) {
@@ -7186,9 +7026,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({
       ok: true,
       ...getTradesFeedDiagnosticsSnapshot(),
-      scannerLastRunAt: scannerDiagnostics.lastRunAt ?? null,
+      scannerLastRunAt: lastScannerCycleAt || null,
       scannerLastTickAgeMs:
-        scannerDiagnostics.lastRunAt != null ? Date.now() - scannerDiagnostics.lastRunAt : null,
+        lastScannerCycleAt > 0 ? Date.now() - lastScannerCycleAt : null,
     });
   });
 
@@ -7478,9 +7318,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     const feedsConnected =
       schwabTokensByUserId.size + schwabPaperTokensByUserId.size > 0;
-    const lastRunAt = scannerDiagnostics.lastRunAt;
+    const lastRunAt = lastScannerCycleAt;
     const lastTickAgeMs =
-      typeof lastRunAt === "number" ? Date.now() - lastRunAt : null;
+      lastRunAt > 0 ? Date.now() - lastRunAt : null;
     const scannerStillRunning =
       lastTickAgeMs != null && lastTickAgeMs < 180_000;
 
@@ -7608,7 +7448,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const isMarketOpenNow = isMarketOpen();
       
       const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
-      const pricedSymbols = Object.keys(prices).length;
+      const pricedSymbols = Object.keys(livePrices).length;
       const orbLocked = Object.keys(lockedOrbHigh).length;
       
       const scannerState = {
@@ -7627,9 +7467,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           required: minutesSinceOpen >= 15,
           canScan: activeSymbols.length > 0
         },
-        diagnostics: scannerDiagnostics,
-        lastScannerRun: scannerDiagnostics.lastRunAt ? new Date(scannerDiagnostics.lastRunAt).toISOString() : null,
-        recentTrades: 0 // Will be populated if needed
+        last_scan_cycle_at: lastScannerCycleAt,
       };
       
       console.log("SCANNER DEBUG:", JSON.stringify(scannerState, null, 2));
