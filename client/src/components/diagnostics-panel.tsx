@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Card } from "./ui-elements";
-import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Target, Timer, TrendingUp } from "lucide-react";
+import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Target, TrendingUp } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { apiRequest } from "@/lib/queryClient";
 
@@ -91,9 +91,6 @@ interface ScannerHealthResponse {
     rank?: {
       qualifiedCandidates?: number;
       blockedByRank?: number;
-      bufferSize?: number;
-      bufferMaxScore?: number | null;
-      bufferMaxCapacity?: number | null;
       lastBlockReason?: string | null;
       lastScore?: number | null;
       lastLabel?: string | null;
@@ -124,9 +121,6 @@ interface ScannerHealthResponse {
       heapWarnMb?: number;
       rssWarnMb?: number;
       bufferSizes?: {
-        liveSignalBuffer?: number;
-        liveSignalBufferMax?: number;
-        alertEmitDelaySamples?: number;
         contractCacheSymbols?: number;
         ohlcCacheSymbols?: number;
         sidewaysCacheSymbols?: number;
@@ -136,7 +130,6 @@ interface ScannerHealthResponse {
         scannerBlockReasonKeys?: number;
       };
     };
-    alertDelayMs?: { avg: number | null; p50: number | null; p95: number | null; samples: number };
     blockedReasonCounts?: Record<string, number>;
     lastTickAt?: number;
     feedHealth?: {
@@ -156,13 +149,6 @@ function formatRelative(ts?: number | string | null): string {
   if (ageSec < 60) return `${ageSec}s ago`;
   if (ageSec < 3600) return `${Math.round(ageSec / 60)}m ago`;
   return `${Math.round(ageSec / 3600)}h ago`;
-}
-
-function formatMs(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms)) return "—";
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${(ms / 60_000).toFixed(1)}m`;
 }
 
 export function DiagnosticsPanel() {
@@ -228,12 +214,12 @@ export function DiagnosticsPanel() {
           </span>
         </div>
         <div className="flex flex-col gap-0.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Buffered</span>
+          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Last rank</span>
           <span className="text-base font-bold text-foreground">
-            {isLoading ? "…" : `${rank?.bufferSize ?? 0}/${rank?.bufferMaxCapacity ?? "—"}`}
+            {isLoading ? "…" : (rank?.lastScore != null ? String(rank.lastScore) : "—")}
           </span>
           <span className="text-[8px] text-muted-foreground">
-            top score: {rank?.bufferMaxScore ?? "—"}
+            floor {rank?.floorAtLastDecision ?? "—"} · {rank?.lastLabel ?? "—"}
           </span>
         </div>
         <div className="flex flex-col gap-0.5 p-2 rounded-md bg-background/40 border border-border/30">
@@ -282,13 +268,14 @@ export function DiagnosticsPanel() {
         </div>
       ) : null}
 
-      {/* Avg delay */}
       <div className="mt-2 grid grid-cols-3 gap-2 text-[10px] font-mono">
         <div className="flex items-center gap-1.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <Timer className="w-3 h-3 text-blue-400 shrink-0" />
+          <Target className="w-3 h-3 text-blue-400 shrink-0" />
           <div className="flex flex-col">
-            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">Avg Delay</span>
-            <span className="font-bold text-foreground">{formatMs(debug?.alertDelayMs?.avg)}</span>
+            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">Active floor</span>
+            <span className="font-bold text-foreground">
+              {isLoading ? "…" : (rank?.floorAtLastDecision != null ? String(rank.floorAtLastDecision) : "—")}
+            </span>
           </div>
         </div>
         <div className="flex items-center gap-1.5 p-2 rounded-md bg-background/40 border border-border/30">

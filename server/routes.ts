@@ -8,11 +8,8 @@ import { storage } from "./storage";
 import {
   computeLiveSignalScore,
   evaluateLiveAlertEmit,
-  enqueueLiveSignalBuffer,
-  selectBestBufferedSignal,
-  removeLiveSignalBufferForSymbolDirection,
+  canEmitWithinHourlyCap,
   getRankThrottleContext,
-  getLiveBufferStats,
   recordHourlyRankEmit,
   estimateLiveTradeCapitalUsd,
   countRankedAlertsEtDate,
@@ -79,7 +76,7 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Live scanner buffer gate (Friday behavior): require 3 of 5 conditions.
+/** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
  * Storage insert still enforces ALERT_MIN_FILTER_HITS=5 as a stricter emit gate.
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
@@ -2419,7 +2416,7 @@ const SIDEWAYS_RANGE_MAX = 0.01; // <1% range over recent window
 const SIDEWAYS_VWAP_DIST_MAX = 0.004; // within 0.4% of VWAP
 const SIDEWAYS_ORB_BREAK_MAX = 0.003; // no >0.3% strong breakout
 // Sideways guard should align with A-tier handling so quality is preserved
-// without choking buffer participation before ranking/emit stages.
+// without choking the ranking / emit stages.
 const SIDEWAYS_MIN_SCORE = 68;
 const SIDEWAYS_MIN_ORB_EXTENSION = 0.0035; // require >=0.35% extension in sideways mode
 const SIDEWAYS_CACHE_TTL_MS = 60_000;
@@ -2801,9 +2798,6 @@ const scannerDiagnostics: {
     lastLabel: string | null;
     sentTodayAtLastDecision: number | null;
     floorAtLastDecision: number | null;
-    bufferSize: number;
-    bufferMaxScore: number | null;
-    bufferMaxCapacity: number | null;
     capitalUsedUsd: number | null;
     capitalRemainingUsd: number | null;
     lastTradeCostUsd: number | null;
@@ -2824,9 +2818,6 @@ const scannerDiagnostics: {
     lastLabel: null,
     sentTodayAtLastDecision: null,
     floorAtLastDecision: null,
-    bufferSize: 0,
-    bufferMaxScore: null,
-    bufferMaxCapacity: null,
     capitalUsedUsd: null,
     capitalRemainingUsd: null,
     lastTradeCostUsd: null,
@@ -2839,26 +2830,6 @@ function bumpRankBlockReason(reason: string | null | undefined): void {
   const k = String(reason);
   scannerDiagnostics.rank.blockedReasonCounts[k] =
     (scannerDiagnostics.rank.blockedReasonCounts[k] ?? 0) + 1;
-}
-
-// Rolling sample of buffer→emit delays (ms) for the diagnostics panel.
-const alertEmitDelaySamplesMs: number[] = [];
-const ALERT_DELAY_SAMPLE_MAX = 50;
-function recordAlertEmitDelayMs(ms: number): void {
-  if (!Number.isFinite(ms) || ms < 0) return;
-  alertEmitDelaySamplesMs.push(ms);
-  while (alertEmitDelaySamplesMs.length > ALERT_DELAY_SAMPLE_MAX) {
-    alertEmitDelaySamplesMs.shift();
-  }
-}
-function getAlertEmitDelayStatsMs(): { avg: number | null; p50: number | null; p95: number | null; samples: number } {
-  const n = alertEmitDelaySamplesMs.length;
-  if (n === 0) return { avg: null, p50: null, p95: null, samples: 0 };
-  const sorted = [...alertEmitDelaySamplesMs].sort((a, b) => a - b);
-  const avg = sorted.reduce((a, b) => a + b, 0) / n;
-  const idx50 = Math.min(n - 1, Math.floor(n * 0.5));
-  const idx95 = Math.min(n - 1, Math.floor(n * 0.95));
-  return { avg: Math.round(avg), p50: sorted[idx50] ?? null, p95: sorted[idx95] ?? null, samples: n };
 }
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
@@ -5084,14 +5055,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   let backtestMonitorRunning = false;
 
   
-  /** Persist alert + paper/backtest hooks (shared by buffer winner and LIVE_RANK_DISABLED path). */
+  /** Persist alert + paper/backtest hooks (shared by ranked and LIVE_RANK_DISABLED paths). */
   async function commitLiveRankedAlert(
     trade: any,
     rankScore: number,
     rankLabel: string,
-    source: "buffer" | "immediate",
     _isFallback: boolean = false,
-    queuedAtMs?: number,
   ) {
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
@@ -5099,7 +5068,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     // Freshness: re-quote the option immediately before insert so the row's premium
-    // reflects current Schwab market, not the buffered snapshot from up to ~window minutes ago.
+    // reflects current Schwab market at insert time.
     let freshPremium: number | null = null;
     try {
       const strikeNum = parseFloat(String(trade.strikePrice));
@@ -5124,15 +5093,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       alertMode: "HIGH CONFIDENCE",
     });
     console.warn(
-      `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} source=${source} score=${rankScore}`,
+      `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
     );
     console.warn(
       `INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType}`,
     );
-    if (typeof queuedAtMs === "number" && queuedAtMs > 0) {
-      const delayMs = Math.max(0, Date.now() - queuedAtMs);
-      recordAlertEmitDelayMs(delayMs);
-    }
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
 
@@ -5141,7 +5106,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
 
     // Reuse the freshPremium already fetched for the row insert above; falls back to
-    // the buffered snapshot premium if Schwab declined to quote.
+    // the trade snapshot premium if Schwab declined to quote.
     const rawEntryPremium = freshPremium != null
       ? freshPremium
       : (tradeForInsert.premium != null ? parseFloat(String(tradeForInsert.premium)) : NaN);
@@ -5220,7 +5185,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('SCANNER_TICK') ||
         msg.includes('CANDIDATE_CREATED') ||
         msg.includes('SIDEWAYS_BLOCK') ||
-        msg.includes('BUFFER_INSERT') ||
         msg.includes('FINAL_SELECTION') ||
         msg.includes('ALERT_EMITTED') ||
         msg.includes('INSERT_TRADE_SUCCESS') ||
@@ -5231,11 +5195,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     };
   }
 
-  // Scan every 10s — qualifies candidates; with ranking on, enqueues into a rolling window and emits the best mature signal.
+  // Scan every 10s — qualifies candidates; with ranking on, each symbol is scored and may emit immediately when gates pass.
   setInterval(async () => {
     if (!isMarketOpen()) return;
     if (scannerTickRunning) return;
     scannerTickRunning = true;
+    let emittedThisTick = 0;
     try {
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
 
@@ -5343,9 +5308,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         scannerDiagnostics.rank.lastLabel = ranked.label;
         scannerDiagnostics.rank.sentTodayAtLastDecision = ev.alertsSentToday;
         scannerDiagnostics.rank.floorAtLastDecision = ev.floor;
-        scannerDiagnostics.rank.bufferSize = 0;
-        scannerDiagnostics.rank.bufferMaxScore = null;
-        scannerDiagnostics.rank.bufferMaxCapacity = null;
 
         if (!ev.ok) {
           scannerDiagnostics.rank.lastBlockReason = ev.reason;
@@ -5397,20 +5359,31 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           return;
         }
         console.warn(
-          `FINAL_SELECTION symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} score=${ranked.score} source=immediate`,
+          `FINAL_SELECTION symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} score=${ranked.score}`,
         );
         try {
-          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, "immediate", (trade.filterHits || 5) < 5, atMs);
+          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, (trade.filterHits || 5) < 5);
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
         return;
       }
 
-      for (const trade of qualifiedTrades) {
+      const sortMs = Date.now();
+      const rankedOrder = [...qualifiedTrades]
+        .map((trade) => ({
+          trade,
+          ranked: computeLiveSignalScore(trade, sortMs),
+        }))
+        .sort((a, b) => b.ranked.score - a.ranked.score);
+
+      let hourlyGateHitThisTick = false;
+
+      for (const { trade } of rankedOrder) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
-        const tctx = await getRankThrottleContext(db, etNow, atMs);
+        let tctx = await getRankThrottleContext(db, etNow, atMs);
+
         const sideways = await evaluateSidewaysPreTradeFilter({
           trade: trade as any,
           score: ranked.score,
@@ -5418,7 +5391,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         });
         if (sideways.blocked) {
           console.warn(
-            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=buffer_enqueue reason=${sideways.reason ?? "unknown"}`,
+            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=scanner_emit reason=${sideways.reason ?? "unknown"}`,
           );
           logAlertControlDecision({
             symbol: trade.symbol,
@@ -5431,130 +5404,118 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             reason: `sideways_filter:${sideways.reason}`,
           });
           bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
-        } else {
-          enqueueLiveSignalBuffer(trade as any, ranked.score, ranked.label, atMs);
-          const d = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-          console.warn(
-            `BUFFER_INSERT symbol=${trade.symbol} direction=${d} score=${ranked.score} label=${ranked.label}`,
-          );
+          continue;
         }
-      }
 
-      const buf = getLiveBufferStats();
-      scannerDiagnostics.rank.bufferSize = buf.size;
-      scannerDiagnostics.rank.bufferMaxScore = buf.maxScore;
-      scannerDiagnostics.rank.bufferMaxCapacity = buf.maxCapacity;
+        if (!canEmitWithinHourlyCap(atMs, tctx.dailyCapitalUsed)) {
+          scannerDiagnostics.rank.lastBlockReason = "hourly_cap";
+          scannerDiagnostics.lastOutcome = "rank_blocked";
+          if (!hourlyGateHitThisTick) {
+            hourlyGateHitThisTick = true;
+            bumpRankBlockReason("hourly_cap");
+            scannerDiagnostics.rank.blockedByRank += 1;
+          }
+          continue;
+        }
 
-      const nowMs = Date.now();
-      const selected = await selectBestBufferedSignal(db, etNow, nowMs, ALERT_COOLDOWN_MS);
-      if (!selected) {
-        console.warn("FINAL_SELECTION winner=null");
-        return;
-      }
-      const selDir = String(selected.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-      console.warn(
-        `FINAL_SELECTION symbol=${selected.trade.symbol} direction=${selDir} score=${selected.score} source=buffer`,
-      );
-      const tctx = await getRankThrottleContext(db, etNow, nowMs);
-      scannerDiagnostics.rank.lastScore = selected.score;
-      scannerDiagnostics.rank.lastLabel = selected.label;
-      scannerDiagnostics.rank.sentTodayAtLastDecision = tctx.sentToday;
-      scannerDiagnostics.rank.floorAtLastDecision = tctx.floor;
-      scannerDiagnostics.rank.lastBlockReason = null;
-      scannerDiagnostics.rank.capitalUsedUsd = selected.capital.used;
-      scannerDiagnostics.rank.capitalRemainingUsd = selected.capital.remaining;
-      scannerDiagnostics.rank.lastTradeCostUsd = selected.capital.cost;
-      scannerDiagnostics.rank.lastCapitalReason = null;
-
-      const sidewaysSelected = await evaluateSidewaysPreTradeFilter({
-        trade: selected.trade as any,
-        score: selected.score,
-        alertsSentToday: tctx.sentToday,
-      });
-      if (sidewaysSelected.blocked) {
-        removeLiveSignalBufferForSymbolDirection(
-          String(selected.trade.symbol ?? ""),
-          selDir,
+        const ev = await evaluateLiveAlertEmit(
+          db,
+          etNow,
+          { ...trade, symbol: trade.symbol },
+          ranked.score,
+          ranked.label,
+          atMs,
+          tctx,
         );
+        scannerDiagnostics.rank.lastScore = ranked.score;
+        scannerDiagnostics.rank.lastLabel = ranked.label;
+        scannerDiagnostics.rank.sentTodayAtLastDecision = ev.alertsSentToday;
+        scannerDiagnostics.rank.floorAtLastDecision = ev.floor;
+
+        if (!ev.ok) {
+          scannerDiagnostics.rank.lastBlockReason = ev.reason;
+          bumpRankBlockReason(ev.reason);
+          scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
+          scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
+          scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
+            0,
+            getDailyCapitalLimitUsd() - ev.dailyCapitalUsed,
+          );
+          if (ev.reason === "capital_limit") {
+            scannerDiagnostics.lastOutcome = "capital_blocked";
+          } else {
+            scannerDiagnostics.lastOutcome = "rank_blocked";
+            scannerDiagnostics.rank.blockedByRank += 1;
+          }
+          continue;
+        }
+
+        const duplicateGate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
+        if (duplicateGate.blocked) {
+          duplicateAlertsBlockedCount += 1;
+          scannerDiagnostics.rank.lastBlockReason = duplicateGate.reason ?? "duplicate";
+          bumpRankBlockReason(duplicateGate.reason ?? "duplicate");
+          scannerDiagnostics.lastOutcome = "rank_blocked";
+          scannerDiagnostics.rank.blockedByRank += 1;
+          continue;
+        }
+
+        scannerDiagnostics.rank.capitalUsedUsd = ev.dailyCapitalUsed;
+        scannerDiagnostics.rank.capitalRemainingUsd = ev.remainingAfter;
+        scannerDiagnostics.rank.lastTradeCostUsd = ev.tradeCost;
+        scannerDiagnostics.rank.lastCapitalReason = null;
+        scannerDiagnostics.rank.lastBlockReason = null;
+
+        const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
+        if (!reservation.ok) {
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: ev.tradeCost,
+            dailyCapitalUsed: reservation.alreadyAllocatedUsd + reservation.pendingReservedUsd,
+            alertsSentToday: ev.alertsSentToday,
+            decision: "BLOCKED",
+            reason: "capital_limit",
+          });
+          scannerDiagnostics.lastOutcome = "capital_blocked";
+          continue;
+        }
+
+        const selDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
         console.warn(
-          `REJECT_REASON path=buffer_winner symbol=${selected.trade.symbol} direction=${selDir} reason=sideways_filter:${sidewaysSelected.reason ?? "unknown"}`,
+          `FINAL_SELECTION symbol=${trade.symbol} direction=${selDir} score=${ranked.score}`,
         );
-        console.warn(
-          `SIDEWAYS_BLOCK symbol=${selected.trade.symbol} path=buffer_winner reason=${sidewaysSelected.reason ?? "unknown"}`,
+        try {
+          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, (trade.filterHits || 5) < 5);
+        } finally {
+          releaseDailyCapitalReservation(etNow, ev.tradeCost);
+        }
+        recordHourlyRankEmit(Date.now());
+        emittedThisTick += 1;
+
+        tctx = await getRankThrottleContext(db, etNow, Date.now());
+        scannerDiagnostics.rank.sentTodayAtLastDecision = tctx.sentToday;
+        scannerDiagnostics.rank.capitalUsedUsd = tctx.dailyCapitalUsed;
+        scannerDiagnostics.rank.capitalRemainingUsd = Math.max(
+          0,
+          getDailyCapitalLimitUsd() - tctx.dailyCapitalUsed,
         );
-        logAlertControlDecision({
-          symbol: selected.trade.symbol,
-          score: selected.score,
-          label: selected.label,
-          tradeCost: selected.capital.cost,
-          dailyCapitalUsed: tctx.dailyCapitalUsed,
-          alertsSentToday: tctx.sentToday,
-          decision: "BLOCKED",
-          reason: `sideways_filter:${sidewaysSelected.reason}`,
-        });
-        scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sidewaysSelected.reason}`;
-        bumpRankBlockReason(`sideways_filter:${sidewaysSelected.reason}`);
-        scannerDiagnostics.lastOutcome = "rank_blocked";
-        scannerDiagnostics.rank.blockedByRank += 1;
-        return;
       }
 
-      const duplicateGateBuffered = await evaluateDuplicateAlertGate(selected.trade as any, selected.score, nowMs);
-      if (duplicateGateBuffered.blocked) {
-        removeLiveSignalBufferForSymbolDirection(
-          String(selected.trade.symbol ?? ""),
-          selDir,
-        );
-        console.warn(
-          `REJECT_REASON path=buffer_winner symbol=${selected.trade.symbol} direction=${selDir} reason=${duplicateGateBuffered.reason ?? "symbol_cooldown"}`,
-        );
-        duplicateAlertsBlockedCount += 1;
-        scannerDiagnostics.rank.lastBlockReason = duplicateGateBuffered.reason ?? "duplicate";
-        bumpRankBlockReason(duplicateGateBuffered.reason ?? "duplicate");
-        scannerDiagnostics.lastOutcome = "rank_blocked";
-        scannerDiagnostics.rank.blockedByRank += 1;
-        return;
+      if (qualifiedTrades.length > 0 && emittedThisTick === 0) {
+        console.warn("FINAL_SELECTION emitted=0 (all candidates gated this tick)");
       }
-
-      const reservation = await reserveDailyCapitalForEmit(db, etNow, selected.capital.cost);
-      if (!reservation.ok) {
-        removeLiveSignalBufferForSymbolDirection(
-          String(selected.trade.symbol ?? ""),
-          selDir,
-        );
-        console.warn(
-          `REJECT_REASON path=buffer_winner symbol=${selected.trade.symbol} direction=${selDir} reason=capital_limit`,
-        );
-        logAlertControlDecision({
-          symbol: selected.trade.symbol,
-          score: selected.score,
-          label: selected.label,
-          tradeCost: selected.capital.cost,
-          dailyCapitalUsed: reservation.alreadyAllocatedUsd + reservation.pendingReservedUsd,
-          alertsSentToday: tctx.sentToday,
-          decision: "BLOCKED",
-          reason: "capital_limit",
-        });
-        scannerDiagnostics.lastOutcome = "capital_blocked";
-        return;
-      }
-      try {
-        await commitLiveRankedAlert(selected.trade as any, selected.score, selected.label, "buffer", (selected.trade.filterHits || 5) < 5, selected.queuedAt);
-      } finally {
-        releaseDailyCapitalReservation(etNow, selected.capital.cost);
-      }
-      recordHourlyRankEmit(Date.now());
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
     } finally {
       scannerTickRunning = false;
       try {
-        const b = getLiveBufferStats();
         console.warn(
-          `SCANNER_TICK at=${Date.now()} activeSignalsInBuffer=${b.size} bufferMaxCapacity=${b.maxCapacity}`,
+          `SCANNER_TICK at=${Date.now()} emittedRanked=${emittedThisTick}`,
         );
       } catch {
-        console.warn(`SCANNER_TICK at=${Date.now()} activeSignalsInBuffer=?`);
+        console.warn(`SCANNER_TICK at=${Date.now()} emittedRanked=?`);
       }
     }
   }, 10_000);
@@ -6121,8 +6082,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }).catch(() => 0);
       const latestTrade = await storage.getLatestTrades(1).then((rows) => rows[0] ?? null).catch(() => null);
       const memUsage = process.memoryUsage();
-      const delayStats = getAlertEmitDelayStatsMs();
-      const liveBuf = getLiveBufferStats();
       const heapMb = Math.round(memUsage.heapUsed / 1024 / 1024);
       const rssMb = Math.round(memUsage.rss / 1024 / 1024);
       const heapTotalMb = Math.round(memUsage.heapTotal / 1024 / 1024);
@@ -6199,9 +6158,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             // Buffer/cache sizes that could grow unboundedly. Each one capped or
             // bounded by symbol set; surfaced here so a leak is visible early.
             bufferSizes: {
-              liveSignalBuffer: liveBuf.size,
-              liveSignalBufferMax: liveBuf.maxCapacity,
-              alertEmitDelaySamples: alertEmitDelaySamplesMs.length,
               contractCacheSymbols: Object.keys(contractCache).length,
               ohlcCacheSymbols: Object.keys(ohlcCache).length,
               sidewaysCacheSymbols: sidewaysBySymbolCache.size,
@@ -6211,7 +6167,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               scannerBlockReasonKeys: Object.keys(scannerDiagnostics.rank.blockedReasonCounts).length,
             },
           },
-          alertDelayMs: delayStats,
           blockedReasonCounts: scannerDiagnostics.rank.blockedReasonCounts,
           lastTickAt: scannerDiagnostics.lastRunAt,
           feedHealth: {

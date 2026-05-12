@@ -8,11 +8,10 @@
  *
  * Top drivers (for tuning): filterHits, gamma, notional depth, volume/OI gap, ORB extension %, minutes since open.
  */
-import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
+import { and, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "@shared/schema";
 import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/scanner-filters";
-import { optionTradeIsVisible } from "./option-trade-visible";
 
 const { optionTrades, brokerPaperOrders } = schema;
 
@@ -354,7 +353,7 @@ export type RankEmitDecision =
   | { ok: true; floor: number; sentToday: number; dailyCapitalUsed: number }
   | { ok: false; reason: "daily_alert_cap" | "low_score"; floor: number; sentToday: number; dailyCapitalUsed: number };
 
-/** @deprecated Prefer getRankThrottleContext + buffer selection; kept for tests / callers. */
+/** @deprecated Prefer getRankThrottleContext + evaluateLiveAlertEmit; kept for tests / callers. */
 export async function decideLiveRankEmit(db: Db, etToday: string, score: number, atMs: number): Promise<RankEmitDecision> {
   if (process.env.LIVE_RANK_DISABLED === "1") {
     return { ok: true, floor: 0, sentToday: 0, dailyCapitalUsed: 0 };
@@ -387,8 +386,7 @@ export type RankThrottleContext = {
 };
 
 /**
- * Daily cap + adaptive floor (+ tightens after 20/23 sends). No early-session floor drop —
- * selection is relative to buffered peers (best score first).
+ * Daily cap + adaptive floor (+ tightens after 20/23 sends). No early-session floor drop.
  * Floor also rises as `dailyCapitalUsed` approaches the daily limit so low scores cannot burn the budget late in the day.
  */
 async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: number): Promise<RankThrottleContext> {
@@ -553,46 +551,9 @@ async function getLatestRankedAlertAtMsEtDate(db: Db, etDate: string): Promise<n
 }
 
 // ---------------------------------------------------------------------------
-// Rolling buffer: compare qualified signals in a window; emit best, not first.
-// Bounded FIFO (50–100) — only fields required for rank/capital/DB insert are kept.
+// Hourly ranked emit cap (rolling window); scanner checks before each send.
 // ---------------------------------------------------------------------------
 
-/** Snapshot for `option_trades` insert (primitives only; no chain/API blobs). */
-export type LiveAlertInsertSnapshot = {
-  symbol: string;
-  strikePrice: string;
-  expirationDate: string;
-  optionType: string;
-  volume: number;
-  openInterest: number;
-  impliedVolatility: string;
-  gamma: string;
-  premium: string;
-  tradeType: string;
-  stockPrice: string;
-  openingHigh: string;
-  openingLow: string;
-  filterHits?: number;
-  strategy?: string;
-  spreadWidth?: string | number;
-  netCredit?: string | number;
-};
-
-export type BufferedLiveTrade = {
-  trade: LiveAlertInsertSnapshot;
-  score: number;
-  label: RankLabel;
-  queuedAt: number;
-  /** Precomputed `estimateLiveTradeCapitalUsd(trade)` to avoid repeat work in hot paths. */
-  capitalCostUsd: number;
-};
-
-const LIVE_SIGNAL_BUFFER_MAX = Math.max(
-  25, // Reduced from 50 to prevent memory growth
-  Math.min(50, parseInt(process.env.LIVE_SIGNAL_BUFFER_MAX ?? "30", 10) || 30), // Reduced from 75-100 to 30-50
-);
-
-const liveSignalBuffer: BufferedLiveTrade[] = [];
 const hourlyRankEmitAt: number[] = [];
 
 /** Default 6/hr so a ~6.5h session can reach the 15–25/day band without starving the feed. */
@@ -696,7 +657,7 @@ export type AlertControlLogReason =
   | "trade_cost_cap"
   | "trade_cost_range";
 
-/** Kept for callers; live temp logs are SCANNER_TICK / BUFFER_INSERT / ALERT_EMITTED only (routes). */
+/** Kept for callers; live temp logs are SCANNER_TICK / ALERT_EMITTED only (routes). */
 export function logAlertControlDecision(_entry: {
   symbol: string;
   score: number;
@@ -911,9 +872,9 @@ async function evaluateLiveAlertEmitLegacy(
 }
 
 /**
- * Rank + capital gates only (caller handles symbol cooldown and hourly buffer cap).
+ * Rank + capital gates only (caller handles symbol cooldown and hourly emit cap).
  * Logs BLOCKED with full context; SENT is logged after DB insert in `routes.commitLiveRankedAlert`.
- * Pass `throttleCtx` from the buffer picker to avoid re-querying the same ET day state for each candidate.
+ * Pass `throttleCtx` when evaluating several candidates in one tick to avoid redundant DB reads.
  */
 export async function evaluateLiveAlertEmit(
   db: Db,
@@ -1129,18 +1090,6 @@ export async function checkLiveCapitalBudget(
   return { ok: true, used, cost, remaining: remainingAfter };
 }
 
-function parseBufferWindowMs(): number {
-  const raw = parseInt(process.env.LIVE_RANK_BUFFER_WINDOW_MS ?? "", 10);
-  const ms = Number.isFinite(raw) && raw > 0 ? raw : 10 * 60 * 1000;
-  return Math.max(5 * 60 * 1000, Math.min(15 * 60 * 1000, ms));
-}
-
-function parseMinBufferAgeMs(windowMs: number): number {
-  const raw = parseInt(process.env.LIVE_RANK_MIN_BUFFER_AGE_MS ?? "", 10);
-  const ms = Number.isFinite(raw) && raw > 0 ? raw : 2 * 60 * 1000;
-  return Math.max(30_000, Math.min(Math.floor(windowMs * 0.9), ms));
-}
-
 function pruneHourlyEmits(nowMs: number): void {
   const cutoff = nowMs - 60 * 60 * 1000;
   while (hourlyRankEmitAt.length && hourlyRankEmitAt[0]! < cutoff) {
@@ -1169,174 +1118,7 @@ export function recordHourlyRankEmit(nowMs: number): void {
   }
 }
 
-export function enqueueLiveSignalBuffer(
-  trade: LiveAlertInsertSnapshot,
-  score: number,
-  label: RankLabel,
-  queuedAt: number,
-): void {
-  const capitalCostUsd = estimateLiveTradeCapitalUsd(trade);
-  liveSignalBuffer.push({ trade, score, label, queuedAt, capitalCostUsd });
-  while (liveSignalBuffer.length > LIVE_SIGNAL_BUFFER_MAX) {
-    liveSignalBuffer.shift();
-  }
-}
-
-/** Remove queued buffer rows for a symbol+direction (caller after finalist blocked post-pick). */
-export function removeLiveSignalBufferForSymbolDirection(symbol: string, direction: "CALL" | "PUT"): void {
-  const symU = String(symbol ?? "").toUpperCase();
-  for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-    const b = liveSignalBuffer[i]!;
-    const d = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    if (String(b.trade.symbol ?? "").toUpperCase() === symU && d === direction) {
-      liveSignalBuffer.splice(i, 1);
-    }
-  }
-}
-
-/** @deprecated No-op; buffer depth is on SCANNER_TICK in routes. */
+/** No-op; retained for script compatibility. */
 export function logScannerHealthSnapshot(_extra: Record<string, unknown> = {}): void {
   /* quiet */
-}
-
-export function getLiveBufferStats(): {
-  size: number;
-  maxScore: number | null;
-  maxCapacity: number;
-} {
-  if (liveSignalBuffer.length === 0) {
-    return { size: 0, maxScore: null, maxCapacity: LIVE_SIGNAL_BUFFER_MAX };
-  }
-  let m = -1;
-  for (const b of liveSignalBuffer) {
-    if (b.score > m) m = b.score;
-  }
-  return { size: liveSignalBuffer.length, maxScore: m < 0 ? null : m, maxCapacity: LIVE_SIGNAL_BUFFER_MAX };
-}
-
-/**
- * Prune by age, dedupe by symbol+direction (keep best score; tie → newer queue time).
- * Among entries at least MIN_AGE old, pick highest score ≥ floor that passes DB cooldown.
- * At most one emit per call (hourly cap + daily cap enforced by caller context).
- */
-export type SelectedBufferedSignal = {
-  trade: LiveAlertInsertSnapshot;
-  score: number;
-  label: RankLabel;
-  /** When the buffered candidate was first queued (emit delay telemetry). */
-  queuedAt: number;
-  capital: { used: number; cost: number; remaining: number };
-};
-
-export async function selectBestBufferedSignal(
-  db: Db,
-  etToday: string,
-  nowMs: number,
-  cooldownMs: number,
-): Promise<SelectedBufferedSignal | null> {
-  if (process.env.LIVE_RANK_DISABLED === "1") return null;
-
-  const windowMs = parseBufferWindowMs();
-  const minAgeMs = parseMinBufferAgeMs(windowMs);
-  const windowCutoff = nowMs - windowMs;
-
-  for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-    if (liveSignalBuffer[i]!.queuedAt < windowCutoff) {
-      liveSignalBuffer.splice(i, 1);
-    }
-  }
-
-  // Dedupe per symbol+direction: keep highest score, but on ties prefer the OLDEST queuedAt so
-  // a symbol that re-qualifies every scanner tick can still satisfy MIN_BUFFER_AGE_MS.
-  // Previously this preferred the newer entry, which reset maturity and caused the
-  // matured set to stay empty under steady-state qualification (no alerts ever emitted).
-  const bySymbolDirection = new Map<string, BufferedLiveTrade>();
-  for (const b of liveSignalBuffer) {
-    const sym = String(b.trade.symbol ?? "").toUpperCase();
-    const dir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const key = `${sym}_${dir}`;
-    const prev = bySymbolDirection.get(key);
-    if (!prev || b.score > prev.score || (b.score === prev.score && b.queuedAt < prev.queuedAt)) {
-      bySymbolDirection.set(key, b);
-    }
-  }
-
-  const matured = [...bySymbolDirection.values()].filter((b) => nowMs - b.queuedAt >= minAgeMs);
-  if (matured.length === 0) return null;
-
-  const ctx = await getRankThrottleContext(db, etToday, nowMs);
-  if (ctx.dailyBlocked) return null;
-  logCapitalUtilizationThrottle(ctx);
-  if (!canEmitWithinHourlyCap(nowMs, ctx.dailyCapitalUsed)) return null;
-
-  // Same score → prefer the entry that matured first (FIFO). Newer re-queues were monopolizing ties.
-  matured.sort((a, b) => b.score - a.score || a.queuedAt - b.queuedAt);
-
-  const cooldownCutoff = new Date(nowMs - cooldownMs);
-
-  for (const c of matured) {
-    const direction = String(c.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const recent = await db
-      .select({ id: optionTrades.id })
-      .from(optionTrades)
-      .where(and(
-        eq(optionTrades.symbol, c.trade.symbol),
-        eq(optionTrades.optionType, direction),
-        gt(optionTrades.timestamp, cooldownCutoff),
-        optionTradeIsVisible(),
-      ))
-      .limit(1);
-
-    if (recent.length > 0) {
-      logAlertControlDecision({
-        symbol: c.trade.symbol,
-        score: c.score,
-        label: c.label,
-        tradeCost: c.capitalCostUsd,
-        dailyCapitalUsed: ctx.dailyCapitalUsed,
-        alertsSentToday: ctx.sentToday,
-        decision: "BLOCKED",
-        reason: "cooldown_symbol",
-      });
-      // Drop stale queue rows: scanner already excludes visible cooldown; keep buffer aligned with emit gates.
-      removeLiveSignalBufferForSymbolDirection(String(c.trade.symbol ?? ""), direction);
-      console.warn(
-        `REJECT_REASON path=buffer_pick symbol=${String(c.trade.symbol ?? "")} direction=${direction} reason=cooldown_symbol_stale_queue`,
-      );
-      continue;
-    }
-
-    const ev = await evaluateLiveAlertEmit(
-      db,
-      etToday,
-      { ...c.trade, symbol: c.trade.symbol },
-      c.score,
-      c.label,
-      nowMs,
-      ctx,
-    );
-    if (!ev.ok) continue;
-
-    for (let i = liveSignalBuffer.length - 1; i >= 0; i--) {
-      const b = liveSignalBuffer[i]!;
-      const bDir = String(b.trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-      if (b.trade.symbol === c.trade.symbol && bDir === direction) {
-        liveSignalBuffer.splice(i, 1);
-      }
-    }
-
-    return {
-      trade: c.trade,
-      score: c.score,
-      label: c.label,
-      queuedAt: c.queuedAt,
-      capital: {
-        used: ev.dailyCapitalUsed,
-        cost: ev.tradeCost,
-        remaining: ev.remainingAfter,
-      },
-    };
-  }
-
-  return null;
 }

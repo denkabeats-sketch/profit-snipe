@@ -1,13 +1,8 @@
 /**
- * Runtime load test (no external APIs): stresses score compute + buffer queue.
- * Validates bounded memory behavior under high signal throughput.
+ * Runtime load test (no external APIs): stresses score compute under throughput.
+ * Run: npx tsx script/load-test-runtime.ts
  */
-import {
-  computeLiveSignalScore,
-  enqueueLiveSignalBuffer,
-  getLiveBufferStats,
-  labelFromScore,
-} from "../server/live-signal-rank";
+import { computeLiveSignalScore, labelFromScore } from "../server/live-signal-rank";
 
 function mkTrade(i: number) {
   return {
@@ -32,14 +27,14 @@ async function main() {
   const total = 20_000;
   const started = Date.now();
   const memStart = process.memoryUsage();
+  let lastLabel = "B";
   for (let i = 0; i < total; i++) {
     const t = mkTrade(i);
     const ranked = computeLiveSignalScore(t, Date.now());
-    enqueueLiveSignalBuffer(t, ranked.score, labelFromScore(ranked.score), Date.now());
+    lastLabel = labelFromScore(ranked.score);
   }
   const elapsedMs = Date.now() - started;
   const memEnd = process.memoryUsage();
-  const buf = getLiveBufferStats();
 
   const heapStartMb = Math.round(memStart.heapUsed / 1024 / 1024);
   const heapEndMb = Math.round(memEnd.heapUsed / 1024 / 1024);
@@ -51,13 +46,8 @@ async function main() {
   console.log(`- heap_mb_before: ${heapStartMb}`);
   console.log(`- heap_mb_after: ${heapEndMb}`);
   console.log(`- rss_mb_after: ${rssEndMb}`);
-  console.log(`- active_signals_in_buffer: ${buf.size}`);
-  console.log(`- buffer_cap: ${buf.maxCapacity}`);
+  console.log(`- sample_label_tail: ${lastLabel}`);
 
-  if (buf.size > buf.maxCapacity) {
-    console.error("FAIL: buffer exceeded cap");
-    process.exit(1);
-  }
   console.log("Load test OK.");
 }
 
