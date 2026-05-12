@@ -8,6 +8,7 @@
  *      exit when close retraces through +20% (lock profit).
  *   3. Trailing arms after peak ≥ POSITION_TRAIL_ACTIVATE_PCT (+25%); then exit when profit
  *      gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
+ *      Any profit-taking exit is booked at least POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%) — never below.
  *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
@@ -61,4 +62,9 @@ export function resolvePositionExitConfig(
       String(env.POSITION_DISABLE_TRAILING_EXIT ?? "").toLowerCase() === "true" ||
       env.POSITION_DISABLE_TRAILING_EXIT === "1",
   };
+}
+
+/** Minimum booked P&L % for any PROFIT_TARGET exit (trail, fixed TP, pre-trail). Stop-loss unchanged. */
+export function minTakeProfitExitPct(cfg: ResolvedPositionExitConfig): number {
+  return Math.max(0, cfg.preTrailTakeProfitPct);
 }

@@ -20,7 +20,7 @@ import {
 } from "./live-signal-rank";
 import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./memory-manager";
 import { api } from "@shared/routes";
-import { resolvePositionExitConfig } from "@shared/position-exit-config";
+import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
 import {
   COND_GAMMA_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
@@ -3379,7 +3379,7 @@ function simulateIntradayExit(
 
       if (!cfg.trailingDisabled && peakPnl + EPS >= HIGH_TRIGGER) {
         if (closePnl <= peakPnl - TRAIL_PCT + EPS) {
-          const exitPnl = peakPnl - TRAIL_PCT;
+          const exitPnl = Math.max(PRE_TRAIL_TP, peakPnl - TRAIL_PCT);
           const exitVal = entryPremium * (1 + exitPnl);
           return { exitPremium: exitVal, pnlPct: exitPnl * 100, exitReason: "PROFIT_TARGET", exitBarTime: t };
         }
@@ -3401,12 +3401,12 @@ function simulateIntradayExit(
       }
 
       if (cfg.fixedTakeProfitPct != null) {
-        const ftp = cfg.fixedTakeProfitPct / 100;
+        const ftp = Math.max(PRE_TRAIL_TP, cfg.fixedTakeProfitPct / 100);
         if (peakPnl + EPS >= ftp && closePnl <= ftp + EPS) {
           const exitVal = entryPremium * (1 + ftp);
           return {
             exitPremium: exitVal,
-            pnlPct: cfg.fixedTakeProfitPct,
+            pnlPct: ftp * 100,
             exitReason: "PROFIT_TARGET",
             exitBarTime: t,
           };
@@ -3950,6 +3950,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       trailActivatePct: c.trailActivatePct,
       trailDrawdownPct: c.trailDrawdownPct,
       preTrailTakeProfitPct: c.preTrailTakeProfitPct,
+      minTakeProfitExitPct: minTakeProfitExitPct(c),
       fixedTakeProfitPct: c.fixedTakeProfitPct,
       maxHoldDays: c.maxHoldDays,
       trailingDisabled: c.trailingDisabled,
@@ -5501,6 +5502,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
       // price granularity but absorbs the FP error.
       const EPS = 1e-9;
+      const MIN_TP_PCT = minTakeProfitExitPct(exitCfg);
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
@@ -5560,12 +5562,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
         } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
+          const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
+          const minTp = MIN_TP_PCT;
+          const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
+          const bankPx =
+            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
+          const bankStr = bankPx.toFixed(2);
           await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            exitPrice: currentPremium.toFixed(2),
+            currentPrice: bankStr,
+            exitPrice: bankStr,
             exitTime: now,
             exitReason: "PROFIT_TARGET",
-            pnlPct: pnlPct.toFixed(2),
+            pnlPct: tgtPct.toFixed(2),
             status: "CLOSED",
           });
           void fillExitOnSheet({
@@ -5574,18 +5582,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             strike: pos.strikePrice as string,
             entryPrice: pos.entryPrice as string,
             entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: currentPremium.toFixed(2),
+            exitPrice: bankStr,
             exitTime: now.toISOString(),
-            pnlPct: pnlPct.toFixed(2),
+            pnlPct: tgtPct.toFixed(2),
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
           });
           await recordPaperCloseFromPosition({
             sourceAlertId: Number(pos.alertId ?? 0),
             symbol: String(pos.symbol),
-            exitPremium: Number(currentPremium),
+            exitPremium: Number(bankPx),
           });
-          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (trail from ${peak.toFixed(1)}%)`);
+          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${tgtPct.toFixed(1)}% booked (trail from peak ${peak.toFixed(1)}%)`);
         } else if (
           !inTrailingRegime &&
           peak + EPS >= exitCfg.preTrailTakeProfitPct &&
@@ -5627,12 +5635,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         } else if (
           !inTrailingRegime &&
           exitCfg.fixedTakeProfitPct != null &&
-          peak + EPS >= exitCfg.fixedTakeProfitPct &&
-          pnlPct <= exitCfg.fixedTakeProfitPct + EPS
+          peak + EPS >= Math.max(MIN_TP_PCT, exitCfg.fixedTakeProfitPct) &&
+          pnlPct <= Math.max(MIN_TP_PCT, exitCfg.fixedTakeProfitPct) + EPS
         ) {
           delete peakPnlByPosId[pos.id];
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = exitCfg.fixedTakeProfitPct;
+          const tgtPct = Math.max(MIN_TP_PCT, exitCfg.fixedTakeProfitPct);
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);

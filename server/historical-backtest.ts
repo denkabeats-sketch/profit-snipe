@@ -5,7 +5,11 @@ import {
   classifyBacktestPnlBucket,
   BACKTEST_LOSS_THRESHOLD_PCT,
 } from "@shared/backtest-performance";
-import { resolvePositionExitConfig, type ResolvedPositionExitConfig } from "@shared/position-exit-config";
+import {
+  resolvePositionExitConfig,
+  type ResolvedPositionExitConfig,
+  minTakeProfitExitPct,
+} from "@shared/position-exit-config";
 
 // Historical option-tape pricing from external vendors is disabled (Schwab-only app).
 const USE_POLYGON_OPTION_HISTORY = false;
@@ -344,6 +348,7 @@ export function simulateDailyExit(
   const trailActivateFrac = exitCfg.trailActivatePct / 100;
   const trailDrawdownFrac = exitCfg.trailDrawdownPct / 100;
   const preTrailFrac = exitCfg.preTrailTakeProfitPct / 100;
+  const minProfitFrac = minTakeProfitExitPct(exitCfg) / 100;
   const fixedTpFrac =
     exitCfg.fixedTakeProfitPct != null && Number.isFinite(exitCfg.fixedTakeProfitPct)
       ? exitCfg.fixedTakeProfitPct / 100
@@ -378,7 +383,9 @@ export function simulateDailyExit(
 
     if (inTrailingRegime) {
       if (currPnlPct <= peakPnlPct - trailDrawdownFrac + EPS) {
-        return { exitPremium, exitReason: "PROFIT_TARGET", lastDayIdx };
+        const exitFrac = Math.max(minProfitFrac, peakPnlPct - trailDrawdownFrac);
+        const exitVal = entryPremium * (1 + exitFrac);
+        return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
       }
       continue;
     }
@@ -392,9 +399,12 @@ export function simulateDailyExit(
       return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
     }
 
-    if (fixedTpFrac != null && peakPnlPct + EPS >= fixedTpFrac && currPnlPct <= fixedTpFrac + EPS) {
-      const exitVal = entryPremium * (1 + fixedTpFrac);
-      return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
+    if (fixedTpFrac != null) {
+      const effFixed = Math.max(minProfitFrac, fixedTpFrac);
+      if (peakPnlPct + EPS >= effFixed && currPnlPct <= effFixed + EPS) {
+        const exitVal = entryPremium * (1 + effFixed);
+        return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
+      }
     }
 
     if (dayOffset === maxHold) {
