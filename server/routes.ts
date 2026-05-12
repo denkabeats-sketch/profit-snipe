@@ -74,7 +74,7 @@ const SYMBOLS = [
 ];
 
 /** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
- * Storage insert still enforces ALERT_MIN_FILTER_HITS=5 as a stricter emit gate.
+ * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
 
@@ -2600,9 +2600,8 @@ async function evaluateSidewaysPreTradeFilter(params: {
     openingLow: string | number;
   };
   score: number;
-  alertsSentToday: number;
 }): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
-  const { trade, score, alertsSentToday } = params;
+  const { trade, score } = params;
   const snap = await isSidewaysMarket(trade.symbol);
   if (snap.marketCondition !== "SIDEWAYS") return { blocked: false, marketCondition: "TRENDING" };
 
@@ -2614,11 +2613,6 @@ async function evaluateSidewaysPreTradeFilter(params: {
 
   if (score < SIDEWAYS_MIN_SCORE) {
     return block("sideways_min_score");
-  }
-
-  // Reduce alert flow by ~50% while chop persists.
-  if (alertsSentToday % 2 === 1) {
-    return block("sideways_alert_throttle");
   }
 
   const ext = orbExtensionPct(trade);
@@ -5224,7 +5218,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const sideways = await evaluateSidewaysPreTradeFilter({
           trade: trade as any,
           score: ranked.score,
-          alertsSentToday: tctx.sentToday,
         });
         if (sideways.blocked) {
           console.warn(
