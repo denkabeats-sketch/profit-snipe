@@ -550,15 +550,6 @@ async function getLatestRankedAlertAtMsEtDate(db: Db, etDate: string): Promise<n
   return Number.isFinite(raw) ? raw : null;
 }
 
-// ---------------------------------------------------------------------------
-// Hourly ranked emit cap (rolling window); scanner checks before each send.
-// ---------------------------------------------------------------------------
-
-const hourlyRankEmitAt: number[] = [];
-
-/** Default 6/hr so a ~6.5h session can reach the 15–25/day band without starving the feed. */
-const MAX_PER_HOUR = Math.max(1, Math.min(12, parseInt(process.env.LIVE_RANK_MAX_PER_HOUR ?? "6", 10) || 6));
-
 export type LiveTradeCapitalInput = {
   premium: string | number;
   strategy?: string | null;
@@ -650,7 +641,6 @@ export type AlertControlLogReason =
   | "capital_limit"
   | "low_score"
   | "daily_alert_cap"
-  | "hourly_cap"
   | "cooldown_symbol"
   | "early_session_15m"
   | "early_session_capital"
@@ -872,7 +862,7 @@ async function evaluateLiveAlertEmitLegacy(
 }
 
 /**
- * Rank + capital gates only (caller handles symbol cooldown and hourly emit cap).
+ * Rank + capital gates only (caller handles symbol cooldown).
  * Logs BLOCKED with full context; SENT is logged after DB insert in `routes.commitLiveRankedAlert`.
  * Pass `throttleCtx` when evaluating several candidates in one tick to avoid redundant DB reads.
  */
@@ -1088,34 +1078,6 @@ export async function checkLiveCapitalBudget(
 
   const remainingAfter = remainingBefore - cost;
   return { ok: true, used, cost, remaining: remainingAfter };
-}
-
-function pruneHourlyEmits(nowMs: number): void {
-  const cutoff = nowMs - 60 * 60 * 1000;
-  while (hourlyRankEmitAt.length && hourlyRankEmitAt[0]! < cutoff) {
-    hourlyRankEmitAt.shift();
-  }
-}
-
-/** Fixed hourly cap (no adaptive widening). */
-export function effectiveMaxEmitsPerHour(_dailyCapitalUsed: number): number {
-  return MAX_PER_HOUR;
-}
-
-export function canEmitWithinHourlyCap(nowMs: number, dailyCapitalUsed = 0): boolean {
-  pruneHourlyEmits(nowMs);
-  const cap = effectiveMaxEmitsPerHour(dailyCapitalUsed);
-  return hourlyRankEmitAt.length < cap;
-}
-
-const HOURLY_EMIT_TIMESTAMPS_MAX = 48;
-
-export function recordHourlyRankEmit(nowMs: number): void {
-  hourlyRankEmitAt.push(nowMs);
-  pruneHourlyEmits(nowMs);
-  while (hourlyRankEmitAt.length > HOURLY_EMIT_TIMESTAMPS_MAX) {
-    hourlyRankEmitAt.shift();
-  }
 }
 
 /** No-op; retained for script compatibility. */

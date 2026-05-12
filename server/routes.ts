@@ -8,9 +8,7 @@ import { storage } from "./storage";
 import {
   computeLiveSignalScore,
   evaluateLiveAlertEmit,
-  canEmitWithinHourlyCap,
   getRankThrottleContext,
-  recordHourlyRankEmit,
   estimateLiveTradeCapitalUsd,
   countRankedAlertsEtDate,
   getDailyCapitalUsedUsd,
@@ -2778,7 +2776,6 @@ const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerDiagLogAt = 0;
-let scannerRankDiagEtDate = "";
 // Throttle for the MEMORY_PRESSURE warning emitted from /api/scanner/health.
 // Without throttling, a sustained pressure event would flood logs (the panel
 // polls every 10s).
@@ -2788,10 +2785,7 @@ const scannerDiagnostics: {
   activeSymbols: number;
   blocked: Record<string, number>;
   lastOutcome: "no_active_symbols" | "blocked" | "qualified" | "rank_blocked" | "capital_blocked";
-  lastQualifiedTrade: null | { symbol: string; optionType: string; premium: number; expirationDate: string; strikePrice: number; at: number };
   rank: {
-    qualifiedCandidates: number;
-    blockedByRank: number;
     blockedReasonCounts: Record<string, number>;
     lastBlockReason: string | null;
     lastScore: number | null;
@@ -2808,10 +2802,7 @@ const scannerDiagnostics: {
   activeSymbols: 0,
   blocked: {},
   lastOutcome: "blocked",
-  lastQualifiedTrade: null,
   rank: {
-    qualifiedCandidates: 0,
-    blockedByRank: 0,
     blockedReasonCounts: {},
     lastBlockReason: null,
     lastScore: null,
@@ -5183,7 +5174,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('CRITICAL') ||
         msg.includes('MEMORY') ||
         msg.includes('SCANNER_TICK') ||
-        msg.includes('CANDIDATE_CREATED') ||
+        msg.includes('SCAN_QUALIFIED') ||
         msg.includes('SIDEWAYS_BLOCK') ||
         msg.includes('FINAL_SELECTION') ||
         msg.includes('ALERT_EMITTED') ||
@@ -5195,7 +5186,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     };
   }
 
-  // Scan every 10s — qualifies candidates; with ranking on, each symbol is scored and may emit immediately when gates pass.
+  // Scan every 10s — each symbol evaluated; ranked alerts emit immediately when gates pass.
   setInterval(async () => {
     if (!isMarketOpen()) return;
     if (scannerTickRunning) return;
@@ -5209,15 +5200,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (pauseRemainingMs > 0) {
         scannerDiagnostics.lastOutcome = "blocked";
         scannerDiagnostics.blocked = { lossStreakPause: 1 };
-        console.warn(`CANDIDATE_CREATED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
+        console.warn(`SCAN_QUALIFIED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
         return;
       }
-      if (etNow !== scannerRankDiagEtDate) {
-        scannerRankDiagEtDate = etNow;
-        scannerDiagnostics.rank.qualifiedCandidates = 0;
-        scannerDiagnostics.rank.blockedByRank = 0;
-      }
-
       const qualifiedTrades = await generateQualifiedTrades();
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
       const sampleSyms = qualifiedTrades
@@ -5226,21 +5211,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         .filter(Boolean)
         .join(",");
       console.warn(
-        `CANDIDATE_CREATED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} sample=${sampleSyms || "none"}`,
+        `SCAN_QUALIFIED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} sample=${sampleSyms || "none"}`,
       );
 
       if (qualifiedTrades.length > 0) {
         scannerDiagnostics.lastOutcome = "qualified";
-        const last = qualifiedTrades[qualifiedTrades.length - 1]!;
-        scannerDiagnostics.lastQualifiedTrade = {
-          symbol: last.symbol,
-          optionType: last.optionType,
-          premium: Number(last.premium),
-          expirationDate: last.expirationDate,
-          strikePrice: Number(last.strikePrice),
-          at: Date.now(),
-        };
-        scannerDiagnostics.rank.qualifiedCandidates += qualifiedTrades.length;
       }
 
       if (rankDisabled) {
@@ -5292,7 +5267,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           scannerDiagnostics.rank.lastBlockReason = `sideways_filter:${sideways.reason}`;
           bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
           scannerDiagnostics.lastOutcome = "rank_blocked";
-          scannerDiagnostics.rank.blockedByRank += 1;
           return;
         }
         const ev = await evaluateLiveAlertEmit(
@@ -5322,7 +5296,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             scannerDiagnostics.lastOutcome = "capital_blocked";
           } else {
             scannerDiagnostics.lastOutcome = "rank_blocked";
-            scannerDiagnostics.rank.blockedByRank += 1;
           }
           return;
         }
@@ -5333,7 +5306,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           scannerDiagnostics.rank.lastBlockReason = duplicateGateImmediate.reason ?? "duplicate";
           bumpRankBlockReason(duplicateGateImmediate.reason ?? "duplicate");
           scannerDiagnostics.lastOutcome = "rank_blocked";
-          scannerDiagnostics.rank.blockedByRank += 1;
           return;
         }
 
@@ -5377,8 +5349,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }))
         .sort((a, b) => b.ranked.score - a.ranked.score);
 
-      let hourlyGateHitThisTick = false;
-
       for (const { trade } of rankedOrder) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
@@ -5404,17 +5374,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             reason: `sideways_filter:${sideways.reason}`,
           });
           bumpRankBlockReason(`sideways_filter:${sideways.reason}`);
-          continue;
-        }
-
-        if (!canEmitWithinHourlyCap(atMs, tctx.dailyCapitalUsed)) {
-          scannerDiagnostics.rank.lastBlockReason = "hourly_cap";
-          scannerDiagnostics.lastOutcome = "rank_blocked";
-          if (!hourlyGateHitThisTick) {
-            hourlyGateHitThisTick = true;
-            bumpRankBlockReason("hourly_cap");
-            scannerDiagnostics.rank.blockedByRank += 1;
-          }
           continue;
         }
 
@@ -5445,7 +5404,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             scannerDiagnostics.lastOutcome = "capital_blocked";
           } else {
             scannerDiagnostics.lastOutcome = "rank_blocked";
-            scannerDiagnostics.rank.blockedByRank += 1;
           }
           continue;
         }
@@ -5456,7 +5414,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           scannerDiagnostics.rank.lastBlockReason = duplicateGate.reason ?? "duplicate";
           bumpRankBlockReason(duplicateGate.reason ?? "duplicate");
           scannerDiagnostics.lastOutcome = "rank_blocked";
-          scannerDiagnostics.rank.blockedByRank += 1;
           continue;
         }
 
@@ -5491,7 +5448,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
-        recordHourlyRankEmit(Date.now());
         emittedThisTick += 1;
 
         tctx = await getRankThrottleContext(db, etNow, Date.now());
@@ -5504,7 +5460,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       if (qualifiedTrades.length > 0 && emittedThisTick === 0) {
-        console.warn("FINAL_SELECTION emitted=0 (all candidates gated this tick)");
+        console.warn("FINAL_SELECTION emitted=0 (all qualified symbols gated this tick)");
       }
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
@@ -6130,7 +6086,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         diagnostics: scannerDiagnostics,
         debug: {
           signalsScannedToday: flow.signalsGenerated,
-          fiveOfFiveCandidatesFound: fiveOfFiveSavedToday,
+          fiveOfFiveStrictAlertsToday: fiveOfFiveSavedToday,
           alertsSent: flow.alertsSent,
           rankedAlertsSentToday: alertsSentToday,
           duplicatesBlocked: duplicateAlertsBlockedCount,
@@ -6155,19 +6111,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             activeIntervals,
             activeTimers,
             activeSockets,
-            // Buffer/cache sizes that could grow unboundedly. Each one capped or
-            // bounded by symbol set; surfaced here so a leak is visible early.
-            bufferSizes: {
+            // Internal cache sizes (bounded); surfaced for memory regression visibility.
+            cacheSizes: {
               contractCacheSymbols: Object.keys(contractCache).length,
               ohlcCacheSymbols: Object.keys(ohlcCache).length,
               sidewaysCacheSymbols: sidewaysBySymbolCache.size,
               lastAlertTimeKeys: Object.keys(lastAlertTime).length,
               schwabTokenUsers: schwabTokensByUserId.size,
               schwabPaperTokenUsers: schwabPaperTokensByUserId.size,
-              scannerBlockReasonKeys: Object.keys(scannerDiagnostics.rank.blockedReasonCounts).length,
+              rankBlockReasonKeys: Object.keys(scannerDiagnostics.rank.blockedReasonCounts).length,
             },
           },
-          blockedReasonCounts: scannerDiagnostics.rank.blockedReasonCounts,
           lastTickAt: scannerDiagnostics.lastRunAt,
           feedHealth: {
             schwabUsers: connectedUsers,

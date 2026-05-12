@@ -7,22 +7,9 @@ import {
   logScannerHealthSnapshot,
   getDailyCapitalLimitUsd,
   getDailyCapitalMinTargetUsd,
-  canEmitWithinHourlyCap,
-  recordHourlyRankEmit,
 } from "../server/live-signal-rank";
 
 function main() {
-  const t0 = Date.now();
-  if (!canEmitWithinHourlyCap(t0, 0)) {
-    console.error("FAIL: hourly cap should allow first emit in fresh process");
-    process.exit(1);
-  }
-  recordHourlyRankEmit(t0);
-  if (!canEmitWithinHourlyCap(t0, 0)) {
-    console.error("FAIL: hourly cap state inconsistent after single record");
-    process.exit(1);
-  }
-
   logScannerHealthSnapshot({
     alertsSentToday: 12,
     dailyCapitalUsedUsd: 7200,

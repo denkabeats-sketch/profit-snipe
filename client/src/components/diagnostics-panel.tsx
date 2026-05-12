@@ -1,8 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Card } from "./ui-elements";
-import { Activity, AlertTriangle, CalendarDays, Cpu, Database, Radio, Target, TrendingUp } from "lucide-react";
-import { useAuth } from "@/hooks/use-auth";
-import { apiRequest } from "@/lib/queryClient";
+import { Activity, CalendarDays, Cpu, Database, Radio, Target, TrendingUp } from "lucide-react";
 
 interface DailySession {
   date: string;
@@ -66,18 +64,6 @@ interface SizingRecommendationResponse {
   sampleSizeWarning: string | null;
 }
 
-interface TradesFeedDebugResponse {
-  ok: boolean;
-  lastTradeInsertedId: number | null;
-  lastTradeInsertedAtMs: number | null;
-  lastTradeApiVisibleTopId: number | null;
-  lastTradeApiRowsReturned: number | null;
-  lastApiFetchAtMs: number | null;
-  lastApiFetchError: string | null;
-  scannerLastRunAt: number | null;
-  scannerLastTickAgeMs: number | null;
-}
-
 interface ScannerHealthResponse {
   ok: boolean;
   marketOpen: boolean;
@@ -88,18 +74,6 @@ interface ScannerHealthResponse {
     lastRunAt?: number;
     activeSymbols?: number;
     lastOutcome?: string;
-    rank?: {
-      qualifiedCandidates?: number;
-      blockedByRank?: number;
-      lastBlockReason?: string | null;
-      lastScore?: number | null;
-      lastLabel?: string | null;
-      sentTodayAtLastDecision?: number | null;
-      floorAtLastDecision?: number | null;
-      capitalUsedUsd?: number | null;
-      capitalRemainingUsd?: number | null;
-      blockedReasonCounts?: Record<string, number>;
-    };
   };
   debug?: {
     rankedAlertsSentToday?: number;
@@ -107,7 +81,7 @@ interface ScannerHealthResponse {
     tradesSaved?: number;
     tradesReturnedByApi?: number;
     volumeRowsUsed?: number;
-    fiveOfFiveCandidatesFound?: number;
+    fiveOfFiveStrictAlertsToday?: number;
     lastTradeSymbol?: string | null;
     lastTradeTime?: string | null;
     memory?: {
@@ -120,17 +94,16 @@ interface ScannerHealthResponse {
       pressure?: boolean;
       heapWarnMb?: number;
       rssWarnMb?: number;
-      bufferSizes?: {
+      cacheSizes?: {
         contractCacheSymbols?: number;
         ohlcCacheSymbols?: number;
         sidewaysCacheSymbols?: number;
         lastAlertTimeKeys?: number;
         schwabTokenUsers?: number;
         schwabPaperTokenUsers?: number;
-        scannerBlockReasonKeys?: number;
+        rankBlockReasonKeys?: number;
       };
     };
-    blockedReasonCounts?: Record<string, number>;
     lastTickAt?: number;
     feedHealth?: {
       schwabUsers: number;
@@ -173,23 +146,7 @@ export function DiagnosticsPanel() {
     staleTime: 60_000,
   });
 
-  const { user } = useAuth();
-  const { data: feedDbg } = useQuery<TradesFeedDebugResponse>({
-    queryKey: ["/api/debug/trades-feed"],
-    enabled: Boolean(user?.isAdmin),
-    queryFn: async () => {
-      const res = await apiRequest("GET", "/api/debug/trades-feed");
-      return res.json();
-    },
-    refetchInterval: 10_000,
-    staleTime: 0,
-    retry: false,
-  });
-
-  const rank = data?.diagnostics?.rank;
   const debug = data?.debug;
-  const blockedReasons = debug?.blockedReasonCounts ?? rank?.blockedReasonCounts ?? {};
-  const sortedReasons = Object.entries(blockedReasons).sort((a, b) => b[1] - a[1]).slice(0, 5);
 
   return (
     <Card className="p-4 border-cyan-500/15 bg-cyan-500/5 backdrop-blur-md">
@@ -205,79 +162,22 @@ export function DiagnosticsPanel() {
         )}
       </div>
 
-      <div className="grid grid-cols-2 gap-2 text-[10px] font-mono">
-        {/* Pipeline counts */}
+      <div className="mt-2 grid grid-cols-2 gap-2 text-[10px] font-mono">
         <div className="flex flex-col gap-0.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Candidates Today</span>
-          <span className="text-base font-bold text-foreground">
-            {isLoading ? "…" : (rank?.qualifiedCandidates ?? 0)}
-          </span>
-        </div>
-        <div className="flex flex-col gap-0.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Last rank</span>
-          <span className="text-base font-bold text-foreground">
-            {isLoading ? "…" : (rank?.lastScore != null ? String(rank.lastScore) : "—")}
-          </span>
-          <span className="text-[8px] text-muted-foreground">
-            floor {rank?.floorAtLastDecision ?? "—"} · {rank?.lastLabel ?? "—"}
-          </span>
-        </div>
-        <div className="flex flex-col gap-0.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Sent Today</span>
+          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Ranked alerts (today)</span>
           <span className="text-base font-bold text-emerald-400">
             {isLoading ? "…" : (debug?.rankedAlertsSentToday ?? 0)}
           </span>
-          <span className="text-[8px] text-muted-foreground">
-            5/5 found: {debug?.fiveOfFiveCandidatesFound ?? 0}
-          </span>
         </div>
         <div className="flex flex-col gap-0.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Blocked (Rank)</span>
-          <span className="text-base font-bold text-amber-400">
-            {isLoading ? "…" : (rank?.blockedByRank ?? 0)}
-          </span>
-          <span className="text-[8px] text-muted-foreground">
-            dupes: {debug?.duplicatesBlocked ?? 0}
+          <span className="text-muted-foreground uppercase tracking-widest text-[9px]">Dupe blocks</span>
+          <span className="text-base font-bold text-foreground">
+            {isLoading ? "…" : (debug?.duplicatesBlocked ?? 0)}
           </span>
         </div>
       </div>
 
-      {user?.isAdmin && feedDbg?.ok ? (
-        <div
-          className={`mt-2 rounded-md border p-2 text-[9px] font-mono leading-relaxed ${
-            feedDbg.lastApiFetchError
-              ? "border-red-500/40 bg-red-500/10 text-red-200"
-              : feedDbg.lastTradeInsertedId != null &&
-                  feedDbg.lastTradeApiVisibleTopId != null &&
-                  feedDbg.lastTradeInsertedId !== feedDbg.lastTradeApiVisibleTopId &&
-                  feedDbg.lastTradeInsertedAtMs != null &&
-                  Date.now() - feedDbg.lastTradeInsertedAtMs < 120_000
-                ? "border-amber-500/40 bg-amber-500/10 text-amber-100"
-                : "border-border/40 bg-background/30 text-muted-foreground"
-          }`}
-        >
-          <div className="uppercase tracking-widest text-[8px] text-muted-foreground mb-1 font-sans">Feed pipeline (admin)</div>
-          <div>lastTradeInsertedId: {feedDbg.lastTradeInsertedId ?? "—"}</div>
-          <div>lastTradeApiVisibleTopId: {feedDbg.lastTradeApiVisibleTopId ?? "—"}</div>
-          <div>lastTradeApiRowsReturned: {feedDbg.lastTradeApiRowsReturned ?? "—"}</div>
-          <div>lastApiFetch: {formatRelative(feedDbg.lastApiFetchAtMs)}</div>
-          <div>scannerTick: {formatRelative(feedDbg.scannerLastRunAt)}</div>
-          {feedDbg.lastApiFetchError ? (
-            <div className="mt-1 text-red-300">API error: {feedDbg.lastApiFetchError}</div>
-          ) : null}
-        </div>
-      ) : null}
-
-      <div className="mt-2 grid grid-cols-3 gap-2 text-[10px] font-mono">
-        <div className="flex items-center gap-1.5 p-2 rounded-md bg-background/40 border border-border/30">
-          <Target className="w-3 h-3 text-blue-400 shrink-0" />
-          <div className="flex flex-col">
-            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">Active floor</span>
-            <span className="font-bold text-foreground">
-              {isLoading ? "…" : (rank?.floorAtLastDecision != null ? String(rank.floorAtLastDecision) : "—")}
-            </span>
-          </div>
-        </div>
+      <div className="mt-2 grid grid-cols-2 gap-2 text-[10px] font-mono">
         <div className="flex items-center gap-1.5 p-2 rounded-md bg-background/40 border border-border/30">
           <Cpu className={"w-3 h-3 shrink-0 " + (debug?.memory?.pressure ? "text-red-400 animate-pulse" : "text-purple-400")} />
           <div className="flex flex-col">
@@ -293,7 +193,7 @@ export function DiagnosticsPanel() {
         <div className="flex items-center gap-1.5 p-2 rounded-md bg-background/40 border border-border/30">
           <Radio className="w-3 h-3 text-emerald-400 shrink-0" />
           <div className="flex flex-col">
-            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">Last Tick</span>
+            <span className="text-[8px] text-muted-foreground uppercase tracking-widest">Last scanner tick</span>
             <span className="font-bold text-foreground">{formatRelative(debug?.lastTickAt)}</span>
           </div>
         </div>
@@ -309,24 +209,6 @@ export function DiagnosticsPanel() {
         <span className="text-muted-foreground">ORB Locked:</span>
         <span className="font-bold text-foreground">{data?.orbLockedSymbols ?? 0}</span>
       </div>
-
-      {/* Blocked reasons */}
-      {sortedReasons.length > 0 && (
-        <div className="mt-2 p-2 rounded-md bg-background/40 border border-border/30">
-          <div className="flex items-center gap-1.5 mb-1">
-            <AlertTriangle className="w-3 h-3 text-amber-400" />
-            <span className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Top Block Reasons</span>
-          </div>
-          <div className="flex flex-col gap-0.5 text-[10px] font-mono">
-            {sortedReasons.map(([reason, count]) => (
-              <div key={reason} className="flex items-center justify-between">
-                <span className="text-muted-foreground truncate">{reason}</span>
-                <span className="text-amber-400 font-bold ml-2">{count}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
 
       {/* Last alert hint */}
       {debug?.lastTradeSymbol && (
