@@ -96,14 +96,6 @@ const SAFETY_NET_SYMBOLS = new Set<string>([
   "CRWD", "SHOP", "HD", "NET", "AVGO",
 ]);
 
-// Symbols that should take profits earlier rather than chase very high %
-// winners. For these, we use a lower base target and earlier trailing stop
-// to convert more moves into realised winners and boost their win rate.
-const QUICK_TAKE_SYMBOLS = new Set<string>([
-  "SPY", "QQQ", "HD", "SHOP", "MCD", "NET",
-  "GE", "NFLX", "DIS", "CRWD", "PLTR", "ABNB", "AMAT",
-  "META", "TSLA", "AVGO",
-]);
 const ENTRY_DTE         = 30;      // 30-day options — more time value, far less theta decay per day
 
 // ── Per-symbol parameter overrides ───────────────────────────────────────────
@@ -210,12 +202,6 @@ const SYM_MIN_VOL_MULT: Record<string, number> = {
   SPY: 1.40, QQQ: 1.20,
   HD: 1.30, UBER: 1.50, SHOP: 1.50, AMD: 1.20, MCD: 1.50, TXN: 1.50,
   AMAT: 1.30, AVGO: 1.30, TSLA: 1.40,
-};
-
-// Stop loss % — standard -25% unless overridden
-const SYM_STOP_LOSS: Record<string, number> = {
-  SPY: -0.08, QQQ: -0.08,          // ETFs: tighter since they move less
-  SHOP: -0.15, CRWD: -0.15,        // high-vol bidirectional
 };
 
 // Minimum gamma — relaxed to let more options through
@@ -346,17 +332,18 @@ export function simulateDailyExit(
   entryIdx: number,
   entryPremium: number,
   maxHold: number,
-  symbol: string,
+  _symbol: string,
   exitCfg: ResolvedPositionExitConfig = resolvePositionExitConfig(),
 ): { exitPremium:number; exitReason:"PROFIT_TARGET"|"STOP_LOSS"|"MAX_HOLD"; lastDayIdx:number } {
   let exitPremium = entryPremium;
   let lastDayIdx  = entryIdx;
   let peakPnlPct  = 0;
 
-  const quick = QUICK_TAKE_SYMBOLS.has(symbol);
+  const EPS = 1e-9;
   const stopLossFrac = exitCfg.stopLossPct / 100;
-  const trailActivateFrac = (exitCfg.trailActivatePct / 100) * (quick ? 0.72 : 1);
+  const trailActivateFrac = exitCfg.trailActivatePct / 100;
   const trailDrawdownFrac = exitCfg.trailDrawdownPct / 100;
+  const preTrailFrac = exitCfg.preTrailTakeProfitPct / 100;
   const fixedTpFrac =
     exitCfg.fixedTakeProfitPct != null && Number.isFinite(exitCfg.fixedTakeProfitPct)
       ? exitCfg.fixedTakeProfitPct / 100
@@ -368,15 +355,17 @@ export function simulateDailyExit(
     lastDayIdx = idx;
     const bar = optionSeries[idx];
 
-    const favPnlPct = (bar.h - entryPremium) / entryPremium;
+    const favPnlPct = (Math.max(0.01, bar.h) - entryPremium) / entryPremium;
     if (favPnlPct > peakPnlPct) {
       peakPnlPct = favPnlPct;
     }
 
-    exitPremium = bar.c;
+    const unfavPnlPct = (Math.max(0.01, bar.l) - entryPremium) / entryPremium;
+
+    exitPremium = Math.max(0.01, bar.c);
     const currPnlPct = (exitPremium - entryPremium) / entryPremium;
 
-    if (currPnlPct <= stopLossFrac) {
+    if (unfavPnlPct <= stopLossFrac + EPS) {
       return {
         exitPremium: entryPremium * (1 + stopLossFrac),
         exitReason: "STOP_LOSS",
@@ -384,14 +373,26 @@ export function simulateDailyExit(
       };
     }
 
-    if (!exitCfg.trailingDisabled && peakPnlPct >= trailActivateFrac) {
-      if (currPnlPct <= peakPnlPct - trailDrawdownFrac) {
+    const inTrailingRegime =
+      !exitCfg.trailingDisabled && peakPnlPct + EPS >= trailActivateFrac;
+
+    if (inTrailingRegime) {
+      if (currPnlPct <= peakPnlPct - trailDrawdownFrac + EPS) {
         return { exitPremium, exitReason: "PROFIT_TARGET", lastDayIdx };
       }
       continue;
     }
 
-    if (fixedTpFrac != null && peakPnlPct >= fixedTpFrac && currPnlPct <= fixedTpFrac) {
+    if (
+      peakPnlPct + EPS >= preTrailFrac &&
+      peakPnlPct + EPS < trailActivateFrac &&
+      currPnlPct <= preTrailFrac + EPS
+    ) {
+      const exitVal = entryPremium * (1 + preTrailFrac);
+      return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
+    }
+
+    if (fixedTpFrac != null && peakPnlPct + EPS >= fixedTpFrac && currPnlPct <= fixedTpFrac + EPS) {
       const exitVal = entryPremium * (1 + fixedTpFrac);
       return { exitPremium: exitVal, exitReason: "PROFIT_TARGET", lastDayIdx };
     }

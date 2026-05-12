@@ -2,6 +2,13 @@
  * Single source of truth for auto-exit rules (live position monitor, intraday replay,
  * historical simulateDailyExit). All percentages are whole numbers, e.g. -50 = -50%.
  *
+ * Intended flow (defaults below):
+ *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — premium touches adverse extreme for the bar.
+ *   2. Pre-trail bank: peak reached POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%) but trailing not armed yet;
+ *      exit when close retraces through +20% (lock profit).
+ *   3. Trailing arms after peak ≥ POSITION_TRAIL_ACTIVATE_PCT (+25%); then exit when profit
+ *      gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
+ *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
  *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this

@@ -3365,7 +3365,7 @@ function simulateIntradayExit(
       lastBarTime = t;
       const favorablePrice = isCall ? bar.h : bar.l;
       const unfavorablePrice = isCall ? bar.l : bar.h;
-      const favPnl = (Math.max(0.01, favorablePrice - entryPremium) - entryPremium) / entryPremium;
+      const favPnl = (Math.max(0.01, favorablePrice) - entryPremium) / entryPremium;
       const unfavPnl = (Math.max(0.01, unfavorablePrice) - entryPremium) / entryPremium;
       if (favPnl > peakPnl) peakPnl = favPnl;
 
