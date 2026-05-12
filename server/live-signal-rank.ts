@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v2.5-revert57f1";
+export const ALERT_SYSTEM_VERSION = "v2.5-revert57f1-bemit";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -940,22 +940,8 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
-  // Reject only B-band candidates outright; A and A+ are bound by MAX_TRADE_COST above.
-  // The previous A+/A min-cost buckets ($150–$250 / $75–$150) silently blocked every
-  // 5/5 strict alert because cheap deep-OTM 5/5 contracts cost $50–$140 — outside the
-  // A+ band even when scoring 90+. With strict 5/5 enforced upstream, score already
-  // gates quality; cost just needs to stay under MAX_TRADE_COST.
-  if (label !== "A+" && label !== "A") {
-    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
-    return {
-      ok: false,
-      reason: "low_score",
-      floor: effectiveFloor,
-      alertsSentToday: ctx.sentToday,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      tradeCost,
-    };
-  }
+  // B-band is not hard-rejected here: strict 5/5 + numeric floors + effectiveFloor + capital
+  // decide emission. (A previous A+/A-only gate blocked legitimate 5/5 rows that scored as B.)
 
   // Early hour protection: cap total deployed capital to $600 for the first hour.
   if (minutesSinceOpen < 60) {
