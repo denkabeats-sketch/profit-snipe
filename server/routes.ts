@@ -5155,6 +5155,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('CANDIDATE_CREATED') ||
         msg.includes('BUFFER_INSERT') ||
         msg.includes('SCAN_QUALIFIED') ||
+        msg.includes('SCAN_RANK_SORTED') ||
+        msg.includes('EMIT_PROBE') ||
         msg.includes('SIDEWAYS_BLOCK') ||
         msg.includes('FINAL_SELECTION') ||
         msg.includes('ALERT_EMITTED') ||
@@ -5181,39 +5183,60 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         console.warn(`SCAN_QUALIFIED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
         return;
       }
+      const scannerCycleId = Date.now();
       const qualifiedTrades = await generateQualifiedTrades();
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
-      const sampleSyms = qualifiedTrades
-        .slice(0, 5)
-        .map((t) => String(t.symbol ?? "").toUpperCase())
-        .filter(Boolean)
-        .join(",");
+      const symDirFull =
+        qualifiedTrades.length === 0
+          ? "none"
+          : qualifiedTrades
+              .map((t) => `${String(t.symbol ?? "").toUpperCase()}_${String(t.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}`)
+              .join(",");
       console.warn(
-        `SCAN_QUALIFIED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} sample=${sampleSyms || "none"}`,
+        `SCAN_QUALIFIED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} syms=${symDirFull}`,
       );
       if (qualifiedTrades.length > 0) {
-        const symDir = qualifiedTrades
-          .map((t) => `${String(t.symbol ?? "").toUpperCase()}_${String(t.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}`)
-          .join(",");
-        console.warn(`CANDIDATE_CREATED count=${qualifiedTrades.length} syms=${symDir}`);
-        console.warn(`BUFFER_INSERT count=${qualifiedTrades.length} syms=${symDir}`);
+        console.warn(`CANDIDATE_CREATED count=${qualifiedTrades.length} syms=${symDirFull}`);
+        console.warn(`BUFFER_INSERT count=${qualifiedTrades.length} syms=${symDirFull}`);
       }
 
-      const sortMs = Date.now();
-      const emitOrder = rankDisabled
-        ? qualifiedTrades
-        : [...qualifiedTrades]
-            .map((trade) => ({
-              trade,
-              ranked: computeLiveSignalScore(trade, sortMs),
-            }))
-            .sort((a, b) => b.ranked.score - a.ranked.score)
-            .map(({ trade }) => trade);
+      const sortMs = scannerCycleId;
+      /** Emit ordering only (same composite scores from computeLiveSignalScore): break ties toward least-recently-alerted symbols. */
+      const LIVE_EMIT_SCORE_FAIRNESS_BAND = 8;
+
+      let emitOrder: ScannerQualifiedTrade[];
+      if (rankDisabled) {
+        emitOrder = qualifiedTrades;
+      } else {
+        const rankedPairs = qualifiedTrades.map((trade) => ({
+          trade,
+          ranked: computeLiveSignalScore(trade, sortMs),
+        }));
+        rankedPairs.sort((a, b) => {
+          const ds = b.ranked.score - a.ranked.score;
+          if (Math.abs(ds) > LIVE_EMIT_SCORE_FAIRNESS_BAND) return ds;
+          const symA = String(a.trade.symbol ?? "").toUpperCase();
+          const symB = String(b.trade.symbol ?? "").toUpperCase();
+          const ta = lastAlertTime[symA] ?? 0;
+          const tb = lastAlertTime[symB] ?? 0;
+          return ta - tb || ds;
+        });
+        emitOrder = rankedPairs.map(({ trade }) => trade);
+        const sortedSnap = rankedPairs
+          .map(
+            ({ trade, ranked }) =>
+              `${String(trade.symbol ?? "").toUpperCase()}_${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}:${ranked.score}:${ranked.label}:${trade.filterHits ?? 0}`,
+          )
+          .join(" ");
+        console.warn(`SCAN_RANK_SORTED cycle=${scannerCycleId} ${sortedSnap}`);
+      }
 
       for (const trade of emitOrder) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
         let tctx = await getRankThrottleContext(db, etNow, atMs);
+        const symU = String(trade.symbol ?? "").toUpperCase();
+        const dirLetter = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
 
         const sideways = await evaluateSidewaysPreTradeFilter({
           trade: trade as any,
@@ -5225,6 +5248,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           );
           console.warn(
             `SIDEWAYS_BLOCK symbol=${trade.symbol} path=live_emit reason=${sideways.reason ?? "unknown"}`,
+          );
+          console.warn(
+            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:BLOCK:${sideways.reason ?? "unknown"} rank=- dup=- cap=- outcome=SKIP`,
           );
           logAlertControlDecision({
             symbol: trade.symbol,
@@ -5253,6 +5279,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           console.warn(
             `REJECT_REASON code=rank_or_capital_gate symbol=${trade.symbol} reason=${ev.reason}`,
           );
+          console.warn(
+            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=BLOCK:${ev.reason} dup=- cap=- outcome=SKIP`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5272,6 +5301,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           console.warn(
             `REJECT_REASON code=duplicate_gate symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} detail=${duplicateGate.reason ?? "symbol_cooldown"}`,
           );
+          console.warn(
+            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=BLOCK:${duplicateGate.reason ?? "symbol_cooldown"} cap=- outcome=SKIP`,
+          );
           continue;
         }
 
@@ -5279,6 +5311,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (!reservation.ok) {
           console.warn(
             `REJECT_REASON code=capital_reservation symbol=${trade.symbol} reason=capital_limit`,
+          );
+          console.warn(
+            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=PASS cap=BLOCK:${reservation.reason ?? "capital_limit"} outcome=SKIP`,
           );
           logAlertControlDecision({
             symbol: trade.symbol,
@@ -5296,6 +5331,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const selDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
         console.warn(
           `FINAL_SELECTION symbol=${trade.symbol} direction=${selDir} score=${ranked.score}`,
+        );
+        console.warn(
+          `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=PASS cap=PASS outcome=SELECT`,
         );
         try {
           await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, (trade.filterHits || 5) < 5);
