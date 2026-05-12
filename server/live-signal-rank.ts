@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v2.5-revert57f1-bemit";
+export const ALERT_SYSTEM_VERSION = "v2.6-emit-floor-fix";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -245,10 +245,10 @@ const MAX_UTIL_FLOOR_RELAX = Math.max(
   0,
   Math.min(24, parseInt(process.env.MAX_UTIL_FLOOR_RELAX ?? "14", 10) || 14),
 );
-/** Minimum effective rank floor when relaxing for utilization (A / bottom of A band). */
+/** Minimum effective rank floor when relaxing for utilization (env-controlled; was hard-clamped ≥70, which negated relax). */
 const UTIL_RELAX_MIN_FLOOR = Math.max(
-  70,
-  Math.min(80, parseInt(process.env.UTIL_RELAX_MIN_FLOOR ?? "70", 10) || 70),
+  48,
+  Math.min(82, parseInt(process.env.UTIL_RELAX_MIN_FLOOR ?? "56", 10) || 56),
 );
 /** When remaining budget (before candidate) is below this fraction of limit, require min score. */
 // Disabled: strict per-trade sizing + $2k cap already ensures control-plane safety.
@@ -869,9 +869,10 @@ export async function evaluateLiveAlertEmit(
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
-  const baseFloor = Math.max(ctx.floor, MIN_SCORE);
+  /** Trust throttle ctx.floor; do not force MIN_SCORE here (that overrode adaptive 60-ish floors and zeroed all emits). */
+  const baseFloor = ctx.floor;
   const lateUnderutilized = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && minutesSinceOpen >= LATE_DAY_MINUTES_SINCE_OPEN;
-  const effectiveFloor = lateUnderutilized ? MIN_SCORE : baseFloor;
+  const effectiveFloor = lateUnderutilized ? Math.min(baseFloor, MIN_SCORE) : baseFloor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -885,8 +886,11 @@ export async function evaluateLiveAlertEmit(
     thresholdReason: "normal",
   };
 
-  // Early session protection: no sends in first 15 minutes.
-  if (minutesSinceOpen < FIRST_15_MINUTES_BLOCK) {
+  // Early session protection: no sends in first 15 minutes (disable on Render with LIVE_BLOCK_FIRST_15M=0).
+  const blockFirst15m =
+    process.env.LIVE_BLOCK_FIRST_15M !== "0" &&
+    minutesSinceOpen < FIRST_15_MINUTES_BLOCK;
+  if (blockFirst15m) {
     logAlertControlDecision({
       ...baseLog,
       decision: "BLOCKED",
