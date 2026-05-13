@@ -76,6 +76,7 @@ const SYMBOLS = [
 
 /** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
  * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
+ * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
 
@@ -2640,6 +2641,11 @@ async function evaluateSidewaysPreTradeFilter(params: {
   score: number;
 }): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
   const { trade, score } = params;
+  /** Strict sideways veto (ORB extension / 5m confirmations) opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1; default does not suppress emits. */
+  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD !== "1") {
+    return { blocked: false, marketCondition: "TRENDING" };
+  }
+
   const snap = await isSidewaysMarket(trade.symbol);
   if (snap.marketCondition !== "SIDEWAYS") return { blocked: false, marketCondition: "TRENDING" };
 

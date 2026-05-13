@@ -16,7 +16,12 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.2-chunk-quotes-flat-orb";
+export const ALERT_SYSTEM_VERSION = "v3.3-emit-gates-default-open";
+
+/** Keep in sync with `LIVE_ALERT_FILTER_HITS_REQUIRED` in routes.ts. */
+const SCANNER_MIN_FILTER_HITS = 3;
+/** When the scanner already passed the row, cap adaptive floor so 3/5 scores in the low 50s are not vetoed. */
+const SCANNER_APPROVED_RANK_FLOOR_CAP = 50;
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -531,6 +536,8 @@ export type LiveTradeCapitalInput = {
   spreadWidth?: string | number | null;
   /** Net credit per share; defaults to `premium` when omitted. */
   netCredit?: string | number | null;
+  /** From live scanner qualification; tightens adaptive rank floor alignment with filter threshold. */
+  filterHits?: number | null;
 };
 
 /**
@@ -777,6 +784,9 @@ async function evaluateLiveAlertEmitLegacy(
   const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
+  const filterHitsLegacy = Number(trade.filterHits ?? 0);
+  const emitFloorLegacy =
+    filterHitsLegacy >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -799,12 +809,12 @@ async function evaluateLiveAlertEmitLegacy(
     };
   }
 
-  if (score < ctx.floor) {
+  if (score < emitFloorLegacy) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
       reason: "low_score",
-      floor: ctx.floor,
+      floor: emitFloorLegacy,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
@@ -832,7 +842,7 @@ async function evaluateLiveAlertEmitLegacy(
 
   return {
     ok: true,
-    floor: ctx.floor,
+    floor: emitFloorLegacy,
     alertsSentToday: ctx.sentToday,
     dailyCapitalUsed: cap.used,
     tradeCost: cap.cost,
@@ -879,6 +889,10 @@ export async function evaluateLiveAlertEmit(
   const lateUnderutilized = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && minutesSinceOpen >= LATE_DAY_MINUTES_SINCE_OPEN;
   const effectiveFloor = lateUnderutilized ? Math.min(baseFloor, MIN_SCORE) : baseFloor;
 
+  const filterHits = Number(trade.filterHits ?? 0);
+  const scannerPassedMinHits = filterHits >= SCANNER_MIN_FILTER_HITS;
+  const emitFloor = scannerPassedMinHits ? Math.min(effectiveFloor, SCANNER_APPROVED_RANK_FLOOR_CAP) : effectiveFloor;
+
   const baseLog = {
     symbol: trade.symbol,
     score,
@@ -886,14 +900,14 @@ export async function evaluateLiveAlertEmit(
     tradeCost,
     dailyCapitalUsed: ctx.dailyCapitalUsed,
     alertsSentToday: ctx.sentToday,
-    threshold: effectiveFloor,
+    threshold: emitFloor,
     baseThreshold: ctx.baseFloor,
     thresholdReason: "normal",
   };
 
-  // Early session protection: no sends in first 15 minutes (disable on Render with LIVE_BLOCK_FIRST_15M=0).
+  // First 15m block is opt-in: set LIVE_BLOCK_FIRST_15M=1 if you want it (default allows opening window).
   const blockFirst15m =
-    process.env.LIVE_BLOCK_FIRST_15M !== "0" &&
+    process.env.LIVE_BLOCK_FIRST_15M === "1" &&
     minutesSinceOpen < FIRST_15_MINUTES_BLOCK;
   if (blockFirst15m) {
     logAlertControlDecision({
@@ -904,7 +918,7 @@ export async function evaluateLiveAlertEmit(
     return {
       ok: false,
       reason: "early_session_15m",
-      floor: effectiveFloor,
+      floor: emitFloor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
@@ -929,7 +943,7 @@ export async function evaluateLiveAlertEmit(
     return {
       ok: false,
       reason: "low_score",
-      floor: effectiveFloor,
+      floor: emitFloor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
@@ -942,7 +956,7 @@ export async function evaluateLiveAlertEmit(
     return {
       ok: false,
       reason: "trade_cost_cap",
-      floor: effectiveFloor,
+      floor: emitFloor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
@@ -952,15 +966,15 @@ export async function evaluateLiveAlertEmit(
   // B-band is not hard-rejected here: strict 5/5 + numeric floors + effectiveFloor + capital
   // decide emission. (A previous A+/A-only gate blocked legitimate 5/5 rows that scored as B.)
 
-  // Early hour protection: cap total deployed capital to $600 for the first hour.
-  if (minutesSinceOpen < 60) {
+  // First-hour $600 cap is opt-in: LIVE_FIRST_HOUR_CAPITAL_GUARD=1 (default off so scanner picks are not starved).
+  if (process.env.LIVE_FIRST_HOUR_CAPITAL_GUARD === "1" && minutesSinceOpen < 60) {
     const remainingFirstHour = Math.max(0, FIRST_HOUR_MAX_CAPITAL_USAGE - ctx.dailyCapitalUsed);
     if (tradeCost > remainingFirstHour) {
       logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "early_session_capital" });
       return {
         ok: false,
         reason: "early_session_capital",
-        floor: effectiveFloor,
+        floor: emitFloor,
         alertsSentToday: ctx.sentToday,
         dailyCapitalUsed: ctx.dailyCapitalUsed,
         tradeCost,
@@ -968,12 +982,12 @@ export async function evaluateLiveAlertEmit(
     }
   }
 
-  if (score < effectiveFloor) {
+  if (score < emitFloor) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
     return {
       ok: false,
       reason: "low_score",
-      floor: effectiveFloor,
+      floor: emitFloor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
       tradeCost,
@@ -1001,7 +1015,7 @@ export async function evaluateLiveAlertEmit(
 
   return {
     ok: true,
-    floor: effectiveFloor,
+    floor: emitFloor,
     alertsSentToday: ctx.sentToday,
     dailyCapitalUsed: cap.used,
     tradeCost: cap.cost,
