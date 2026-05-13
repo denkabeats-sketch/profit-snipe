@@ -1327,9 +1327,7 @@ const lockedOrbSchwab: Record<string, boolean> = {};
 const orbOpenHigh: Record<string, number> = {};
 const orbOpenLow: Record<string, number> = {};
 let realOrbFetched = false; // all symbols have a finite ORB lock (any source)
-let lastOrbWindowHeartbeatMs = 0;
 let lastOrbLockLogged: { t: number; sig: string } = { t: 0, sig: "" };
-let lastOrbBreakTraceAt = 0;
 /** `todayET()` we last performed the opening session reset (ORB + tick counters + memory cooldown mirrors). */
 let lastSessionEtResetDate: string | null = null;
 /** Ensures only one ET reset runs at a time (scanner + orb-status HTTP must not interleave clear vs lock ORB). */
@@ -2910,7 +2908,6 @@ async function fetchAndLockRealOrb(): Promise<number> {
       await sleep(150);
     } catch {}
   }
-  if (locked > 0) console.log(`📐 ORB locked from Schwab for ${locked} symbols (first 15 min: 9:30–9:45 ET)`);
   return locked;
 }
 
@@ -2949,7 +2946,6 @@ async function updateRealPriceState(): Promise<void> {
       if (orbOpenHigh[symbol] === undefined) {
         orbOpenHigh[symbol] = price;
         orbOpenLow[symbol] = price;
-        console.warn(`ORB_INIT symbol=${symbol} high=${price} low=${price} mins_open=${minutesSinceOpen}`);
       } else {
         orbOpenHigh[symbol] = Math.max(orbOpenHigh[symbol]!, price);
         orbOpenLow[symbol] = Math.min(orbOpenLow[symbol]!, price);
@@ -2957,23 +2953,10 @@ async function updateRealPriceState(): Promise<void> {
     }
   }
 
-  const tHb = Date.now();
-  if (inOpeningRangeWindow && tHb - lastOrbWindowHeartbeatMs > 30_000) {
-    lastOrbWindowHeartbeatMs = tHb;
-    let withBand = 0;
-    for (const s of SYMBOLS) {
-      if (orbOpenHigh[s] !== undefined && orbOpenLow[s] !== undefined) withBand++;
-    }
-    console.warn(
-      `ORB_UPDATE with_range=${withBand}/${SYMBOLS.length} mins_open=${minutesSinceOpen}`,
-    );
-  }
-
   // Lock ORB from Schwab 9:30–9:44 ET candles; accumulate above fills symbols until Schwab confirms.
   if (minutesSinceOpen >= 15) {
     await fetchAndLockRealOrb();
-    const promoted = promoteOrbFromLiveAccum(minutesSinceOpen);
-    let sessionFallback = 0;
+    promoteOrbFromLiveAccum(minutesSinceOpen);
     // Last resort only when opening-window ticks + Schwab are missing — use session hi/lo WITHOUT
     // inflating vs open (prior Math.max(high, open*1.001) corrupted breakouts vs true ORB).
     for (const symbol of SYMBOLS) {
@@ -2993,18 +2976,14 @@ async function updateRealPriceState(): Promise<void> {
       }
       lockedOrbHigh[symbol] = h;
       lockedOrbLow[symbol] = l;
-      sessionFallback++;
     }
     const lockedCount = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
     realOrbFetched = lockedCount >= SYMBOLS.length;
-    const schwabN = SYMBOLS.filter((s) => lockedOrbSchwab[s]).length;
-    const sig = `${lockedCount}|schw=${schwabN}|prom=${promoted}|fb=${sessionFallback}`;
+    const sig = `${lockedCount}`;
     const tNow = Date.now();
     if (sig !== lastOrbLockLogged.sig || tNow - lastOrbLockLogged.t > 120_000) {
       lastOrbLockLogged = { t: tNow, sig };
-      console.warn(
-        `ORB_LOCK locked=${lockedCount}/${SYMBOLS.length} schwab=${schwabN} promoted_ticks=${promoted} session_fallback=${sessionFallback}`,
-      );
+      console.warn(`ORB_LOCK locked=${lockedCount}/${SYMBOLS.length}`);
     }
   }
 
@@ -3052,7 +3031,6 @@ const MIN_ATM_DISTANCE = 0.01;
 const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
-let lastScannerDiagLogAt = 0;
 let lastScannerCycleAt = 0;
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
@@ -3375,29 +3353,27 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
-    const orbBreakDiag: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
-
     // Primary ORB signal is the last closed 5m breakout candle.
     // Keep a loose live spot sanity check only to reject fully reversed moves,
     // not tiny re-tests that were suppressing valid alerts.
     const ORB_REVERSAL_TOL = 0.0025; // 0.25%
     if (isCall) {
       const reversed = S < orbHigh * (1 - ORB_REVERSAL_TOL);
-      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta, orbBreakDiag }; }
+      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta }; }
     } else {
       const reversed = S > orbLow * (1 + ORB_REVERSAL_TOL);
-      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta, orbBreakDiag }; }
+      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta }; }
     }
 
-    if (!Number.isFinite(breakPct)) return { trade: null, b, sigDelta, orbBreakDiag };
+    if (!Number.isFinite(breakPct)) return { trade: null, b, sigDelta };
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
     const regime = SCANNER_IGNORE_MARKET_REGIME ? ("NEUTRAL" as const) : getMarketRegime();
-    if (regime === "BULL" && !isCall) { b.regime++; return { trade: null, b, sigDelta, orbBreakDiag }; }
-    if (regime === "BEAR" && isCall) { b.regime++; return { trade: null, b, sigDelta, orbBreakDiag }; }
+    if (regime === "BULL" && !isCall) { b.regime++; return { trade: null, b, sigDelta }; }
+    if (regime === "BEAR" && isCall) { b.regime++; return { trade: null, b, sigDelta }; }
 
     const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-    if (close5m < minStock) { b.minStock++; return { trade: null, b, sigDelta, orbBreakDiag }; }
+    if (close5m < minStock) { b.minStock++; return { trade: null, b, sigDelta }; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
     const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
@@ -3409,7 +3385,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - lastTs)) / 60_000));
         logSymbolCooldownSkip(cooldownKey, remainMin, "scanner");
       }
-      return { trade: null, b, sigDelta, orbBreakDiag };
+      return { trade: null, b, sigDelta };
     }
 
     // ── LIVE OPTION FLOW: Schwab option chains (includeQuotes=true) ──
@@ -3421,7 +3397,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       b.noContracts++;
-      return { trade: null, b, sigDelta, orbBreakDiag };
+      return { trade: null, b, sigDelta };
     }
 
     if (contracts.length === 0 && Date.now() % 90000 < 5000) {
@@ -3508,7 +3484,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           },
         );
       }
-      return { trade: null, b, sigDelta, orbBreakDiag };
+      return { trade: null, b, sigDelta };
     }
 
     // Hard live-alert requirement: public/live alerts must be 5/5 only.
@@ -3526,11 +3502,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (eligibleHits.length === 0) {
       b.finalGate++;
       sigDelta++;
-      const bestHits = withHits.reduce((m, x) => Math.max(m, x.hits), 0);
-      console.warn(
-        `REJECT_REASON code=require_5_of_5 symbol=${symbol} direction=${optionType} bestHits=${bestHits}`,
-      );
-      return { trade: null, b, sigDelta, orbBreakDiag };
+      return { trade: null, b, sigDelta };
     }
     // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
     const selected = [...eligibleHits]
@@ -3600,29 +3572,15 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
     };
-    return { trade: row, b, sigDelta, orbBreakDiag };
+    return { trade: row, b, sigDelta };
     }),
   );
-  let orbBreakCallSeen = 0;
-  let orbBreakPutSeen = 0;
   for (const pr of partResults) {
     if (pr.trade) trades.push(pr.trade);
     mergeScannerBlockTally(blocked, pr.b);
     signalsRejectedCount += pr.sigDelta;
-    if (pr.orbBreakDiag === "CALL") orbBreakCallSeen++;
-    else if (pr.orbBreakDiag === "PUT") orbBreakPutSeen++;
   }
 
-  const tOrbTrace = Date.now();
-  if (orbBreakCallSeen + orbBreakPutSeen > 0 && tOrbTrace - lastOrbBreakTraceAt > 45_000) {
-    lastOrbBreakTraceAt = tOrbTrace;
-    console.warn(`ORB_BREAK_CALL symbols=${orbBreakCallSeen} ORB_BREAK_PUT symbols=${orbBreakPutSeen}`);
-  }
-
-  if (now - lastScannerDiagLogAt > 60_000) {
-    lastScannerDiagLogAt = now;
-    console.log("ℹ️ Scanner blocked breakdown:", blocked);
-  }
   if (trades.length === 0) {
     return [];
   }
@@ -5179,7 +5137,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const currentPrices = await fetchLivePrices();
       
       const etDate = getOrbFetchDate();
-      const minsOpenUi = getMarketMinutesSinceOpen();
 
       const result = [];
 
@@ -5214,23 +5171,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           distPct: parseFloat(distPct.toFixed(2)),
         });
       }
-
-      let cntAbove = 0;
-      let cntBelow = 0;
-      let cntInside = 0;
-      for (const row of result) {
-        if (row.status === "ABOVE") cntAbove++;
-        else if (row.status === "BELOW") cntBelow++;
-        else cntInside++;
-      }
-      const sampleSyms = result
-        .slice(0, 10)
-        .map((r) => r.symbol)
-        .join(",");
-      console.warn(`ORB_TRACKER_REGISTER count=${result.length} sample=${sampleSyms || "none"}`);
-      console.warn(
-        `ORB_TRACKER_COUNTS registered=${result.length} ABOVE=${cntAbove} BELOW=${cntBelow} INSIDE=${cntInside} mins_open=${minsOpenUi}`,
-      );
 
       result.sort((a, b) => {
         const order = { ABOVE: 0, BELOW: 1, INSIDE: 2 };
@@ -5315,9 +5255,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     console.warn(
       `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
     );
-    console.warn(
-      `INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType}`,
-    );
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
 
@@ -5400,22 +5337,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const msg = args.join(' ');
       if (
         msg.includes('ERROR') ||
-        msg.includes('WARN') ||
         msg.includes('CRITICAL') ||
         msg.includes('MEMORY') ||
         msg.includes('STARTUP_RESET_COMPLETE') ||
-        msg.includes('SCANNER_TICK') ||
-        msg.includes('REJECT_REASON') ||
-        msg.includes('CANDIDATE_CREATED') ||
-        msg.includes('BUFFER_INSERT') ||
+        msg.includes('ORB_LOCK') ||
         msg.includes('SCAN_QUALIFIED') ||
-        msg.includes('SCAN_RANK_SORTED') ||
-        msg.includes('EMIT_PROBE') ||
-        msg.includes('SIDEWAYS_BLOCK') ||
+        msg.includes('BUFFER_INSERT') ||
         msg.includes('FINAL_SELECTION') ||
-        msg.includes('ALERT_EMITTED') ||
-        msg.includes('INSERT_TRADE_SUCCESS') ||
-        msg.includes('FRONTEND_TRADES_RECEIVED')
+        msg.includes('ALERT_EMITTED')
       ) {
         originalLog(...args);
       }
@@ -5437,7 +5366,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         console.warn(`SCAN_QUALIFIED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
         return;
       }
-      const scannerCycleId = Date.now();
       const qualifiedTrades = await generateQualifiedTrades();
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
       const symDirFull =
@@ -5446,17 +5374,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           : qualifiedTrades
               .map((t) => `${String(t.symbol ?? "").toUpperCase()}_${String(t.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}`)
               .join(",");
-      console.warn(
-        `SCAN_QUALIFIED count=${qualifiedTrades.length} rankDisabled=${rankDisabled ? "1" : "0"} syms=${symDirFull}`,
-      );
+      console.warn(`SCAN_QUALIFIED count=${qualifiedTrades.length} syms=${symDirFull}`);
       if (qualifiedTrades.length > 0) {
-        console.warn(`CANDIDATE_CREATED count=${qualifiedTrades.length} syms=${symDirFull}`);
         console.warn(`BUFFER_INSERT count=${qualifiedTrades.length} syms=${symDirFull}`);
       }
 
-      const sortMs = scannerCycleId;
-      /** Emit ordering only (same composite scores from computeLiveSignalScore): break ties toward least-recently-alerted symbols. */
-      const LIVE_EMIT_SCORE_FAIRNESS_BAND = 8;
+      const sortMs = Date.now();
 
       let emitOrder: ScannerQualifiedTrade[];
       if (rankDisabled) {
@@ -5466,46 +5389,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           trade,
           ranked: computeLiveSignalScore(trade, sortMs),
         }));
-        rankedPairs.sort((a, b) => {
-          const ds = b.ranked.score - a.ranked.score;
-          if (Math.abs(ds) > LIVE_EMIT_SCORE_FAIRNESS_BAND) return ds;
-          const symA = String(a.trade.symbol ?? "").toUpperCase();
-          const symB = String(b.trade.symbol ?? "").toUpperCase();
-          const ta = lastAlertTime[symA] ?? 0;
-          const tb = lastAlertTime[symB] ?? 0;
-          return ta - tb || ds;
-        });
+        rankedPairs.sort((a, b) => b.ranked.score - a.ranked.score);
         emitOrder = rankedPairs.map(({ trade }) => trade);
-        const sortedSnap = rankedPairs
-          .map(
-            ({ trade, ranked }) =>
-              `${String(trade.symbol ?? "").toUpperCase()}_${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}:${ranked.score}:${ranked.label}:${trade.filterHits ?? 0}`,
-          )
-          .join(" ");
-        console.warn(`SCAN_RANK_SORTED cycle=${scannerCycleId} ${sortedSnap}`);
       }
 
       for (const trade of emitOrder) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
         let tctx = await getRankThrottleContext(db, etNow, atMs);
-        const symU = String(trade.symbol ?? "").toUpperCase();
-        const dirLetter = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
 
         const sideways = await evaluateSidewaysPreTradeFilter({
           trade: trade as any,
           score: ranked.score,
         });
         if (sideways.blocked) {
-          console.warn(
-            `REJECT_REASON code=sideways_filter symbol=${trade.symbol} detail=${sideways.reason ?? "unknown"}`,
-          );
-          console.warn(
-            `SIDEWAYS_BLOCK symbol=${trade.symbol} path=live_emit reason=${sideways.reason ?? "unknown"}`,
-          );
-          console.warn(
-            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:BLOCK:${sideways.reason ?? "unknown"} rank=- dup=- cap=- outcome=SKIP`,
-          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5530,12 +5427,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         );
 
         if (!ev.ok) {
-          console.warn(
-            `REJECT_REASON code=rank_or_capital_gate symbol=${trade.symbol} reason=${ev.reason}`,
-          );
-          console.warn(
-            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=BLOCK:${ev.reason} dup=- cap=- outcome=SKIP`,
-          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5552,23 +5443,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const duplicateGate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
         if (duplicateGate.blocked) {
           duplicateAlertsBlockedCount += 1;
-          console.warn(
-            `REJECT_REASON code=duplicate_gate symbol=${trade.symbol} direction=${String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"} detail=${duplicateGate.reason ?? "symbol_cooldown"}`,
-          );
-          console.warn(
-            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=BLOCK:${duplicateGate.reason ?? "symbol_cooldown"} cap=- outcome=SKIP`,
-          );
           continue;
         }
 
         const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
         if (!reservation.ok) {
-          console.warn(
-            `REJECT_REASON code=capital_reservation symbol=${trade.symbol} reason=capital_limit`,
-          );
-          console.warn(
-            `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=PASS cap=BLOCK:${reservation.reason ?? "capital_limit"} outcome=SKIP`,
-          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5583,12 +5462,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
 
         const selDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-        console.warn(
-          `FINAL_SELECTION symbol=${trade.symbol} direction=${selDir} score=${ranked.score}`,
-        );
-        console.warn(
-          `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=PASS cap=PASS outcome=SELECT`,
-        );
+        console.warn(`FINAL_SELECTION symbol=${trade.symbol} direction=${selDir} score=${ranked.score}`);
         try {
           const committed = await commitLiveRankedAlert(
             trade as any,
@@ -5605,19 +5479,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       if (qualifiedTrades.length > 0 && emittedThisTick === 0) {
-        console.warn("FINAL_SELECTION emitted=0 (all qualified symbols gated this tick)");
+        console.warn("FINAL_SELECTION emitted=0");
       }
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
     } finally {
       scannerTickRunning = false;
-      try {
-        console.warn(
-          `SCANNER_TICK at=${Date.now()} emittedRanked=${emittedThisTick}`,
-        );
-      } catch {
-        console.warn(`SCANNER_TICK at=${Date.now()} emittedRanked=?`);
-      }
     }
   }, 10_000);
 
