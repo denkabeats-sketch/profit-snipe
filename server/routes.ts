@@ -1321,7 +1321,15 @@ const realSessHigh:  Record<string, number> = {};
 const realSessLow:   Record<string, number> = {};
 const lockedOrbHigh: Record<string, number> = {};  // ORB high — Schwab 1m bars (9:30–9:45 ET)
 const lockedOrbLow:  Record<string, number> = {};  // ORB low  — Schwab 1m bars (9:30–9:45 ET)
-let realOrbFetched = false; // only fetch ORB once per session
+/** True once Schwab history has successfully written ORB for that symbol today (allows retry until then). */
+const lockedOrbSchwab: Record<string, boolean> = {};
+/** First 15 minutes (live quotes): accumulates true opening range before lock at minute 15. */
+const orbOpenHigh: Record<string, number> = {};
+const orbOpenLow: Record<string, number> = {};
+let realOrbFetched = false; // all symbols have a finite ORB lock (any source)
+let lastOrbWindowHeartbeatMs = 0;
+let lastOrbLockLogged: { t: number; sig: string } = { t: 0, sig: "" };
+let lastOrbBreakTraceAt = 0;
 /** `todayET()` we last performed the opening session reset (ORB + tick counters + memory cooldown mirrors). */
 let lastSessionEtResetDate: string | null = null;
 /** Ensures only one ET reset runs at a time (scanner + orb-status HTTP must not interleave clear vs lock ORB). */
@@ -2727,6 +2735,9 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
       Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
       Object.keys(lockedOrbLow).forEach((k) => delete lockedOrbLow[k]);
+      Object.keys(lockedOrbSchwab).forEach((k) => delete lockedOrbSchwab[k]);
+      Object.keys(orbOpenHigh).forEach((k) => delete orbOpenHigh[k]);
+      Object.keys(orbOpenLow).forEach((k) => delete orbOpenLow[k]);
       realOrbFetched = false;
       Object.keys(realSessHigh).forEach((k) => delete realSessHigh[k]);
       Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
@@ -2749,13 +2760,51 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
   await job;
 }
 
+function isOrbLockedSymbol(symbol: string): boolean {
+  const h = lockedOrbHigh[symbol];
+  const l = lockedOrbLow[symbol];
+  return (
+    typeof h === "number" &&
+    typeof l === "number" &&
+    Number.isFinite(h) &&
+    Number.isFinite(l) &&
+    h > 0 &&
+    l > 0 &&
+    h > l
+  );
+}
+
+/** Prefer Schwab candle ORB when available; until then retry. Live tick accumulation may fill gaps. */
+function promoteOrbFromLiveAccum(minutesSinceOpen: number): number {
+  if (minutesSinceOpen < 15) return 0;
+  let n = 0;
+  for (const symbol of SYMBOLS) {
+    if (lockedOrbSchwab[symbol]) continue;
+    const h = orbOpenHigh[symbol];
+    const l = orbOpenLow[symbol];
+    if (
+      typeof h !== "number" ||
+      typeof l !== "number" ||
+      !Number.isFinite(h) ||
+      !Number.isFinite(l) ||
+      h <= l
+    ) {
+      continue;
+    }
+    lockedOrbHigh[symbol] = h;
+    lockedOrbLow[symbol] = l;
+    n++;
+  }
+  return n;
+}
+
 async function fetchAndLockRealOrb(): Promise<number> {
   const etDate = getOrbFetchDate();
   const start = etWallTimeToUtcMs(etDate, 9, 25);
   const end = etWallTimeToUtcMs(etDate, 10, 35);
   let locked = 0;
   for (const symbol of SYMBOLS) {
-    if (lockedOrbHigh[symbol]) continue;
+    if (lockedOrbSchwab[symbol]) continue;
     try {
       const params = new URLSearchParams({
         symbol: symbol.toUpperCase(),
@@ -2783,6 +2832,7 @@ async function fetchAndLockRealOrb(): Promise<number> {
         if (orbL < orbH) {
           lockedOrbHigh[symbol] = orbH;
           lockedOrbLow[symbol]  = orbL;
+          lockedOrbSchwab[symbol] = true;
           locked++;
         }
       }
@@ -2801,6 +2851,12 @@ async function updateRealPriceState(): Promise<void> {
 
   const prices = await fetchLivePrices();
 
+  const inOpeningRangeWindow =
+    typeof minutesSinceOpen === "number" &&
+    Number.isFinite(minutesSinceOpen) &&
+    minutesSinceOpen >= 0 &&
+    minutesSinceOpen <= 14;
+
   for (const symbol of SYMBOLS) {
     const price = prices[symbol];
     const open = sessionOpenPrices[symbol];
@@ -2809,31 +2865,75 @@ async function updateRealPriceState(): Promise<void> {
     // Track session high/low from real prices
     realSessHigh[symbol] = Math.max(realSessHigh[symbol] ?? open, price);
     realSessLow[symbol]  = Math.min(realSessLow[symbol] ?? open, price);
+
+    if (
+      inOpeningRangeWindow &&
+      typeof price === "number" &&
+      typeof open === "number" &&
+      Number.isFinite(price) &&
+      Number.isFinite(open) &&
+      price > 0 &&
+      open > 0
+    ) {
+      if (orbOpenHigh[symbol] === undefined) {
+        orbOpenHigh[symbol] = price;
+        orbOpenLow[symbol] = price;
+        console.warn(`ORB_INIT symbol=${symbol} high=${price} low=${price} mins_open=${minutesSinceOpen}`);
+      } else {
+        orbOpenHigh[symbol] = Math.max(orbOpenHigh[symbol]!, price);
+        orbOpenLow[symbol] = Math.min(orbOpenLow[symbol]!, price);
+      }
+    }
   }
 
-  // Lock ORB from Schwab 1m history (9:30–9:45 ET). Keep retrying for symbols
-  // that are not locked yet.
+  const tHb = Date.now();
+  if (inOpeningRangeWindow && tHb - lastOrbWindowHeartbeatMs > 30_000) {
+    lastOrbWindowHeartbeatMs = tHb;
+    let withBand = 0;
+    for (const s of SYMBOLS) {
+      if (orbOpenHigh[s] !== undefined && orbOpenLow[s] !== undefined) withBand++;
+    }
+    console.warn(
+      `ORB_UPDATE with_range=${withBand}/${SYMBOLS.length} mins_open=${minutesSinceOpen}`,
+    );
+  }
+
+  // Lock ORB from Schwab 9:30–9:44 ET candles; accumulate above fills symbols until Schwab confirms.
   if (minutesSinceOpen >= 15) {
     await fetchAndLockRealOrb();
-    realOrbFetched = Object.keys(lockedOrbHigh).length >= SYMBOLS.length;
-  }
-
-  // Safety fallback: if Schwab ORB is still unavailable for a symbol, use
-  // session range from live prices for that symbol only so scanning does not stall.
-  // Never overrides already-locked ORB values.
-  if (minutesSinceOpen >= 15) {
+    const promoted = promoteOrbFromLiveAccum(minutesSinceOpen);
+    let sessionFallback = 0;
+    // Last resort only when opening-window ticks + Schwab are missing — use session hi/lo WITHOUT
+    // inflating vs open (prior Math.max(high, open*1.001) corrupted breakouts vs true ORB).
     for (const symbol of SYMBOLS) {
-      if (lockedOrbHigh[symbol] && lockedOrbLow[symbol]) continue;
+      if (isOrbLockedSymbol(symbol)) continue;
       const h = realSessHigh[symbol];
       const l = realSessLow[symbol];
-      const open = sessionOpenPrices[symbol];
-      if (!h || !l || !open) continue;
-      const orbH = Math.max(h, open * 1.001);
-      const orbL = Math.min(l, open * 0.999);
-      if (orbH > orbL) {
-        lockedOrbHigh[symbol] = orbH;
-        lockedOrbLow[symbol] = orbL;
+      if (
+        typeof h !== "number" ||
+        typeof l !== "number" ||
+        !Number.isFinite(h) ||
+        !Number.isFinite(l) ||
+        h <= 0 ||
+        l <= 0 ||
+        h <= l
+      ) {
+        continue;
       }
+      lockedOrbHigh[symbol] = h;
+      lockedOrbLow[symbol] = l;
+      sessionFallback++;
+    }
+    const lockedCount = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+    realOrbFetched = lockedCount >= SYMBOLS.length;
+    const schwabN = SYMBOLS.filter((s) => lockedOrbSchwab[s]).length;
+    const sig = `${lockedCount}|schw=${schwabN}|prom=${promoted}|fb=${sessionFallback}`;
+    const tNow = Date.now();
+    if (sig !== lastOrbLockLogged.sig || tNow - lastOrbLockLogged.t > 120_000) {
+      lastOrbLockLogged = { t: tNow, sig };
+      console.warn(
+        `ORB_LOCK locked=${lockedCount}/${SYMBOLS.length} schwab=${schwabN} promoted_ticks=${promoted} session_fallback=${sessionFallback}`,
+      );
     }
   }
 
@@ -2842,7 +2942,7 @@ async function updateRealPriceState(): Promise<void> {
     const orbH = lockedOrbHigh[symbol];
     const orbL = lockedOrbLow[symbol];
     const p = prices[symbol];
-    if (!orbH || !orbL || !p) continue;
+    if (!isOrbLockedSymbol(symbol) || !p) continue;
     if (p > orbH) {
       ticksAboveOrb[symbol] = (ticksAboveOrb[symbol] ?? 0) + 1;
       ticksBelowOrb[symbol] = 0;
@@ -3056,7 +3156,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }
   }
 
-  const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
+  const activeSymbols = SYMBOLS.filter((s) => isOrbLockedSymbol(s));
   if (activeSymbols.length === 0) {
     if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrades: 0 active symbols (ORB not locked or no prices)");
     return [];
@@ -3203,27 +3303,29 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
+    const orbBreakDiag: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+
     // Primary ORB signal is the last closed 5m breakout candle.
     // Keep a loose live spot sanity check only to reject fully reversed moves,
     // not tiny re-tests that were suppressing valid alerts.
     const ORB_REVERSAL_TOL = 0.0025; // 0.25%
     if (isCall) {
       const reversed = S < orbHigh * (1 - ORB_REVERSAL_TOL);
-      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta }; }
+      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta, orbBreakDiag }; }
     } else {
       const reversed = S > orbLow * (1 + ORB_REVERSAL_TOL);
-      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta }; }
+      if (reversed) { b.insideOrb++; return { trade: null, b, sigDelta, orbBreakDiag }; }
     }
 
-    if (!Number.isFinite(breakPct)) return { trade: null, b, sigDelta };
+    if (!Number.isFinite(breakPct)) return { trade: null, b, sigDelta, orbBreakDiag };
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
     const regime = SCANNER_IGNORE_MARKET_REGIME ? ("NEUTRAL" as const) : getMarketRegime();
-    if (regime === "BULL" && !isCall) { b.regime++; return { trade: null, b, sigDelta }; }
-    if (regime === "BEAR" && isCall) { b.regime++; return { trade: null, b, sigDelta }; }
+    if (regime === "BULL" && !isCall) { b.regime++; return { trade: null, b, sigDelta, orbBreakDiag }; }
+    if (regime === "BEAR" && isCall) { b.regime++; return { trade: null, b, sigDelta, orbBreakDiag }; }
 
     const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-    if (close5m < minStock) { b.minStock++; return { trade: null, b, sigDelta }; }
+    if (close5m < minStock) { b.minStock++; return { trade: null, b, sigDelta, orbBreakDiag }; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
     const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
@@ -3235,7 +3337,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - (now - lastTs)) / 60_000));
         logSymbolCooldownSkip(cooldownKey, remainMin, "scanner");
       }
-      return { trade: null, b, sigDelta };
+      return { trade: null, b, sigDelta, orbBreakDiag };
     }
 
     // ── LIVE OPTION FLOW: Schwab option chains (includeQuotes=true) ──
@@ -3247,7 +3349,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       b.noContracts++;
-      return { trade: null, b, sigDelta };
+      return { trade: null, b, sigDelta, orbBreakDiag };
     }
 
     if (contracts.length === 0 && Date.now() % 90000 < 5000) {
@@ -3334,7 +3436,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           },
         );
       }
-      return { trade: null, b, sigDelta };
+      return { trade: null, b, sigDelta, orbBreakDiag };
     }
 
     // Hard live-alert requirement: public/live alerts must be 5/5 only.
@@ -3356,7 +3458,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       console.warn(
         `REJECT_REASON code=require_5_of_5 symbol=${symbol} direction=${optionType} bestHits=${bestHits}`,
       );
-      return { trade: null, b, sigDelta };
+      return { trade: null, b, sigDelta, orbBreakDiag };
     }
     // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
     const selected = [...eligibleHits]
@@ -3426,13 +3528,23 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
     };
-    return { trade: row, b, sigDelta };
+    return { trade: row, b, sigDelta, orbBreakDiag };
     }),
   );
+  let orbBreakCallSeen = 0;
+  let orbBreakPutSeen = 0;
   for (const pr of partResults) {
     if (pr.trade) trades.push(pr.trade);
     mergeScannerBlockTally(blocked, pr.b);
     signalsRejectedCount += pr.sigDelta;
+    if (pr.orbBreakDiag === "CALL") orbBreakCallSeen++;
+    else if (pr.orbBreakDiag === "PUT") orbBreakPutSeen++;
+  }
+
+  const tOrbTrace = Date.now();
+  if (orbBreakCallSeen + orbBreakPutSeen > 0 && tOrbTrace - lastOrbBreakTraceAt > 45_000) {
+    lastOrbBreakTraceAt = tOrbTrace;
+    console.warn(`ORB_BREAK_CALL symbols=${orbBreakCallSeen} ORB_BREAK_PUT symbols=${orbBreakPutSeen}`);
   }
 
   if (now - lastScannerDiagLogAt > 60_000) {
@@ -5096,9 +5208,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (mins < 15) {
         return res.json({ ok: false, message: "ORB needs first 15 min (9:30–9:45); wait until after 9:45 AM ET" });
       }
-      realOrbFetched = false; // allow fetch
+      realOrbFetched = false;
+      Object.keys(lockedOrbSchwab).forEach((k) => delete lockedOrbSchwab[k]);
       await updateRealPriceState();
-      const count = Object.keys(lockedOrbHigh).length;
+      const count = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
       res.json({ ok: true, locked: count, message: `ORB locked for ${count} symbols` });
     } catch (err) {
       res.status(500).json({ ok: false, message: (err as Error).message });
@@ -5993,7 +6106,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const cached = fromCache(scannerHealthCache);
       if (cached) return res.json(cached);
       const prices = await fetchLivePrices();
-      const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
+      const locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
       const priced = Object.keys(prices).length;
       const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
       let etSessionResetDb: string | null = null;
@@ -7615,9 +7728,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const minutesSinceOpen = getMarketMinutesSinceOpen();
       const isMarketOpenNow = isMarketOpen();
       
-      const activeSymbols = SYMBOLS.filter(s => lockedOrbHigh[s] && lockedOrbLow[s]);
+      const activeSymbols = SYMBOLS.filter((s) => isOrbLockedSymbol(s));
       const pricedSymbols = Object.keys(livePrices).length;
-      const orbLocked = Object.keys(lockedOrbHigh).length;
+      const orbLocked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
       
       const scannerState = {
         timestamp: now.toISOString(),

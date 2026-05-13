@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v2.7-session-rehydrate";
+export const ALERT_SYSTEM_VERSION = "v2.8-orb-live-accum-schwab-retry";
 
 type Db = NodePgDatabase<typeof schema>;
 
