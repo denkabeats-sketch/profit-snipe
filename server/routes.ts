@@ -1538,8 +1538,14 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
   if (now - lastPriceFetch < PRICE_TTL && Object.keys(livePrices).length > 0) {
     const freshOnly: Record<string, number> = {};
     for (const [sym, px] of Object.entries(livePrices)) {
-      const ts = livePriceUpdatedAt[sym] ?? 0;
-      if (ts > 0 && now - ts <= PRICE_MAX_AGE_MS) freshOnly[sym] = px;
+      let ts = livePriceUpdatedAt[sym] ?? 0;
+      // Symbols must never sit in livePrices without a timestamp: the TTL fast-path
+      // silently dropped them → ORB skipped those tickers entirely (ORB_INIT/OR_UPDATE starvation).
+      if (!(ts > 0)) {
+        ts = lastPriceFetch > 0 ? lastPriceFetch : now;
+        livePriceUpdatedAt[sym] = ts;
+      }
+      if (now - ts <= PRICE_MAX_AGE_MS) freshOnly[sym] = px;
     }
     livePrices = freshOnly;
     return livePrices;
@@ -2704,6 +2710,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
               const px = freshRecover[sym];
               if (typeof px === "number" && Number.isFinite(px) && px > 0) {
                 livePrices[sym] = px;
+                livePriceUpdatedAt[sym] = Date.now();
               }
             }
             console.warn(
@@ -2726,6 +2733,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
         const px = fresh[sym];
         if (typeof px === "number" && Number.isFinite(px) && px > 0) {
           livePrices[sym] = px;
+          livePriceUpdatedAt[sym] = Date.now();
         }
       }
 
@@ -3252,6 +3260,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       const fetched = await fetchPriceForSymbol(symbol);
       if (fetched != null && fetched > 0) {
         livePrices[symbol] = fetched;
+        livePriceUpdatedAt[symbol] = Date.now();
         S = fetched;
       }
     }
