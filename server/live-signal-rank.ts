@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v2.6-emit-floor-fix";
+export const ALERT_SYSTEM_VERSION = "v2.7-session-rehydrate";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -678,6 +678,11 @@ export function releaseDailyCapitalReservation(etDate: string, tradeCostUsd: num
   const next = roundUsd(Math.max(0, current - roundUsd(tradeCostUsd)));
   if (next <= 0) pendingCapitalReservationsUsd.delete(etDate);
   else pendingCapitalReservationsUsd.set(etDate, next);
+}
+
+/** In-process reservations only — clear on ET session reset if a tick crashed mid-reserve. */
+export function clearPendingCapitalReservations(): void {
+  pendingCapitalReservationsUsd.clear();
 }
 
 export function getDailyCapitalLimitUsd(): number {

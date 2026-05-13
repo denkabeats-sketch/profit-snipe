@@ -16,6 +16,7 @@ import {
   releaseDailyCapitalReservation,
   logAlertControlDecision,
   getDailyCapitalLimitUsd,
+  clearPendingCapitalReservations,
   ALERT_SYSTEM_VERSION,
 } from "./live-signal-rank";
 import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./memory-manager";
@@ -2685,8 +2686,31 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       }
       if (persisted === etDate) {
         lastSessionEtResetDate = etDate;
+        if (Object.keys(sessionOpenPrices).length === 0) {
+          try {
+            clearPendingCapitalReservations();
+            sidewaysBySymbolCache.clear();
+            const freshRecover = await fetchLivePrices();
+            sessionOpenPrices = { ...freshRecover };
+            for (const sym of Object.keys(freshRecover)) {
+              const px = freshRecover[sym];
+              if (typeof px === "number" && Number.isFinite(px) && px > 0) {
+                livePrices[sym] = px;
+              }
+            }
+            console.warn(
+              `STARTUP_RESET_COMPLETE cold_start_db_et_match=1 et=${etDate} anchored_symbols=${Object.keys(sessionOpenPrices).length} reason=rehydrate_after_restart`,
+            );
+          } catch (e) {
+            console.error(`STARTUP_REHYDRATE_FAILURE ${String(e)}`);
+          }
+        }
         return;
       }
+
+      clearPendingCapitalReservations();
+      sidewaysBySymbolCache.clear();
+      scannerRotationCursor = 0;
 
       const fresh = await fetchLivePrices();
       sessionOpenPrices = { ...fresh };
@@ -2715,7 +2739,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       lastSessionEtResetDate = etDate;
 
       console.warn(
-        `ET_SESSION_RESET date=${etDate} anchored_symbols=${Object.keys(sessionOpenPrices).length} path=updateRealPriceState db=1`,
+        `STARTUP_RESET_COMPLETE full_daily_reset et=${etDate} anchored_symbols=${Object.keys(sessionOpenPrices).length} path=performEtSessionReset`,
       );
     } catch (e) {
       console.error(`ET_SESSION_RESET_FAILURE ${String(e)}`);
@@ -5217,6 +5241,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes('WARN') ||
         msg.includes('CRITICAL') ||
         msg.includes('MEMORY') ||
+        msg.includes('STARTUP_RESET_COMPLETE') ||
         msg.includes('SCANNER_TICK') ||
         msg.includes('REJECT_REASON') ||
         msg.includes('CANDIDATE_CREATED') ||
