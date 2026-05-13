@@ -2806,6 +2806,69 @@ function promoteOrbFromLiveAccum(minutesSinceOpen: number): number {
   return n;
 }
 
+/** ORB tracker panel — must read the same runtime maps as the scanner (not only Schwab poll). */
+function orbBoundsFromRuntimeMaps(symbol: string): { high: number; low: number } | null {
+  if (isOrbLockedSymbol(symbol)) {
+    return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
+  }
+  const mins = getMarketMinutesSinceOpen();
+  if (mins >= 0 && mins <= 14) {
+    const h = orbOpenHigh[symbol];
+    const l = orbOpenLow[symbol];
+    if (
+      typeof h === "number" &&
+      typeof l === "number" &&
+      Number.isFinite(h) &&
+      Number.isFinite(l) &&
+      h > 0 &&
+      l > 0 &&
+      h >= l
+    ) {
+      return { high: h, low: l };
+    }
+  }
+  return null;
+}
+
+async function fetchSchwabOpeningRangeHlForTracker(symbol: string, etDate: string): Promise<{ high: number; low: number } | null> {
+  try {
+    const start = etWallTimeToUtcMs(etDate, 9, 30);
+    const end = etWallTimeToUtcMs(etDate, 10, 30);
+    const params = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      periodType: "day",
+      period: "1",
+      frequencyType: "minute",
+      frequency: "1",
+      needExtendedHoursData: "false",
+      startDate: String(start),
+      endDate: String(end),
+    });
+    const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+    const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
+    if (!candles?.length) return null;
+    const orbBars = candles.filter((b: any) => {
+      const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
+      if (!Number.isFinite(tms)) return false;
+      const { hour, minute } = getEtHourMinute(tms);
+      return hour === 9 && minute >= 30 && minute < 45;
+    });
+    if (orbBars.length === 0) return null;
+    const orbH = Math.max(...orbBars.map((b: any) => Number(b.high ?? b.h)));
+    const orbL = Math.min(...orbBars.map((b: any) => Number(b.low ?? b.l)));
+    if (!Number.isFinite(orbH) || !Number.isFinite(orbL) || orbL <= 0 || orbH <= 0 || orbH < orbL) return null;
+    return { high: orbH, low: orbL };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveOrbBoundsForOrbTracker(symbol: string, etDate: string): Promise<{ high: number; low: number } | null> {
+  const rt = orbBoundsFromRuntimeMaps(symbol);
+  if (rt) return rt;
+  return fetchSchwabOpeningRangeHlForTracker(symbol, etDate);
+}
+
 async function fetchAndLockRealOrb(): Promise<number> {
   const etDate = getOrbFetchDate();
   const start = etWallTimeToUtcMs(etDate, 9, 25);
@@ -5116,58 +5179,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const currentPrices = await fetchLivePrices();
       
       const etDate = getOrbFetchDate();
-      
+      const minsOpenUi = getMarketMinutesSinceOpen();
+
       const result = [];
-      
+
       for (const symbol of SYMBOLS) {
         const current = currentPrices[symbol] ?? null;
-        let orbHigh = 0;
-        let orbLow = 999999;
-        
-        try {
-          // Fetch 1-min bars from Schwab price history for ORB precision
-          // Use ET wall-time conversion so ORB status remains correct in both EST and EDT.
-          const start = etWallTimeToUtcMs(etDate, 9, 30);
-          const end = etWallTimeToUtcMs(etDate, 10, 30);
-          const params = new URLSearchParams({
-            symbol: symbol.toUpperCase(),
-            periodType: "day",
-            period: "1",
-            frequencyType: "minute",
-            frequency: "1",
-            needExtendedHoursData: "false",
-            startDate: String(start),
-            endDate: String(end),
-          });
-          const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
-          const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
-          if (candles?.length) {
-            // Filter to first 15 min (9:30–9:45 ET) — bars 9:30, 9:31, … 9:44
-            const orbBars = candles.filter((b: any) => {
-              const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
-              if (!Number.isFinite(tms)) return false;
-              const { hour, minute } = getEtHourMinute(tms);
-              return hour === 9 && minute >= 30 && minute < 45;
-            });
-            
-            if (orbBars.length > 0) {
-              orbHigh = Math.max(...orbBars.map((b: any) => Number(b.high ?? b.h)));
-              orbLow  = Math.min(...orbBars.map((b: any) => Number(b.low ?? b.l)));
-            }
-          }
-        } catch (_e) {
-          // Keep ORB unresolved here; only real ORB values are accepted.
-        }
 
-        // Fallback to server-locked ORB if available (still real source),
-        // but never synthesize fake ±1% ranges.
-        if ((orbLow === 999999 || orbHigh === 0) && lockedOrbHigh[symbol] && lockedOrbLow[symbol]) {
-          orbHigh = lockedOrbHigh[symbol];
-          orbLow = lockedOrbLow[symbol];
-        }
-        if (orbLow === 999999 || orbHigh === 0 || orbHigh <= orbLow) {
-          continue;
-        }
+        const bounds = await resolveOrbBoundsForOrbTracker(symbol, etDate);
+        if (!bounds) continue;
+
+        const orbHigh = bounds.high;
+        const orbLow = bounds.low;
 
         const refPrice = current;
         const currentDisplay = current ?? null;
@@ -5191,7 +5214,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           distPct: parseFloat(distPct.toFixed(2)),
         });
       }
-      
+
+      let cntAbove = 0;
+      let cntBelow = 0;
+      let cntInside = 0;
+      for (const row of result) {
+        if (row.status === "ABOVE") cntAbove++;
+        else if (row.status === "BELOW") cntBelow++;
+        else cntInside++;
+      }
+      const sampleSyms = result
+        .slice(0, 10)
+        .map((r) => r.symbol)
+        .join(",");
+      console.warn(`ORB_TRACKER_REGISTER count=${result.length} sample=${sampleSyms || "none"}`);
+      console.warn(
+        `ORB_TRACKER_COUNTS registered=${result.length} ABOVE=${cntAbove} BELOW=${cntBelow} INSIDE=${cntInside} mins_open=${minsOpenUi}`,
+      );
+
       result.sort((a, b) => {
         const order = { ABOVE: 0, BELOW: 1, INSIDE: 2 };
         if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
