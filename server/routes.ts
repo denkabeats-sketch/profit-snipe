@@ -1519,14 +1519,21 @@ function priceFromSchwabQuoteNode(node: any): number | null {
 
 async function fetchLivePricesBatch(symbols: string[]): Promise<Record<string, number>> {
   if (!symbols.length) return {};
-  const joined = symbols.map((s) => s.toUpperCase()).join(",");
-  const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(joined)}&fields=quote`);
-  if (!js || typeof js !== "object") return {};
+  /** Schwab quote batches can truncate or omit symbols when too many tickers share one URL — chunk + merge. */
+  const CHUNK = 15;
   const out: Record<string, number> = {};
-  for (const sym of symbols) {
-    const node = (js[sym] ?? js[sym.toUpperCase()] ?? null) as any;
-    const px = priceFromSchwabQuoteNode(node);
-    if (px && Number.isFinite(px) && px > 0) out[sym] = px;
+  for (let i = 0; i < symbols.length; i += CHUNK) {
+    const slice = symbols.slice(i, i + CHUNK);
+    const joined = slice.map((s) => s.toUpperCase()).join(",");
+    const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(joined)}&fields=quote`);
+    if (js && typeof js === "object") {
+      for (const sym of slice) {
+        const node = (js[sym] ?? js[sym.toUpperCase()] ?? null) as any;
+        const px = priceFromSchwabQuoteNode(node);
+        if (px && Number.isFinite(px) && px > 0) out[sym] = px;
+      }
+    }
+    if (i + CHUNK < symbols.length) await sleep(40);
   }
   return out;
 }
@@ -2776,7 +2783,7 @@ function isOrbLockedSymbol(symbol: string): boolean {
     Number.isFinite(l) &&
     h > 0 &&
     l > 0 &&
-    h > l
+    h >= l
   );
 }
 
@@ -2793,7 +2800,7 @@ function promoteOrbFromLiveAccum(minutesSinceOpen: number): number {
       typeof l !== "number" ||
       !Number.isFinite(h) ||
       !Number.isFinite(l) ||
-      h <= l
+      h < l
     ) {
       continue;
     }
@@ -2898,7 +2905,13 @@ async function fetchAndLockRealOrb(): Promise<number> {
       if (orbBars.length > 0) {
         const orbH = Math.max(...orbBars.map((b: any) => Number(b.high ?? b.h)));
         const orbL = Math.min(...orbBars.map((b: any) => Number(b.low ?? b.l)));
-        if (orbL < orbH) {
+        if (
+          Number.isFinite(orbH) &&
+          Number.isFinite(orbL) &&
+          orbH > 0 &&
+          orbL > 0 &&
+          orbL <= orbH
+        ) {
           lockedOrbHigh[symbol] = orbH;
           lockedOrbLow[symbol]  = orbL;
           lockedOrbSchwab[symbol] = true;
@@ -2970,7 +2983,7 @@ async function updateRealPriceState(): Promise<void> {
         !Number.isFinite(l) ||
         h <= 0 ||
         l <= 0 ||
-        h <= l
+        h < l
       ) {
         continue;
       }
