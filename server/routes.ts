@@ -2650,6 +2650,52 @@ async function evaluateSidewaysPreTradeFilter(params: {
   return { blocked: false, marketCondition: "SIDEWAYS" };
 }
 
+/**
+ * Once per ET weekday session after the 9:30 open: clear in-memory ORB / tick / cooldown mirrors and
+ * re-anchor session opens from live quotes. Must run on the same async chain as ORB locking (scanner /
+ * updateRealPriceState) so a separate timer cannot wipe ORB between ticks.
+ */
+async function performEtSessionResetIfNeeded(): Promise<void> {
+  const etDate = todayET();
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(new Date());
+  const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
+  if (["Sat", "Sun"].includes(weekday)) return;
+  if (getMarketMinutesSinceOpen() < 0) return;
+  if (lastSessionEtResetDate === etDate) return;
+
+  lastSessionEtResetDate = etDate;
+
+  const fresh = await fetchLivePrices();
+  sessionOpenPrices = { ...fresh };
+  for (const sym of Object.keys(fresh)) {
+    const px = fresh[sym];
+    if (typeof px === "number" && Number.isFinite(px) && px > 0) {
+      livePrices[sym] = px;
+    }
+  }
+
+  Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+  Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+  Object.keys(ticksAboveOrb).forEach((k) => delete ticksAboveOrb[k]);
+  Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
+  Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
+  Object.keys(lockedOrbLow).forEach((k) => delete lockedOrbLow[k]);
+  realOrbFetched = false;
+  Object.keys(realSessHigh).forEach((k) => delete realSessHigh[k]);
+  Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
+
+  console.warn(
+    `ET_SESSION_RESET date=${etDate} anchored_symbols=${Object.keys(sessionOpenPrices).length} path=updateRealPriceState`,
+  );
+}
+
 async function fetchAndLockRealOrb(): Promise<number> {
   const etDate = getOrbFetchDate();
   const start = etWallTimeToUtcMs(etDate, 9, 25);
@@ -2697,6 +2743,8 @@ async function fetchAndLockRealOrb(): Promise<number> {
 async function updateRealPriceState(): Promise<void> {
   const minutesSinceOpen = getMarketMinutesSinceOpen();
   if (minutesSinceOpen < 0) return;
+
+  await performEtSessionResetIfNeeded();
 
   const prices = await fetchLivePrices();
 
@@ -4768,44 +4816,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   })();
 
-  // Every minute: once per ET weekday session after the 9:30 open, reset in-memory ORB / tick / cooldown mirrors.
-  // Requiring `minute===30` alone missed resets after deploy/restart or timer drift — stale ORB then blocked alerts all day.
-  setInterval(async () => {
-    const etDate = todayET();
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-    const parts = fmt.formatToParts(new Date());
-    const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
-    if (["Sat", "Sun"].includes(weekday)) return;
-    if (getMarketMinutesSinceOpen() < 0) return;
-    if (lastSessionEtResetDate === etDate) return;
-
-    lastSessionEtResetDate = etDate;
-
-    const fresh = await fetchLivePrices();
-    sessionOpenPrices = { ...fresh };
-    console.log(
-      `📌 ET session-open (${etDate}) — prices re-anchored for ${Object.keys(sessionOpenPrices).length} symbols`,
-    );
-
-    // Auto-reset daily: clear ONLY in-memory session state so today starts fresh
-    // (do NOT delete option_trades or backtest_positions intraday)
-    Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
-    Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
-    Object.keys(ticksAboveOrb).forEach((k) => delete ticksAboveOrb[k]);
-    Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
-    Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
-    Object.keys(lockedOrbLow).forEach((k) => delete lockedOrbLow[k]);
-    realOrbFetched = false;
-    Object.keys(realSessHigh).forEach((k) => delete realSessHigh[k]);
-    Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
-    console.log(`🔔 ET session reset complete (${etDate}): ORB + tick counters + memory cooldown mirrors cleared`);
-  }, 60_000);
+  // ET session reset runs inside updateRealPriceState (scanner + ORB APIs), not a parallel timer — avoids races
+  // that cleared ORB between scanner ticks and left "0 active symbols" for long stretches.
 
   // Refresh VIX hourly
   setInterval(fetchVix, 60 * 60_000);
@@ -5051,10 +5063,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     rankScore: number,
     rankLabel: string,
     _isFallback: boolean = false,
-  ) {
+  ): Promise<boolean> {
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
-      return;
+      console.warn(
+        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=filter_hits hits=${strictHits} min=${LIVE_ALERT_FILTER_HITS_REQUIRED}`,
+      );
+      return false;
     }
 
     // Freshness: re-quote the option immediately before insert so the row's premium
@@ -5157,6 +5172,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
       );
     }
+    return true;
   }
 
   // Initialize memory manager for leak prevention
@@ -5358,11 +5374,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           `EMIT_PROBE cycle=${scannerCycleId} symbol=${symU} dir=${dirLetter} score=${ranked.score} label=${ranked.label} hits=${trade.filterHits ?? 0} sideways=${sideways.marketCondition}:OK rank=PASS dup=PASS cap=PASS outcome=SELECT`,
         );
         try {
-          await commitLiveRankedAlert(trade as any, ranked.score, ranked.label, (trade.filterHits || 5) < 5);
+          const committed = await commitLiveRankedAlert(
+            trade as any,
+            ranked.score,
+            ranked.label,
+            (trade.filterHits || 5) < 5,
+          );
+          if (committed) emittedThisTick += 1;
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
-        emittedThisTick += 1;
 
         await getRankThrottleContext(db, etNow, Date.now());
       }
