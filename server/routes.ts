@@ -839,6 +839,8 @@ type SmartFillResult = {
 
 const RUNTIME_STATE_TABLE = "app_runtime_state";
 const RUN_START_KEY = "backtest_run_started_at";
+/** YYYY-MM-DD (America/New_York) for which we already ran the destructive ET session reset — shared across dynos. */
+const SESSION_ET_RESET_KEY = "last_et_session_reset_ymd";
 const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
 const SCHWAB_PAPER_TOKEN_KEY_PREFIX = "schwab_paper_tokens_user_";
 async function recordPaperOrder(order: PaperOrder) {
@@ -1321,6 +1323,8 @@ const lockedOrbLow:  Record<string, number> = {};  // ORB low  — Schwab 1m bar
 let realOrbFetched = false; // only fetch ORB once per session
 /** `todayET()` we last performed the opening session reset (ORB + tick counters + memory cooldown mirrors). */
 let lastSessionEtResetDate: string | null = null;
+/** Ensures only one ET reset runs at a time (scanner + orb-status HTTP must not interleave clear vs lock ORB). */
+let etSessionResetTail: Promise<void> = Promise.resolve();
 
 // Consecutive-tick breakout counters — price must stay outside ORB for 2+ ticks
 // before an alert fires. Prevents one-tick false breakouts from triggering alerts.
@@ -2652,8 +2656,8 @@ async function evaluateSidewaysPreTradeFilter(params: {
 
 /**
  * Once per ET weekday session after the 9:30 open: clear in-memory ORB / tick / cooldown mirrors and
- * re-anchor session opens from live quotes. Must run on the same async chain as ORB locking (scanner /
- * updateRealPriceState) so a separate timer cannot wipe ORB between ticks.
+ * re-anchor session opens from live quotes. Serialized + DB-backed so concurrent callers cannot wipe ORB
+ * after another finished locking it; persisted date aligns multiple Render instances.
  */
 async function performEtSessionResetIfNeeded(): Promise<void> {
   const etDate = todayET();
@@ -2668,32 +2672,57 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
   const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
   if (["Sat", "Sun"].includes(weekday)) return;
   if (getMarketMinutesSinceOpen() < 0) return;
-  if (lastSessionEtResetDate === etDate) return;
 
-  lastSessionEtResetDate = etDate;
+  const job = etSessionResetTail.then(async () => {
+    try {
+      if (lastSessionEtResetDate === etDate) return;
 
-  const fresh = await fetchLivePrices();
-  sessionOpenPrices = { ...fresh };
-  for (const sym of Object.keys(fresh)) {
-    const px = fresh[sym];
-    if (typeof px === "number" && Number.isFinite(px) && px > 0) {
-      livePrices[sym] = px;
+      let persisted: string | null = null;
+      try {
+        persisted = await getRuntimeStateValue(SESSION_ET_RESET_KEY);
+      } catch (e) {
+        console.warn(`ET_SESSION_RESET db read failed (non-fatal): ${String(e)}`);
+      }
+      if (persisted === etDate) {
+        lastSessionEtResetDate = etDate;
+        return;
+      }
+
+      const fresh = await fetchLivePrices();
+      sessionOpenPrices = { ...fresh };
+      for (const sym of Object.keys(fresh)) {
+        const px = fresh[sym];
+        if (typeof px === "number" && Number.isFinite(px) && px > 0) {
+          livePrices[sym] = px;
+        }
+      }
+
+      Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+      Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+      Object.keys(ticksAboveOrb).forEach((k) => delete ticksAboveOrb[k]);
+      Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
+      Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
+      Object.keys(lockedOrbLow).forEach((k) => delete lockedOrbLow[k]);
+      realOrbFetched = false;
+      Object.keys(realSessHigh).forEach((k) => delete realSessHigh[k]);
+      Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
+
+      try {
+        await setRuntimeStateValue(SESSION_ET_RESET_KEY, etDate);
+      } catch (e) {
+        console.warn(`ET_SESSION_RESET db write failed (non-fatal): ${String(e)}`);
+      }
+      lastSessionEtResetDate = etDate;
+
+      console.warn(
+        `ET_SESSION_RESET date=${etDate} anchored_symbols=${Object.keys(sessionOpenPrices).length} path=updateRealPriceState db=1`,
+      );
+    } catch (e) {
+      console.error(`ET_SESSION_RESET_FAILURE ${String(e)}`);
     }
-  }
-
-  Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
-  Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
-  Object.keys(ticksAboveOrb).forEach((k) => delete ticksAboveOrb[k]);
-  Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
-  Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
-  Object.keys(lockedOrbLow).forEach((k) => delete lockedOrbLow[k]);
-  realOrbFetched = false;
-  Object.keys(realSessHigh).forEach((k) => delete realSessHigh[k]);
-  Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
-
-  console.warn(
-    `ET_SESSION_RESET date=${etDate} anchored_symbols=${Object.keys(sessionOpenPrices).length} path=updateRealPriceState`,
-  );
+  });
+  etSessionResetTail = job;
+  await job;
 }
 
 async function fetchAndLockRealOrb(): Promise<number> {
@@ -5942,6 +5971,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const locked = SYMBOLS.filter((s) => Boolean(lockedOrbHigh[s] && lockedOrbLow[s])).length;
       const priced = Object.keys(prices).length;
       const connectedUsers = schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
+      let etSessionResetDb: string | null = null;
+      try {
+        etSessionResetDb = await getRuntimeStateValue(SESSION_ET_RESET_KEY);
+      } catch {
+        etSessionResetDb = null;
+      }
       const out = {
         ok: true,
         marketOpen: isMarketOpen(),
@@ -5950,6 +5985,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         connectedSchwabUsers: connectedUsers,
         symbolsMonitored: SYMBOLS.length,
         lastScanCycleAt: lastScannerCycleAt,
+        etDateToday: todayET(),
+        etSessionResetMemory: lastSessionEtResetDate,
+        etSessionResetDb,
       };
       scannerHealthCache = { value: out, expiresAt: Date.now() + 5_000 };
       res.json(out);
