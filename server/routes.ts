@@ -1319,6 +1319,8 @@ const realSessLow:   Record<string, number> = {};
 const lockedOrbHigh: Record<string, number> = {};  // ORB high — Schwab 1m bars (9:30–9:45 ET)
 const lockedOrbLow:  Record<string, number> = {};  // ORB low  — Schwab 1m bars (9:30–9:45 ET)
 let realOrbFetched = false; // only fetch ORB once per session
+/** `todayET()` we last performed the opening session reset (ORB + tick counters + memory cooldown mirrors). */
+let lastSessionEtResetDate: string | null = null;
 
 // Consecutive-tick breakout counters — price must stay outside ORB for 2+ ticks
 // before an alert fires. Prevents one-tick false breakouts from triggering alerts.
@@ -2292,24 +2294,36 @@ function summarizeTodayBacktest(positions: any[]) {
   };
 }
 
-// Date to fetch ORB bars — use last US trading day on weekends or before 9:30 ET
+/** Calendar shift for YYYY-MM-DD strings (UTC midnight stepping; stable vs server local TZ). */
+function addCalendarDaysToIsoYmd(ymd: string, deltaDays: number): string {
+  const [y, mo, d] = ymd.split("-").map((x) => parseInt(x, 10));
+  if (!Number.isFinite(y) || !Number.isFinite(mo) || !Number.isFinite(d)) return ymd;
+  const shifted = new Date(Date.UTC(y, mo - 1, d) + deltaDays * 86400000);
+  const yy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+// Date to fetch ORB bars — use last US trading day on weekends or before 9:30 ET (all math in ET calendar space).
 function getOrbFetchDate(): string {
-  const now = new Date();
+  const today = todayET();
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
     weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
-  }).formatToParts(now);
-  const wk = parts.find(p => p.type === "weekday")?.value ?? "";
-  const h = parseInt(parts.find(p => p.type === "hour")?.value ?? "0", 10);
-  const m = parseInt(parts.find(p => p.type === "minute")?.value ?? "0", 10);
-  let d = new Date(now);
-  if (wk === "Sat") d.setDate(d.getDate() - 1);
-  else if (wk === "Sun") d.setDate(d.getDate() - 2);
-  else if (wk === "Mon" && (h < 9 || (h === 9 && m < 30))) d.setDate(d.getDate() - 3);
-  else if ((wk === "Tue" || wk === "Wed" || wk === "Thu" || wk === "Fri") && (h < 9 || (h === 9 && m < 30))) d.setDate(d.getDate() - 1);
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(d).replace(/(\d+)\/(\d+)\/(\d+)/, "$3-$1-$2");
+  }).formatToParts(new Date());
+  const wk = parts.find((p) => p.type === "weekday")?.value ?? "";
+  const h = parseInt(parts.find((p) => p.type === "hour")?.value ?? "0", 10);
+  const m = parseInt(parts.find((p) => p.type === "minute")?.value ?? "0", 10);
+  const beforeOpen = h < 9 || (h === 9 && m < 30);
+
+  if (wk === "Sat") return addCalendarDaysToIsoYmd(today, -1);
+  if (wk === "Sun") return addCalendarDaysToIsoYmd(today, -2);
+  if (beforeOpen) {
+    if (wk === "Mon") return addCalendarDaysToIsoYmd(today, -3);
+    return addCalendarDaysToIsoYmd(today, -1);
+  }
+  return today;
 }
 
 // Convert a UTC millisecond timestamp to ET hour/minute, DST-safe.
@@ -4754,36 +4768,43 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   })();
 
-  // Every minute: if it's exactly 9:30 AM ET on a weekday, re-anchor session-open prices
+  // Every minute: once per ET weekday session after the 9:30 open, reset in-memory ORB / tick / cooldown mirrors.
+  // Requiring `minute===30` alone missed resets after deploy/restart or timer drift — stale ORB then blocked alerts all day.
   setInterval(async () => {
+    const etDate = todayET();
     const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York", weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+      timeZone: "America/New_York",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
     });
     const parts = fmt.formatToParts(new Date());
-    const weekday = parts.find(p => p.type === "weekday")?.value ?? "";
-    const h = parseInt(parts.find(p => p.type === "hour")?.value ?? "0");
-    const m = parseInt(parts.find(p => p.type === "minute")?.value ?? "0");
-    if (!["Sat","Sun"].includes(weekday) && h === 9 && m === 30) {
-      const fresh = await fetchLivePrices();
-      sessionOpenPrices = { ...fresh };
-      console.log(`📌 9:30 AM ET — session-open prices refreshed for ${Object.keys(sessionOpenPrices).length} symbols`);
+    const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
+    if (["Sat", "Sun"].includes(weekday)) return;
+    if (getMarketMinutesSinceOpen() < 0) return;
+    if (lastSessionEtResetDate === etDate) return;
 
-      // Auto-reset daily: clear ONLY in-memory session state so today starts fresh
-      // (do NOT delete option_trades or backtest_positions intraday)
-      // Cooldowns & counters
-      Object.keys(lastAlertTime).forEach(k => delete lastAlertTime[k]);
-      Object.keys(lastAlertDirection).forEach(k => delete lastAlertDirection[k]);
-      Object.keys(ticksAboveOrb).forEach(k => delete ticksAboveOrb[k]);
-      Object.keys(ticksBelowOrb).forEach(k => delete ticksBelowOrb[k]);
-      // ORB state — MUST be cleared so today's 15-min range builds fresh
-      // (without this, yesterday's locked ORB levels persist and no breakouts fire)
-      Object.keys(lockedOrbHigh).forEach(k => delete lockedOrbHigh[k]);
-      Object.keys(lockedOrbLow).forEach(k => delete lockedOrbLow[k]);
-      realOrbFetched = false;
-      Object.keys(realSessHigh).forEach(k => delete realSessHigh[k]);
-      Object.keys(realSessLow).forEach(k => delete realSessLow[k]);
-      console.log(`🔔 9:30 AM ET — daily reset complete: alerts + ORB + real price state cleared for fresh session`);
-    }
+    lastSessionEtResetDate = etDate;
+
+    const fresh = await fetchLivePrices();
+    sessionOpenPrices = { ...fresh };
+    console.log(
+      `📌 ET session-open (${etDate}) — prices re-anchored for ${Object.keys(sessionOpenPrices).length} symbols`,
+    );
+
+    // Auto-reset daily: clear ONLY in-memory session state so today starts fresh
+    // (do NOT delete option_trades or backtest_positions intraday)
+    Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+    Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+    Object.keys(ticksAboveOrb).forEach((k) => delete ticksAboveOrb[k]);
+    Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
+    Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
+    Object.keys(lockedOrbLow).forEach((k) => delete lockedOrbLow[k]);
+    realOrbFetched = false;
+    Object.keys(realSessHigh).forEach((k) => delete realSessHigh[k]);
+    Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
+    console.log(`🔔 ET session reset complete (${etDate}): ORB + tick counters + memory cooldown mirrors cleared`);
   }, 60_000);
 
   // Refresh VIX hourly
