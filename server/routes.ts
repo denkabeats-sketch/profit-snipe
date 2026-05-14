@@ -3118,28 +3118,6 @@ async function hasMomentumConfirmation(
   return held && !reversal;
 }
 
-async function getLossStreakPauseRemainingMs(nowMs: number): Promise<number> {
-  const etDate = todayET();
-  const rows = await db
-    .select({
-      pnlPct: backtestPositions.pnlPct,
-      exitTime: backtestPositions.exitTime,
-    })
-    .from(backtestPositions)
-    .where(and(
-      eq(backtestPositions.status, "CLOSED"),
-      eq(backtestPositions.tradeDate, etDate),
-    ))
-    .orderBy(desc(backtestPositions.exitTime))
-    .limit(3);
-  if (rows.length < 3) return 0;
-  const allLosses = rows.every((r) => Number(r.pnlPct) < 0 && r.exitTime);
-  if (!allLosses) return 0;
-  const latestLossMs = new Date(String(rows[0].exitTime)).getTime();
-  if (!Number.isFinite(latestLossMs) || latestLossMs <= 0) return 0;
-  return Math.max(0, 60 * 60 * 1000 - (nowMs - latestLossMs));
-}
-
 function pickContractForAlert(qualifying: OptionChainContract[], spot: number): OptionChainContract {
   const scored = qualifying.map((c) => {
     const hits = scannerFilterHits(c);
@@ -5364,11 +5342,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
 
       const etNow = todayET();
-      const pauseRemainingMs = await getLossStreakPauseRemainingMs(Date.now());
-      if (pauseRemainingMs > 0) {
-        console.warn(`SCAN_QUALIFIED count=0 reason=loss_streak_pause pauseRemainingMs=${pauseRemainingMs}`);
-        return;
-      }
       const qualifiedTrades = await generateQualifiedTrades();
       const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
       const symDirFull =
