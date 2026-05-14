@@ -3295,6 +3295,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
+    console.warn(isCall ? `ORB_BREAK_CALL symbol=${symbol}` : `ORB_BREAK_PUT symbol=${symbol}`);
+
     // Primary ORB signal is the last closed 5m breakout candle.
     // Keep a loose live spot sanity check only to reject fully reversed moves,
     // not tiny re-tests that were suppressing valid alerts.
@@ -5173,6 +5175,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       rankLabel,
       alertMode: "HIGH CONFIDENCE",
     });
+    console.warn(`INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol}`);
     console.warn(
       `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
     );
@@ -5249,17 +5252,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }
 
   // Production: only mandated trace strings (plus POSITION_PNL_UPDATE on warn path).
+  // TEMP alert pipeline traces only (recovery); keep allowlist below in sync if any use console.log.
   if (process.env.NODE_ENV === "production") {
     const originalLog = console.log;
     console.log = (...args: any[]) => {
       const msg = args.join(" ");
       if (
+        msg.includes("SCANNER_TICK") ||
+        msg.includes("ORB_BREAK_CALL") ||
+        msg.includes("ORB_BREAK_PUT") ||
         msg.includes("STARTUP_RESET_COMPLETE") ||
         msg.includes("ORB_LOCK") ||
         msg.includes("SCAN_QUALIFIED") ||
         msg.includes("BUFFER_INSERT") ||
         msg.includes("FINAL_SELECTION") ||
         msg.includes("ALERT_EMITTED") ||
+        msg.includes("INSERT_TRADE_SUCCESS") ||
         msg.includes("POSITION_PNL_UPDATE")
       ) {
         originalLog(...args);
@@ -5274,6 +5282,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     scannerTickRunning = true;
     let emittedThisTick = 0;
     try {
+      console.warn("SCANNER_TICK");
+
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
 
       const etNow = todayET();

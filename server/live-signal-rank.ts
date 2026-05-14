@@ -16,10 +16,12 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.4-static-floor-a-tier-emit";
+export const ALERT_SYSTEM_VERSION = "v3.5-emit-floor-scanner-align";
 
 /** Keep in sync with `LIVE_ALERT_FILTER_HITS_REQUIRED` in routes.ts. */
 const SCANNER_MIN_FILTER_HITS = 3;
+/** Emit gate only: aligns static rank floor (68+) with scanner-qualified rows that score in the ~50 band. */
+const SCANNER_APPROVED_RANK_FLOOR_CAP = 50;
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -670,7 +672,9 @@ async function evaluateLiveAlertEmitLegacy(
   const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
-  const emitFloorLegacy = ctx.floor;
+  const filterHitsLegacy = Number(trade.filterHits ?? 0);
+  const emitFloorLegacy =
+    filterHitsLegacy >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -761,18 +765,6 @@ export async function evaluateLiveAlertEmit(
         remainingAfter: Math.max(0, LEGACY_DAILY_CAPITAL_LIMIT_USD - used - tradeCost),
       };
     }
-    if (label === "B") {
-      const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
-      const tradeCost = estimateLiveTradeCapitalUsd(trade);
-      return {
-        ok: false,
-        reason: "low_score",
-        floor: ctx.floor,
-        alertsSentToday: ctx.sentToday,
-        dailyCapitalUsed: ctx.dailyCapitalUsed,
-        tradeCost,
-      };
-    }
     return evaluateLiveAlertEmitLegacy(db, etToday, trade, score, label, atMs, throttleCtx);
   }
 
@@ -789,24 +781,13 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
-  if (label === "B") {
-    const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, atMs));
-    const tradeCost = estimateLiveTradeCapitalUsd(trade);
-    return {
-      ok: false,
-      reason: "low_score",
-      floor: ctx.floor,
-      alertsSentToday: ctx.sentToday,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      tradeCost,
-    };
-  }
-
   const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
-  const emitFloor = ctx.floor;
+  const filterHitsEmit = Number(trade.filterHits ?? 0);
+  const emitFloor =
+    filterHitsEmit >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
