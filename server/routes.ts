@@ -3119,7 +3119,7 @@ async function hasMomentumConfirmation(
 }
 
 async function getLossStreakPauseRemainingMs(nowMs: number): Promise<number> {
-  const etDate = todayEt();
+  const etDate = todayET();
   const rows = await db
     .select({
       pnlPct: backtestPositions.pnlPct,
