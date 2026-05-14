@@ -16,12 +16,10 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.3-emit-gates-default-open";
+export const ALERT_SYSTEM_VERSION = "v3.4-static-floor-a-tier-emit";
 
 /** Keep in sync with `LIVE_ALERT_FILTER_HITS_REQUIRED` in routes.ts. */
 const SCANNER_MIN_FILTER_HITS = 3;
-/** When the scanner already passed the row, cap adaptive floor so 3/5 scores in the low 50s are not vetoed. */
-const SCANNER_APPROVED_RANK_FLOOR_CAP = 50;
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -173,11 +171,11 @@ export async function countRankedAlertsEtDate(db: Db, etDate: string): Promise<n
   return Number(row?.c ?? 0);
 }
 
-let adaptiveFloor = Math.max(
-  40,
-  Math.min(90, parseInt(process.env.LIVE_RANK_MIN_SCORE ?? "60", 10) || 60),
+/** Fixed daily rank floor (no overnight adaptive drift). Never below A-tier cutoff (68). */
+const STATIC_RANK_FLOOR = Math.max(
+  68,
+  Math.min(90, parseInt(process.env.LIVE_RANK_MIN_SCORE ?? "68", 10) || 68),
 );
-let lastAdaptiveEtDate = "";
 
 type AlertSystemMode = "normal" | "legacy";
 function getAlertSystemMode(): AlertSystemMode {
@@ -186,7 +184,6 @@ function getAlertSystemMode(): AlertSystemMode {
 
 // Strict daily model (control-plane only): keep alerts + capital inside the $2k envelope.
 const MAX_PER_DAY = 18;
-const MIN_TARGET = 10;
 
 /** Hard daily capital cap for ranked live alerts (allocation, not scoring). Env: DAILY_CAPITAL_LIMIT_USD */
 const DAILY_CAPITAL_LIMIT_USD = 2_000;
@@ -195,7 +192,6 @@ const DAILY_CAPITAL_LIMIT_USD = 2_000;
 // Legacy daily model (original behavior) - used only when ALERT_SYSTEM_MODE=legacy
 // ---------------------------------------------------------------------------
 const LEGACY_MAX_PER_DAY = Math.max(10, Math.min(80, parseInt(process.env.LIVE_RANK_MAX_PER_DAY ?? "25", 10) || 25));
-const LEGACY_MIN_TARGET = Math.max(5, Math.min(LEGACY_MAX_PER_DAY, parseInt(process.env.LIVE_RANK_MIN_TARGET ?? "15", 10) || 15));
 
 const LEGACY_DAILY_CAPITAL_LIMIT_USD = Math.max(
   500,
@@ -207,16 +203,6 @@ const LEGACY_MIN_CAPITAL_TARGET_USD = Math.max(
   Math.min(LEGACY_DAILY_CAPITAL_LIMIT_USD, parseInt(process.env.MIN_CAPITAL_TARGET_USD ?? "7000", 10) || 7000),
 );
 
-const LEGACY_MAX_UTIL_FLOOR_RELAX = Math.max(
-  0,
-  Math.min(24, parseInt(process.env.MAX_UTIL_FLOOR_RELAX ?? "14", 10) || 14),
-);
-
-const LEGACY_UTIL_RELAX_MIN_FLOOR = Math.max(
-  60,
-  Math.min(75, parseInt(process.env.UTIL_RELAX_MIN_FLOOR ?? "68", 10) || 68),
-);
-
 const LEGACY_CAPITAL_RESERVE_FRAC = Math.min(
   0.5,
   Math.max(0.05, parseFloat(process.env.CAPITAL_RESERVE_FRAC ?? "0.3") || 0.3),
@@ -226,9 +212,6 @@ const LEGACY_CAPITAL_TAIL_MIN_SCORE = Math.max(
   50,
   Math.min(100, parseInt(process.env.CAPITAL_TAIL_MIN_SCORE ?? "75", 10) || 75),
 );
-
-let adaptiveFloorLegacy = adaptiveFloor;
-let lastAdaptiveEtDateLegacy = "";
 
 /** Target minimum deployed capital (ET day); below this we ease score floor (not scoring weights). Env: MIN_CAPITAL_TARGET_USD */
 export const MIN_CAPITAL_TARGET_USD = Math.max(
@@ -242,19 +225,6 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
 /** Same as hard daily cap — alias for operators / logs. */
 export const MAX_CAPITAL_LIMIT_USD = DAILY_CAPITAL_LIMIT_USD;
 
-/**
- * When under `MIN_CAPITAL_TARGET_USD`, lower effective floor by up to this many points (smooth vs used).
- * Keeps floor ≥ `UTIL_RELAX_MIN_FLOOR` so B-tier stays mostly out.
- */
-const MAX_UTIL_FLOOR_RELAX = Math.max(
-  0,
-  Math.min(24, parseInt(process.env.MAX_UTIL_FLOOR_RELAX ?? "14", 10) || 14),
-);
-/** Minimum effective rank floor when relaxing for utilization (env-controlled; was hard-clamped ≥70, which negated relax). */
-const UTIL_RELAX_MIN_FLOOR = Math.max(
-  48,
-  Math.min(82, parseInt(process.env.UTIL_RELAX_MIN_FLOOR ?? "56", 10) || 56),
-);
 /** When remaining budget (before candidate) is below this fraction of limit, require min score. */
 // Disabled: strict per-trade sizing + $2k cap already ensures control-plane safety.
 const CAPITAL_RESERVE_FRAC = 0;
@@ -263,70 +233,9 @@ const CAPITAL_TAIL_MIN_SCORE = 70;
 // ---------------------------------------------------------------------------
 // Hard mode sizing + early-session protection (selection/capital allocation)
 // ---------------------------------------------------------------------------
-const MIN_SCORE = 70;
 const MAX_TRADE_COST = 250;
-const MIN_TRADE_COST = 75;
-const A_PLUS_MIN_COST = 150;
-const A_PLUS_MAX_COST = 250;
-const A_MIN_COST = 75;
-const A_MAX_COST = 150;
 const FIRST_15_MINUTES_BLOCK = 15;
 const FIRST_HOUR_MAX_CAPITAL_USAGE = 600;
-// Late-day = after ~14:30 ET.
-const LATE_DAY_MINUTES_SINCE_OPEN = 300;
-
-async function countYesterdayRanked(db: Db, etYesterday: string): Promise<number> {
-  const [row] = await db
-    .select({ c: sql<number>`count(*)::int` })
-    .from(optionTrades)
-    .where(
-      and(
-        sql`DATE(timezone('America/New_York', ${optionTrades.timestamp})) = ${etYesterday}`,
-        isNotNull(optionTrades.rankScore),
-      ),
-    );
-  return Number(row?.c ?? 0);
-}
-
-function etYesterdayFrom(etToday: string): string {
-  const [y, mo, d] = etToday.split("-").map((x) => parseInt(x, 10));
-  const u = Date.UTC(y, mo - 1, d);
-  const prev = new Date(u - 86400000);
-  const yy = prev.getUTCFullYear();
-  const mm = String(prev.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(prev.getUTCDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
-}
-
-async function rollAdaptiveIfNewEtDay(db: Db, etToday: string): Promise<void> {
-  if (etToday === lastAdaptiveEtDate) return;
-  if (lastAdaptiveEtDate) {
-    const yday = etYesterdayFrom(etToday);
-    try {
-      const n = await countYesterdayRanked(db, yday);
-      if (n < MIN_TARGET) adaptiveFloor = Math.max(45, adaptiveFloor - 2);
-      else if (n >= MAX_PER_DAY) adaptiveFloor = Math.min(88, adaptiveFloor + 2);
-    } catch {
-      /* ignore */
-    }
-  }
-  lastAdaptiveEtDate = etToday;
-}
-
-async function rollAdaptiveIfNewEtDayLegacy(db: Db, etToday: string): Promise<void> {
-  if (etToday === lastAdaptiveEtDateLegacy) return;
-  if (lastAdaptiveEtDateLegacy) {
-    const yday = etYesterdayFrom(etToday);
-    try {
-      const n = await countYesterdayRanked(db, yday);
-      if (n < LEGACY_MIN_TARGET) adaptiveFloorLegacy = Math.max(45, adaptiveFloorLegacy - 2);
-      else if (n >= LEGACY_MAX_PER_DAY) adaptiveFloorLegacy = Math.min(88, adaptiveFloorLegacy + 2);
-    } catch {
-      /* ignore */
-    }
-  }
-  lastAdaptiveEtDateLegacy = etToday;
-}
 
 export type RankEmitDecision =
   | { ok: true; floor: number; sentToday: number; dailyCapitalUsed: number }
@@ -349,12 +258,13 @@ export async function decideLiveRankEmit(db: Db, etToday: string, score: number,
 }
 
 export type RankThrottleContext = {
-  /** Effective minimum score to emit (after utilization relaxation). */
+  /** Effective minimum score to emit. */
   floor: number;
-  /** Floor before under-budget relaxation (adaptive + send bumps + capital pressure). */
+  /** Base floor before send-count / capital-pressure bumps. */
   baseFloor: number;
-  /** True when `dailyCapitalUsed < MIN_CAPITAL_TARGET_USD` and floor was lowered for deployment. */
+  /** Reserved for compatibility; always false (utilization floor relax removed). */
   utilRelaxApplied: boolean;
+  /** Reserved for compatibility; always 0. */
   pointsRelaxed: number;
   sentToday: number;
   dailyBlocked: boolean;
@@ -365,8 +275,8 @@ export type RankThrottleContext = {
 };
 
 /**
- * Daily cap + adaptive floor (+ tightens after 20/23 sends). No early-session floor drop.
- * Floor also rises as `dailyCapitalUsed` approaches the daily limit so low scores cannot burn the budget late in the day.
+ * Daily cap + static rank floor (+ tightens after 20/23 sends).
+ * Floor rises as `dailyCapitalUsed` approaches the daily limit so low scores cannot burn the budget late in the day.
  */
 async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: number): Promise<RankThrottleContext> {
   if (process.env.LIVE_RANK_DISABLED === "1") {
@@ -382,16 +292,14 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
     };
   }
 
-  await rollAdaptiveIfNewEtDayLegacy(db, etToday);
-
   const sentToday = await countRankedAlertsEtDate(db, etToday);
   const dailyCapitalUsed = await getDailyCapitalUsedUsd(db, etToday);
   const lastAlertAtMs = await getLatestRankedAlertAtMsEtDate(db, etToday);
 
   if (sentToday >= LEGACY_MAX_PER_DAY) {
     return {
-      floor: adaptiveFloorLegacy,
-      baseFloor: adaptiveFloorLegacy,
+      floor: STATIC_RANK_FLOOR,
+      baseFloor: STATIC_RANK_FLOOR,
       utilRelaxApplied: false,
       pointsRelaxed: 0,
       sentToday,
@@ -401,13 +309,13 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
     };
   }
 
-  let baseFloor = adaptiveFloorLegacy;
+  let baseFloor = STATIC_RANK_FLOOR;
   const underCapitalTarget = dailyCapitalUsed < LEGACY_MIN_CAPITAL_TARGET_USD;
   if (!underCapitalTarget) {
     if (sentToday >= 20) baseFloor += 4;
     if (sentToday >= 23) baseFloor += 6;
   }
-  baseFloor = Math.max(44, Math.min(94, baseFloor));
+  baseFloor = Math.max(68, Math.min(94, baseFloor));
 
   const pressure = LEGACY_DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / LEGACY_DAILY_CAPITAL_LIMIT_USD : 0;
   const capitalBoost = dailyCapitalUsed < 1_000
@@ -415,25 +323,15 @@ async function getRankThrottleContextLegacy(db: Db, etToday: string, _atMs: numb
     : (underCapitalTarget
       ? Math.min(22, Math.round(pressure * 11))
       : Math.min(22, Math.round(pressure * 22)));
-  baseFloor = Math.max(44, Math.min(94, baseFloor + capitalBoost));
+  baseFloor = Math.max(68, Math.min(94, baseFloor + capitalBoost));
 
-  let floor = baseFloor;
-  let pointsRelaxed = 0;
-  let utilRelaxApplied = false;
-  if (dailyCapitalUsed < LEGACY_MIN_CAPITAL_TARGET_USD && LEGACY_MIN_CAPITAL_TARGET_USD > 0) {
-    const t = 1 - dailyCapitalUsed / LEGACY_MIN_CAPITAL_TARGET_USD;
-    pointsRelaxed = Math.round(Math.max(0, Math.min(1, t)) * LEGACY_MAX_UTIL_FLOOR_RELAX);
-    if (pointsRelaxed > 0) {
-      utilRelaxApplied = true;
-      floor = Math.max(LEGACY_UTIL_RELAX_MIN_FLOOR, baseFloor - pointsRelaxed);
-    }
-  }
+  const floor = baseFloor;
 
   return {
     floor,
     baseFloor,
-    utilRelaxApplied,
-    pointsRelaxed,
+    utilRelaxApplied: false,
+    pointsRelaxed: 0,
     sentToday,
     dailyBlocked: false,
     dailyCapitalUsed,
@@ -456,16 +354,14 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
     };
   }
 
-  await rollAdaptiveIfNewEtDay(db, etToday);
-
   const sentToday = await countRankedAlertsEtDate(db, etToday);
   const dailyCapitalUsed = await getDailyCapitalUsedUsd(db, etToday);
   const lastAlertAtMs = await getLatestRankedAlertAtMsEtDate(db, etToday);
 
   if (sentToday >= MAX_PER_DAY) {
     return {
-      floor: adaptiveFloor,
-      baseFloor: adaptiveFloor,
+      floor: STATIC_RANK_FLOOR,
+      baseFloor: STATIC_RANK_FLOOR,
       utilRelaxApplied: false,
       pointsRelaxed: 0,
       sentToday,
@@ -475,13 +371,13 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
     };
   }
 
-  let baseFloor = adaptiveFloor;
+  let baseFloor = STATIC_RANK_FLOOR;
   const underCapitalTarget = dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
   if (!underCapitalTarget) {
     if (sentToday >= 20) baseFloor += 4;
     if (sentToday >= 23) baseFloor += 6;
   }
-  baseFloor = Math.max(44, Math.min(94, baseFloor));
+  baseFloor = Math.max(68, Math.min(94, baseFloor));
 
   const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
   const capitalBoost = dailyCapitalUsed < 1_000
@@ -489,25 +385,15 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
     : (underCapitalTarget
       ? Math.min(22, Math.round(pressure * 11))
       : Math.min(22, Math.round(pressure * 22)));
-  baseFloor = Math.max(44, Math.min(94, baseFloor + capitalBoost));
+  baseFloor = Math.max(68, Math.min(94, baseFloor + capitalBoost));
 
-  let floor = baseFloor;
-  let pointsRelaxed = 0;
-  let utilRelaxApplied = false;
-  if (dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && MIN_CAPITAL_TARGET_USD > 0) {
-    const t = 1 - dailyCapitalUsed / MIN_CAPITAL_TARGET_USD;
-    pointsRelaxed = Math.round(Math.max(0, Math.min(1, t)) * MAX_UTIL_FLOOR_RELAX);
-    if (pointsRelaxed > 0) {
-      utilRelaxApplied = true;
-      floor = Math.max(UTIL_RELAX_MIN_FLOOR, baseFloor - pointsRelaxed);
-    }
-  }
+  const floor = baseFloor;
 
   return {
     floor,
     baseFloor,
-    utilRelaxApplied,
-    pointsRelaxed,
+    utilRelaxApplied: false,
+    pointsRelaxed: 0,
     sentToday,
     dailyBlocked: false,
     dailyCapitalUsed,
@@ -784,9 +670,7 @@ async function evaluateLiveAlertEmitLegacy(
   const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
-  const filterHitsLegacy = Number(trade.filterHits ?? 0);
-  const emitFloorLegacy =
-    filterHitsLegacy >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
+  const emitFloorLegacy = ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -865,8 +749,33 @@ export async function evaluateLiveAlertEmit(
   throttleCtx?: RankThrottleContext,
 ): Promise<LiveEmitEvaluation> {
   if (getAlertSystemMode() === "legacy") {
+    if (process.env.LIVE_RANK_DISABLED === "1") {
+      const used = await getDailyCapitalUsedUsd(db, etToday);
+      const tradeCost = estimateLiveTradeCapitalUsd(trade);
+      return {
+        ok: true,
+        floor: 0,
+        alertsSentToday: 0,
+        dailyCapitalUsed: used,
+        tradeCost,
+        remainingAfter: Math.max(0, LEGACY_DAILY_CAPITAL_LIMIT_USD - used - tradeCost),
+      };
+    }
+    if (label === "B") {
+      const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
+      const tradeCost = estimateLiveTradeCapitalUsd(trade);
+      return {
+        ok: false,
+        reason: "low_score",
+        floor: ctx.floor,
+        alertsSentToday: ctx.sentToday,
+        dailyCapitalUsed: ctx.dailyCapitalUsed,
+        tradeCost,
+      };
+    }
     return evaluateLiveAlertEmitLegacy(db, etToday, trade, score, label, atMs, throttleCtx);
   }
+
   if (process.env.LIVE_RANK_DISABLED === "1") {
     const used = await getDailyCapitalUsedUsd(db, etToday);
     const tradeCost = estimateLiveTradeCapitalUsd(trade);
@@ -880,18 +789,24 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
+  if (label === "B") {
+    const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, atMs));
+    const tradeCost = estimateLiveTradeCapitalUsd(trade);
+    return {
+      ok: false,
+      reason: "low_score",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
   const ctx = throttleCtx ?? (await getRankThrottleContext(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
-  /** Trust throttle ctx.floor; do not force MIN_SCORE here (that overrode adaptive 60-ish floors and zeroed all emits). */
-  const baseFloor = ctx.floor;
-  const lateUnderutilized = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD && minutesSinceOpen >= LATE_DAY_MINUTES_SINCE_OPEN;
-  const effectiveFloor = lateUnderutilized ? Math.min(baseFloor, MIN_SCORE) : baseFloor;
-
-  const filterHits = Number(trade.filterHits ?? 0);
-  const scannerPassedMinHits = filterHits >= SCANNER_MIN_FILTER_HITS;
-  const emitFloor = scannerPassedMinHits ? Math.min(effectiveFloor, SCANNER_APPROVED_RANK_FLOOR_CAP) : effectiveFloor;
+  const emitFloor = ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -937,19 +852,6 @@ export async function evaluateLiveAlertEmit(
     };
   }
 
-  // Hard score floor.
-  if (score < Math.max(50, MIN_SCORE - 20)) {
-    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
-    return {
-      ok: false,
-      reason: "low_score",
-      floor: emitFloor,
-      alertsSentToday: ctx.sentToday,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      tradeCost,
-    };
-  }
-
   // Per-trade sizing gate by computed capital cost (1 contract allocation model).
   if (tradeCost > MAX_TRADE_COST) {
     logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "trade_cost_cap" });
@@ -962,9 +864,6 @@ export async function evaluateLiveAlertEmit(
       tradeCost,
     };
   }
-
-  // B-band is not hard-rejected here: strict 5/5 + numeric floors + effectiveFloor + capital
-  // decide emission. (A previous A+/A-only gate blocked legitimate 5/5 rows that scored as B.)
 
   // First-hour $600 cap is opt-in: LIVE_FIRST_HOUR_CAPITAL_GUARD=1 (default off so scanner picks are not starved).
   if (process.env.LIVE_FIRST_HOUR_CAPITAL_GUARD === "1" && minutesSinceOpen < 60) {

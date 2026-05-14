@@ -19,7 +19,6 @@ import {
   clearPendingCapitalReservations,
   ALERT_SYSTEM_VERSION,
 } from "./live-signal-rank";
-import { initMemoryManager, boundedPush, MAX_ITEMS, logMemoryStats } from "./memory-manager";
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
 import {
@@ -35,7 +34,6 @@ import {
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
-import { getTradesFeedDiagnosticsSnapshot, recordTradesApiResponse } from "./trades-feed-diagnostics";
 import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
@@ -1343,27 +1341,8 @@ const ticksBelowOrb: Record<string, number> = {};
 // so multiple Render instances cannot bypass the per-ticker cooldown.
 const lastAlertTime: Record<string, number> = {};
 
-// Production log throttle: noisy per-tick warnings (REPEAT_BLOCK, etc.) emit
-// only 1-of-N in production to bound string-allocation pressure. In dev mode
-// every call still emits so debugging stays full-fidelity. Set
-// LOG_VERBOSE=1 in env to force every call through in production too.
-let throttledLogCounter = 0;
-const PROD_LOG_SAMPLE_RATE = 50; // emit 1 of every 50 in production
-function throttledWarn(msg: string): void {
-  if (process.env.NODE_ENV !== "production" || process.env.LOG_VERBOSE === "1") {
-    console.warn(msg);
-    return;
-  }
-  if (++throttledLogCounter % PROD_LOG_SAMPLE_RATE === 0) {
-    console.warn(`${msg} [sampled 1/${PROD_LOG_SAMPLE_RATE}]`);
-  }
-}
 /** Per-symbol min gap between alerts — DB-backed so all tabs / Render instances share the same lock. */
 const ALERT_COOLDOWN_MS = getSymbolAlertCooldownMs();
-let duplicateAlertsBlockedCount = 0;
-
-/** incremented when qualifying contracts fail the strict 5/5 emit gate inside the scanner loop */
-let signalsRejectedCount = 0;
 
 const SYMBOL_COOLDOWN_LOG_THROTTLE_MS = 60 * 1000;
 const lastSymbolCooldownLogAt: Record<string, number> = {};
@@ -1385,38 +1364,6 @@ const SCANNER_ORB_LIVE_EPS = 0.0005;
 // (e.g., DIS CALL at 6:49 PM then DIS PUT at 6:52 PM — that was today's primary loss pattern).
 const lastAlertDirection: Record<string, "CALL" | "PUT"> = {};
 const DIRECTION_LOCK_MS = 15 * 60 * 1000;
-
-async function evaluateDuplicateAlertGate(trade: any, _score: number, atMs: number): Promise<{ blocked: boolean; reason?: string }> {
-  const symbol = String(trade.symbol ?? "").toUpperCase();
-  const direction = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-  const cooldownKey = `${symbol}_${direction}`;
-  const symbolCutoff = new Date(atMs - ALERT_COOLDOWN_MS);
-
-  const recentSymbol = await db
-    .select({ timestamp: optionTrades.timestamp })
-    .from(optionTrades)
-    .where(and(
-      eq(optionTrades.symbol, symbol),
-      eq(optionTrades.optionType, direction),
-      gt(optionTrades.timestamp, symbolCutoff),
-      optionTradeIsVisible(),
-    ))
-    .orderBy(desc(optionTrades.timestamp))
-    .limit(1);
-
-  if (recentSymbol.length > 0) {
-    const lastTs = new Date(recentSymbol[0]!.timestamp as Date).getTime();
-    const elapsed = atMs - lastTs;
-    const remainMin = Math.max(1, Math.ceil((ALERT_COOLDOWN_MS - elapsed) / 60_000));
-    logSymbolCooldownSkip(cooldownKey, remainMin, "duplicate_gate");
-    return { blocked: true, reason: "symbol_cooldown" };
-  }
-
-  return { blocked: false };
-}
-
-/** Rotate who is "first" among symbols tied on cooldown so every ticker gets regular priority. */
-let scannerRotationCursor = 0;
 
 /** Set `SCANNER_IGNORE_MARKET_REGIME=true` on the server to allow PUTs in BULL / CALLs in BEAR (per-symbol ORB still applies). */
 const SCANNER_IGNORE_MARKET_REGIME =
@@ -2736,7 +2683,6 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
 
       clearPendingCapitalReservations();
       sidewaysBySymbolCache.clear();
-      scannerRotationCursor = 0;
 
       const fresh = await fetchLivePrices();
       sessionOpenPrices = { ...fresh };
@@ -3217,17 +3163,12 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
   // Fair scan order: prioritize symbols that have waited longest since their last alert (including never),
   // then rotate starting index so the same "AAPL-first" tie does not starve the rest indefinitely.
-  const sortedActive = [...activeSymbols].sort((a, b) => {
+  const symbolScanOrder = [...activeSymbols].sort((a, b) => {
     const ta = lastAlertTime[a] ?? 0;
     const tb = lastAlertTime[b] ?? 0;
     if (ta !== tb) return ta - tb;
     return a.localeCompare(b);
   });
-  const nAct = sortedActive.length;
-  const rot = nAct > 0 ? scannerRotationCursor % nAct : 0;
-  scannerRotationCursor++;
-  const symbolScanOrder =
-    nAct === 0 ? [] : [...sortedActive.slice(rot), ...sortedActive.slice(0, rot)];
   const recentAlertCutoff = new Date(now - 90 * 60 * 1000);
   let recentAlerts = 0;
   try {
@@ -3579,7 +3520,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   for (const pr of partResults) {
     if (pr.trade) trades.push(pr.trade);
     mergeScannerBlockTally(blocked, pr.b);
-    signalsRejectedCount += pr.sigDelta;
   }
 
   if (trades.length === 0) {
@@ -5308,24 +5248,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return true;
   }
 
-  // Initialize memory manager for leak prevention
-  initMemoryManager();
-
-  // Limit logging in production to prevent memory bloat
-  if (process.env.NODE_ENV === 'production') {
+  // Production: only mandated trace strings (plus POSITION_PNL_UPDATE on warn path).
+  if (process.env.NODE_ENV === "production") {
     const originalLog = console.log;
     console.log = (...args: any[]) => {
-      const msg = args.join(' ');
+      const msg = args.join(" ");
       if (
-        msg.includes('ERROR') ||
-        msg.includes('CRITICAL') ||
-        msg.includes('MEMORY') ||
-        msg.includes('STARTUP_RESET_COMPLETE') ||
-        msg.includes('ORB_LOCK') ||
-        msg.includes('SCAN_QUALIFIED') ||
-        msg.includes('BUFFER_INSERT') ||
-        msg.includes('FINAL_SELECTION') ||
-        msg.includes('ALERT_EMITTED')
+        msg.includes("STARTUP_RESET_COMPLETE") ||
+        msg.includes("ORB_LOCK") ||
+        msg.includes("SCAN_QUALIFIED") ||
+        msg.includes("BUFFER_INSERT") ||
+        msg.includes("FINAL_SELECTION") ||
+        msg.includes("ALERT_EMITTED") ||
+        msg.includes("POSITION_PNL_UPDATE")
       ) {
         originalLog(...args);
       }
@@ -5413,12 +5348,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             decision: "BLOCKED",
             reason: ev.reason,
           });
-          continue;
-        }
-
-        const duplicateGate = await evaluateDuplicateAlertGate(trade as any, ranked.score, atMs);
-        if (duplicateGate.blocked) {
-          duplicateAlertsBlockedCount += 1;
           continue;
         }
 
@@ -7184,13 +7113,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const trades = await storage.getLatestTrades(dbFetchLimit);
       const out = trades.slice(offset, offset + pageSize);
 
-      recordTradesApiResponse(out);
-
       res.json(out);
     } catch (err) {
       const msg = String(err instanceof Error ? err.message : err);
       console.error("GET /api/trades failed:", msg);
-      recordTradesApiResponse([], msg);
       res.status(500).json({
         ok: false,
         code: "TRADES_FEED_ERROR",
@@ -7212,7 +7138,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     res.json({
       ok: true,
-      ...getTradesFeedDiagnosticsSnapshot(),
       scannerLastRunAt: lastScannerCycleAt || null,
       scannerLastTickAgeMs:
         lastScannerCycleAt > 0 ? Date.now() - lastScannerCycleAt : null,
@@ -7543,7 +7468,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
     Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
-    duplicateAlertsBlockedCount = 0;
 
     invalidateTradeCaches();
     scannerHealthCache = null;
