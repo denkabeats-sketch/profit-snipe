@@ -3295,9 +3295,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
-    console.warn(isCall ? `ORB_BREAK_CALL symbol=${symbol}` : `ORB_BREAK_PUT symbol=${symbol}`);
-
-    // Primary ORB signal is the last closed 5m breakout candle.
     // Keep a loose live spot sanity check only to reject fully reversed moves,
     // not tiny re-tests that were suppressing valid alerts.
     const ORB_REVERSAL_TOL = 0.0025; // 0.25%
@@ -5175,7 +5172,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       rankLabel,
       alertMode: "HIGH CONFIDENCE",
     });
-    console.warn(`INSERT_TRADE_SUCCESS id=${inserted.id} symbol=${trade.symbol}`);
     console.warn(
       `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
     );
@@ -5259,18 +5255,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const msg = args.join(" ");
       if (
         msg.includes("SCANNER_TICK") ||
-        msg.includes("ORB_BREAK_CALL") ||
-        msg.includes("ORB_BREAK_PUT") ||
-        msg.includes("STARTUP_RESET_COMPLETE") ||
-        msg.includes("ORB_LOCK") ||
         msg.includes("SCAN_QUALIFIED") ||
         msg.includes("BUFFER_INSERT") ||
         msg.includes("FINAL_SELECTION") ||
         msg.includes("ALERT_EMITTED") ||
-        msg.includes("INSERT_TRADE_SUCCESS") ||
-        msg.includes("POSITION_PNL_UPDATE") ||
-        msg.includes("POSITION_STOP_TRIGGER") ||
-        msg.includes("POSITION_PROFIT_TRIGGER")
+        msg.includes("REJECT_REASON")
       ) {
         originalLog(...args);
       }
@@ -5308,11 +5297,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (rankDisabled) {
         emitOrder = qualifiedTrades;
       } else {
-        const rankedPairs = qualifiedTrades.map((trade) => ({
+        const rankedPairs = qualifiedTrades.map((trade, fq) => ({
           trade,
           ranked: computeLiveSignalScore(trade, sortMs),
+          fq,
         }));
-        rankedPairs.sort((a, b) => b.ranked.score - a.ranked.score);
+        rankedPairs.sort((a, b) => {
+          const ds = b.ranked.score - a.ranked.score;
+          if (ds !== 0) return ds;
+          return a.fq - b.fq;
+        });
         emitOrder = rankedPairs.map(({ trade }) => trade);
       }
 
@@ -5326,6 +5320,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           score: ranked.score,
         });
         if (sideways.blocked) {
+          console.warn(
+            `REJECT_REASON symbol=${trade.symbol} reason=sideways_filter hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score} detail=${sideways.reason ?? ""}`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5350,6 +5347,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         );
 
         if (!ev.ok) {
+          console.warn(
+            `REJECT_REASON symbol=${trade.symbol} reason=${ev.reason} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5365,6 +5365,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
         if (!reservation.ok) {
+          console.warn(
+            `REJECT_REASON symbol=${trade.symbol} reason=capital_limit hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+          );
           logAlertControlDecision({
             symbol: trade.symbol,
             score: ranked.score,
@@ -5387,6 +5390,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             ranked.label,
             (trade.filterHits || 5) < 5,
           );
+          if (!committed) {
+            console.warn(
+              `REJECT_REASON symbol=${trade.symbol} reason=alert_commit_skip hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+            );
+          }
           if (committed) emittedThisTick += 1;
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
@@ -5395,9 +5403,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         await getRankThrottleContext(db, etNow, Date.now());
       }
 
-      if (qualifiedTrades.length > 0 && emittedThisTick === 0) {
-        console.warn("FINAL_SELECTION emitted=0");
-      }
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
     } finally {
