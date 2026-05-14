@@ -3119,13 +3119,17 @@ async function hasMomentumConfirmation(
 }
 
 async function getLossStreakPauseRemainingMs(nowMs: number): Promise<number> {
+  const etDate = todayEt();
   const rows = await db
     .select({
       pnlPct: backtestPositions.pnlPct,
       exitTime: backtestPositions.exitTime,
     })
     .from(backtestPositions)
-    .where(eq(backtestPositions.status, "CLOSED"))
+    .where(and(
+      eq(backtestPositions.status, "CLOSED"),
+      eq(backtestPositions.tradeDate, etDate),
+    ))
     .orderBy(desc(backtestPositions.exitTime))
     .limit(3);
   if (rows.length < 3) return 0;
