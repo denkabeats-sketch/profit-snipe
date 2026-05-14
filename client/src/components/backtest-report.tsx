@@ -184,6 +184,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", `/api/backtest/today?scope=all`);
       return res.json();
     },
+    select: (data) => {
+      if (typeof window !== "undefined" && window.localStorage.getItem("POSITION_UPDATE_TRACE") === "1") {
+        const openN = data.filter((p) => String(p.status).toUpperCase() === "OPEN").length;
+        console.warn(`FRONTEND_POSITION_REFRESH total=${data.length} open=${openN}`);
+      }
+      return data;
+    },
     // Relaxed 3s -> 8s (2026-05-01). Backtest report is informational, not
     // a tick chart; 8s keeps it feeling live without thrashing the DB.
     refetchInterval: open && tab === "live" ? 8_000 : false,

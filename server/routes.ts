@@ -4773,7 +4773,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       : [];
     const alertById = new Map(alerts.map((a) => [a.id, a]));
     const rawPosByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
-    const allowLiveOptionMarkForDisplay = isUsEquityRegularSessionEt();
+    const allowLiveOptionMarkForDisplay = isMarketOpen();
     tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
     const posPairs = await Promise.all(
       Array.from(rawPosByAlertId.entries()).map(async ([alertId, pos]) => {
@@ -5061,29 +5061,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
   }
 
-  /**
-   * US equity regular session in ET (9:30–16:00 Mon–Fri), ignoring FORCE_MARKET_OPEN.
-   * Used only to freeze open-position marks on display APIs after hours.
-   */
-  function isUsEquityRegularSessionEt(): boolean {
-    const now = new Date();
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-    const parts = fmt.formatToParts(now);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-    const weekday = get("weekday");
-    const hour = parseInt(get("hour"), 10);
-    const minute = parseInt(get("minute"), 10);
-    if (["Sat", "Sun"].includes(weekday)) return false;
-    const totalMins = hour * 60 + minute;
-    return totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
-  }
-
   let lastPnlDisplayTraceEtOpen: boolean | null = null;
   function tracePnlDisplaySession(open: boolean): void {
     const on = process.env.PNL_DISPLAY_TRACE === "1" || process.env.PNL_DISPLAY_TRACE === "true";
@@ -5092,6 +5069,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     lastPnlDisplayTraceEtOpen = open;
     console.warn(open ? "MARKET_HOURS_RESUMED" : "AFTER_HOURS_PNL_FREEZE");
   }
+
+  const POSITION_UPDATE_TRACE =
+    process.env.POSITION_UPDATE_TRACE === "1" || process.env.POSITION_UPDATE_TRACE === "true";
 
   // Market status endpoint — frontend polls this so it always matches server truth
   app.get("/api/market-status", (_req, res) => {
@@ -5582,10 +5562,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // profit when premium increases, loss when premium decreases.
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
+      if (POSITION_UPDATE_TRACE) {
+        console.warn(
+          `POSITION_PRICE_UPDATE symbol=${symbol} premium=${Number(livePrice).toFixed(4)} pnlPct=${pnlPct.toFixed(2)}`,
+        );
+      }
       return { currentPremium: livePrice, pnlPct, fromLive: true };
     }
 
     // No fallback marks: if no Polygon quote/last is available, keep at entry (flat).
+    if (POSITION_UPDATE_TRACE) console.warn(`POSITION_QUOTE_STALE symbol=${symbol}`);
     return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
   }
 
@@ -5633,6 +5619,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       for (const k of Object.keys(peakPnlByPosId)) {
         if (!openIdSet.has(Number(k))) delete peakPnlByPosId[Number(k)];
       }
+
+      if (POSITION_UPDATE_TRACE) console.warn("POSITION_MONITOR_TICK");
 
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
@@ -5819,6 +5807,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             currentPrice: currentPremium.toFixed(2),
             pnlPct: pnlPct.toFixed(2),
           });
+          if (POSITION_UPDATE_TRACE) {
+            console.warn(
+              `POSITION_PNL_UPDATE id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)}`,
+            );
+          }
         }
       }
     } catch (err) {
@@ -5875,9 +5868,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
-      // Reprice open rows for display only during US RTH; after close use DB marks (no live quote refresh).
+      // Reprice open rows for display when isMarketOpen() (includes FORCE_MARKET_OPEN); otherwise use DB marks.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const allowLiveOptionMarkForDisplay = isUsEquityRegularSessionEt();
+      const allowLiveOptionMarkForDisplay = isMarketOpen();
       tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
@@ -5932,8 +5925,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
+      // Same display repricing rule as /api/backtest/today (isMarketOpen aligns with monitor + FORCE_MARKET_OPEN).
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const allowLiveOptionMarkForDisplay = isUsEquityRegularSessionEt();
+      const allowLiveOptionMarkForDisplay = isMarketOpen();
       tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
       const enriched = await Promise.all(positions.map(async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
