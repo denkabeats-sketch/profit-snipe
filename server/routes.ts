@@ -5268,7 +5268,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         msg.includes("FINAL_SELECTION") ||
         msg.includes("ALERT_EMITTED") ||
         msg.includes("INSERT_TRADE_SUCCESS") ||
-        msg.includes("POSITION_PNL_UPDATE")
+        msg.includes("POSITION_PNL_UPDATE") ||
+        msg.includes("POSITION_STOP_TRIGGER") ||
+        msg.includes("POSITION_PROFIT_TRIGGER")
       ) {
         originalLog(...args);
       }
@@ -5572,7 +5574,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           });
           continue;
         }
-        const { currentPremium, pnlPct } = await repriceOptionPositionAsync(pos);
+        const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync(pos);
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
         peakPnlByPosId[pos.id] = peak;
@@ -5582,12 +5584,29 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
+          // Align live bookkeeping with simulateIntradayExit: clamp booked stop to POSITION_STOP_LOSS_PCT so
+          // transient marks / stale quotes cannot record worse than configured risk (-50 default).
+          const entryPremStop = parseFloat(String(pos.entryPrice ?? ""));
+          const bookedPnlPct = Number.isFinite(entryPremStop) && entryPremStop > 0
+            ? Math.max(STOP_LOSS_PCT, pnlPct)
+            : pnlPct;
+          const clampExitPremium = Number.isFinite(entryPremStop) && entryPremStop > 0
+            ? Math.max(
+                0.01,
+                entryPremStop * (1 + STOP_LOSS_PCT / 100),
+              )
+            : currentPremium;
+          const exitStr = clampExitPremium.toFixed(2);
+          const pnlStr = bookedPnlPct.toFixed(2);
+          console.warn(
+            `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
+          );
           await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            exitPrice: currentPremium.toFixed(2),
+            currentPrice: exitStr,
+            exitPrice: exitStr,
             exitTime: now,
             exitReason: "STOP_LOSS",
-            pnlPct: pnlPct.toFixed(2),
+            pnlPct: pnlStr,
             status: "CLOSED",
           });
           void fillExitOnSheet({
@@ -5596,18 +5615,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             strike: pos.strikePrice as string,
             entryPrice: pos.entryPrice as string,
             entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: currentPremium.toFixed(2),
+            exitPrice: exitStr,
             exitTime: now.toISOString(),
-            pnlPct: pnlPct.toFixed(2),
+            pnlPct: pnlStr,
             optionType: pos.optionType as string,
             alertId: pos.alertId ?? null,
           });
           await recordPaperCloseFromPosition({
             sourceAlertId: Number(pos.alertId ?? 0),
             symbol: String(pos.symbol),
-            exitPremium: Number(currentPremium),
+            exitPremium: Number(clampExitPremium),
           });
-          console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlPct.toFixed(1)}% (≤ ${STOP_LOSS_PCT}%)`);
+          console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`);
         } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
@@ -5616,6 +5635,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
+          console.warn(
+            `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct.toFixed(2)} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+          );
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: bankStr,
             exitPrice: bankStr,
@@ -5654,6 +5676,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
+          console.warn(
+            `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+          );
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: bankStr,
             exitPrice: bankStr,
@@ -5692,6 +5717,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
+          console.warn(
+            `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+          );
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: bankStr,
             exitPrice: bankStr,
