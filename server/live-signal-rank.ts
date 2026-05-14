@@ -16,7 +16,11 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.6-a-tier-emit-stable-tie";
+export const ALERT_SYSTEM_VERSION = "v3.7-emit-scanner-floor-restore";
+
+/** Matches routes LIVE_ALERT_FILTER_HITS_REQUIRED — scanner-qualified rows use relaxed emit floor vs static rank floor. */
+const SCANNER_MIN_FILTER_HITS = 3;
+const SCANNER_APPROVED_RANK_FLOOR_CAP = 50;
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -667,7 +671,9 @@ async function evaluateLiveAlertEmitLegacy(
   const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
-  const emitFloorLegacy = ctx.floor;
+  const fh = Number(trade.filterHits ?? 0);
+  const emitFloorLegacy =
+    fh >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -683,18 +689,6 @@ async function evaluateLiveAlertEmitLegacy(
     return {
       ok: false,
       reason: "daily_alert_cap",
-      floor: ctx.floor,
-      alertsSentToday: ctx.sentToday,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      tradeCost,
-    };
-  }
-
-  if (label === "B") {
-    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
-    return {
-      ok: false,
-      reason: "low_score",
       floor: ctx.floor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
@@ -790,30 +784,9 @@ export async function evaluateLiveAlertEmit(
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
-  const emitFloor = ctx.floor;
-
-  if (label === "B") {
-    const baseLogEarly = {
-      symbol: trade.symbol,
-      score,
-      label,
-      tradeCost,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      alertsSentToday: ctx.sentToday,
-      threshold: emitFloor,
-      baseThreshold: ctx.baseFloor,
-      thresholdReason: "a_tier_emit_only",
-    };
-    logAlertControlDecision({ ...baseLogEarly, decision: "BLOCKED", reason: "low_score" });
-    return {
-      ok: false,
-      reason: "low_score",
-      floor: ctx.floor,
-      alertsSentToday: ctx.sentToday,
-      dailyCapitalUsed: ctx.dailyCapitalUsed,
-      tradeCost,
-    };
-  }
+  const fhEmit = Number(trade.filterHits ?? 0);
+  const emitFloor =
+    fhEmit >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
