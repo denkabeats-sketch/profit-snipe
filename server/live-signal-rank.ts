@@ -16,11 +16,16 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.7-emit-scanner-floor-restore";
+export const ALERT_SYSTEM_VERSION = "v3.8-emit-tier5-b-veto-megasort-trim";
 
-/** Matches routes LIVE_ALERT_FILTER_HITS_REQUIRED — scanner-qualified rows use relaxed emit floor vs static rank floor. */
-const SCANNER_MIN_FILTER_HITS = 3;
-const SCANNER_APPROVED_RANK_FLOOR_CAP = 50;
+/** Scanner may qualify at LIVE_ALERT_FILTER_HITS_REQUIRED (3); live emits require 5/5 hits. Sync with routes commit path. */
+const LIVE_EMIT_MIN_FILTER_HITS = Math.max(
+  3,
+  Math.min(
+    5,
+    parseInt(process.env.LIVE_EMIT_MIN_FILTER_HITS ?? "5", 10) || 5,
+  ),
+);
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -513,7 +518,8 @@ export type AlertControlLogReason =
   | "early_session_15m"
   | "early_session_capital"
   | "trade_cost_cap"
-  | "trade_cost_range";
+  | "trade_cost_range"
+  | "emit_min_filter_hits";
 
 /** Kept for callers; live temp logs are SCANNER_TICK / ALERT_EMITTED only (routes). */
 export function logAlertControlDecision(_entry: {
@@ -671,9 +677,8 @@ async function evaluateLiveAlertEmitLegacy(
   const ctx = throttleCtx ?? (await getRankThrottleContextLegacy(db, etToday, atMs));
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
+  const emitFloorLegacy = ctx.floor;
   const fh = Number(trade.filterHits ?? 0);
-  const emitFloorLegacy =
-    fh >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -689,6 +694,30 @@ async function evaluateLiveAlertEmitLegacy(
     return {
       ok: false,
       reason: "daily_alert_cap",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
+  if (!Number.isFinite(fh) || fh < LIVE_EMIT_MIN_FILTER_HITS) {
+    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "emit_min_filter_hits" });
+    return {
+      ok: false,
+      reason: "emit_min_filter_hits",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
+  if (label === "B") {
+    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
+    return {
+      ok: false,
+      reason: "low_score",
       floor: ctx.floor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
@@ -785,8 +814,7 @@ export async function evaluateLiveAlertEmit(
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
   const fhEmit = Number(trade.filterHits ?? 0);
-  const emitFloor =
-    fhEmit >= SCANNER_MIN_FILTER_HITS ? Math.min(ctx.floor, SCANNER_APPROVED_RANK_FLOOR_CAP) : ctx.floor;
+  const emitFloor = ctx.floor;
 
   const baseLog = {
     symbol: trade.symbol,
@@ -825,6 +853,30 @@ export async function evaluateLiveAlertEmit(
     return {
       ok: false,
       reason: "daily_alert_cap",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
+  if (!Number.isFinite(fhEmit) || fhEmit < LIVE_EMIT_MIN_FILTER_HITS) {
+    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "emit_min_filter_hits" });
+    return {
+      ok: false,
+      reason: "emit_min_filter_hits",
+      floor: ctx.floor,
+      alertsSentToday: ctx.sentToday,
+      dailyCapitalUsed: ctx.dailyCapitalUsed,
+      tradeCost,
+    };
+  }
+
+  if (label === "B") {
+    logAlertControlDecision({ ...baseLog, decision: "BLOCKED", reason: "low_score" });
+    return {
+      ok: false,
+      reason: "low_score",
       floor: ctx.floor,
       alertsSentToday: ctx.sentToday,
       dailyCapitalUsed: ctx.dailyCapitalUsed,
