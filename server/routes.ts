@@ -2998,6 +2998,8 @@ const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerCycleAt = 0;
+/** Rotates which symbol is processed first each scan so `SYMBOLS` order does not always favor the front of the list. */
+let scannerSymbolOrderRotation = 0;
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
@@ -3162,8 +3164,10 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   for (const k of Object.keys(callNotionalBySymbol)) delete callNotionalBySymbol[k];
   for (const k of Object.keys(putNotionalBySymbol)) delete putNotionalBySymbol[k];
 
-  // Stable scan order: `SYMBOLS` array order only — no reordering by last alert or cooldown.
-  const symbolScanOrder = [...activeSymbols];
+  // Stable ring: `SYMBOLS` order, rotated each tick so megacaps at the front do not monopolize every 10s cycle.
+  const nAct = activeSymbols.length;
+  const rot = nAct > 0 ? scannerSymbolOrderRotation++ % nAct : 0;
+  const symbolScanOrder = nAct > 0 ? [...activeSymbols.slice(rot), ...activeSymbols.slice(0, rot)] : [];
   const recentAlertCutoff = new Date(now - 90 * 60 * 1000);
   let recentAlerts = 0;
   try {
@@ -5270,7 +5274,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const etNow = todayET();
       const qualifiedTrades = await generateQualifiedTrades();
-      const rankDisabled = process.env.LIVE_RANK_DISABLED === "1";
       const symDirFull =
         qualifiedTrades.length === 0
           ? "none"
@@ -5279,24 +5282,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               .join(",");
       console.warn(`SCAN_QUALIFIED count=${qualifiedTrades.length} syms=${symDirFull}`);
 
-      const sortMs = Date.now();
-
-      let emitOrder: ScannerQualifiedTrade[];
-      if (rankDisabled) {
-        emitOrder = qualifiedTrades;
-      } else {
-        const rankedPairs = qualifiedTrades.map((trade, fq) => ({
-          trade,
-          ranked: computeLiveSignalScore(trade, sortMs),
-          fq,
-        }));
-        rankedPairs.sort((a, b) => {
-          const ds = b.ranked.score - a.ranked.score;
-          if (ds !== 0) return ds;
-          return a.fq - b.fq;
-        });
-        emitOrder = rankedPairs.map(({ trade }) => trade);
-      }
+      // Emit in scanner qualification order only (`rank_score` is still computed per trade for gates & persistence).
+      const emitOrder = qualifiedTrades;
 
       for (const trade of emitOrder) {
         const atMs = Date.now();
