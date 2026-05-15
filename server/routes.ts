@@ -72,29 +72,8 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Symbols that get subtractive trim on emit sort order only (persisted `rank_score` unchanged). */
-function parseEmitSortTrimSymbols(): Set<string> {
-  const raw = process.env.LIVE_EMIT_SORT_TRIM_SYMBOLS?.trim();
-  const list =
-    raw && raw.length > 0
-      ? raw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean)
-      : ["SPY", "QQQ", "MSFT", "NVDA"];
-  return new Set(list);
-}
-
-const EMIT_SORT_TRIM_SYMBOLS = parseEmitSortTrimSymbols();
-const EMIT_SORT_TRIM_POINTS = Math.max(
-  0,
-  Math.min(30, parseInt(process.env.LIVE_EMIT_SORT_TRIM_POINTS ?? "9", 10) || 9),
-);
-
-function emitOrderSortScore(symbol: string, rawRank: number): number {
-  const s = String(symbol ?? "").trim().toUpperCase();
-  return EMIT_SORT_TRIM_SYMBOLS.has(s) ? rawRank - EMIT_SORT_TRIM_POINTS : rawRank;
-}
-
 /** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
- * Live **emits** additionally require 5/5 filter hits + A/A+ label (see `evaluateLiveAlertEmit` / `LIVE_EMIT_MIN_FILTER_HITS`).
+ * Live emit thresholds are in `evaluateLiveAlertEmit` (hits/floor aligned with scanner by default — no symbol priority).
  * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
  */
@@ -5321,9 +5300,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           fq,
         }));
         rankedPairs.sort((a, b) => {
-          const as = emitOrderSortScore(a.trade.symbol, a.ranked.score);
-          const bs = emitOrderSortScore(b.trade.symbol, b.ranked.score);
-          const ds = bs - as;
+          const ds = b.ranked.score - a.ranked.score;
           if (ds !== 0) return ds;
           return a.fq - b.fq;
         });
