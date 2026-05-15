@@ -73,7 +73,7 @@ const SYMBOLS = [
 ];
 
 /** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
- * Live emit thresholds are in `evaluateLiveAlertEmit` (hits/floor aligned with scanner by default — no symbol priority).
+ * Live emit rank/capital thresholds are in `evaluateLiveAlertEmit` (single rank floor for all symbols).
  * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
  */
@@ -3162,14 +3162,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   for (const k of Object.keys(callNotionalBySymbol)) delete callNotionalBySymbol[k];
   for (const k of Object.keys(putNotionalBySymbol)) delete putNotionalBySymbol[k];
 
-  // Fair scan order: prioritize symbols that have waited longest since their last alert (including never),
-  // then rotate starting index so the same "AAPL-first" tie does not starve the rest indefinitely.
-  const symbolScanOrder = [...activeSymbols].sort((a, b) => {
-    const ta = lastAlertTime[a] ?? 0;
-    const tb = lastAlertTime[b] ?? 0;
-    if (ta !== tb) return ta - tb;
-    return a.localeCompare(b);
-  });
+  // Stable scan order: `SYMBOLS` array order only — no reordering by last alert or cooldown.
+  const symbolScanOrder = [...activeSymbols];
   const recentAlertCutoff = new Date(now - 90 * 60 * 1000);
   let recentAlerts = 0;
   try {
@@ -3314,8 +3308,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (regime === "BULL" && !isCall) { b.regime++; return { trade: null, b, sigDelta }; }
     if (regime === "BEAR" && isCall) { b.regime++; return { trade: null, b, sigDelta }; }
 
-    const minStock = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-    if (close5m < minStock) { b.minStock++; return { trade: null, b, sigDelta }; }
+    if (close5m < MIN_STOCK_PRICE) { b.minStock++; return { trade: null, b, sigDelta }; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
     const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
@@ -3791,8 +3784,6 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
 
       // Backfill: also treat any true ORB break as sufficient.
       if (breakPct <= 0) continue;
-      const minStockBackfill = symbol === "APP" ? 15 : MIN_STOCK_PRICE;
-      if (S < minStockBackfill) continue;
 
       // Regime filter: BULL→CALL only, BEAR→PUT only
       if (regime === "BULL" && !isCall) continue;
