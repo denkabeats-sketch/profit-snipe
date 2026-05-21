@@ -34,7 +34,7 @@ import {
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
-import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max } from "drizzle-orm";
+import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max, isNull } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { startBacktestJob, backtestJob } from "./historical-backtest";
@@ -1825,6 +1825,97 @@ async function fetchSchwabOptionChain(
   }
   if (SCHWAB_OPTIONS_DEBUG) console.log(`[DEBUG] Schwab chain ${symbol} ${contractType}: ${out.length} rows`);
   return out;
+}
+
+function chainExpirationMatches(chainExp: string, targetExpiration: string): boolean {
+  return chainExp.trim().slice(0, 10) === String(targetExpiration).trim().slice(0, 10);
+}
+
+/** When true (default): ranked alerts persist as DEBIT_SPREAD execution (short leg quoted at commit); set LIVE_DEBIT_SPREAD_EXECUTION=0 to revert to SINGLE. */
+function liveDebitSpreadExecutionEnabled(): boolean {
+  const v = process.env.LIVE_DEBIT_SPREAD_EXECUTION;
+  if (v == null || v === "") return true;
+  return v !== "0" && String(v).toLowerCase() !== "false";
+}
+
+/**
+ * Prefer a moderately wide vertical that stays liquid — short-leg filters are softer than scanner long-leg.
+ */
+function pickDebitSpreadShortContract(
+  contracts: OptionChainContract[],
+  targetExpiration: string,
+  longStrike: number,
+  underlyingSpot: number,
+  dir: "CALL" | "PUT",
+): OptionChainContract | null {
+  const rows = contracts.filter(
+    (c) => chainExpirationMatches(String(c.expirationDate), targetExpiration) && Number.isFinite(c.strikePrice),
+  );
+  if (rows.length === 0 || !Number.isFinite(longStrike) || longStrike <= 0 || !(underlyingSpot > 0)) return null;
+
+  const strikes = [...new Set(rows.map((r) => r.strikePrice))].sort((a, b) => a - b);
+  let spacing = Infinity;
+  for (let i = 1; i < strikes.length; i++) {
+    spacing = Math.min(spacing, strikes[i] - strikes[i - 1]);
+  }
+  if (!Number.isFinite(spacing) || spacing <= 0) spacing = underlyingSpot >= 250 ? 2.5 : 1;
+
+  const volMinShort = Math.max(200, Math.floor(MIN_CONTRACT_VOLUME * 0.45));
+  const oiMinShort = Math.max(80, Math.floor(MIN_CONTRACT_OI * 0.45));
+  const minWingUsd = Math.min(Math.max(spacing * 1.25, underlyingSpot * 0.009, 0.5), 8);
+  const maxWingUsd = Math.min(Math.max(underlyingSpot * 0.045, spacing * 2), 35);
+
+  const pickPreferLiquid = (cands: OptionChainContract[]): OptionChainContract | null => {
+    const liqFirst = cands.find((row) => row.volume >= volMinShort && row.openInterest >= oiMinShort);
+    return liqFirst ?? cands[0] ?? null;
+  };
+
+  if (dir === "CALL") {
+    const aboveSorted = [...new Set(strikes.filter((k) => k > longStrike))].sort((a, b) => a - b);
+    const inBand: OptionChainContract[] = [];
+    for (const k of aboveSorted) {
+      const wing = k - longStrike;
+      if (wing < minWingUsd - 1e-6) continue;
+      if (wing > maxWingUsd + 1e-6) break;
+      const row = rows.find((r) => r.strikePrice === k);
+      if (row) inBand.push(row);
+    }
+    if (inBand.length > 0) return pickPreferLiquid(inBand);
+
+    const wideFallback: OptionChainContract[] = [];
+    for (const k of aboveSorted) {
+      if (k - longStrike < spacing * 1.1 - 1e-6) continue;
+      const row = rows.find((r) => r.strikePrice === k);
+      if (row) {
+        wideFallback.push(row);
+        break;
+      }
+    }
+    return wideFallback.length > 0 ? pickPreferLiquid(wideFallback) : null;
+  }
+
+  /* PUT debit: short strike is strictly below long */
+  const belowSorted = [...new Set(strikes.filter((k) => k < longStrike))].sort((a, b) => b - a);
+  const inBandP: OptionChainContract[] = [];
+  for (const k of belowSorted) {
+    const wing = longStrike - k;
+    if (wing < minWingUsd - 1e-6) continue;
+    if (wing > maxWingUsd + 1e-6) break;
+    const row = rows.find((r) => r.strikePrice === k);
+    if (row) inBandP.push(row);
+  }
+  if (inBandP.length > 0) return pickPreferLiquid(inBandP);
+
+  const wideFallbackP: OptionChainContract[] = [];
+  for (const k of belowSorted) {
+    if (longStrike - k < spacing * 1.1 - 1e-6) continue;
+    const row = rows.find((r) => r.strikePrice === k);
+    if (row) {
+      wideFallbackP.push(row);
+      break;
+    }
+  }
+  return wideFallbackP.length > 0 ? pickPreferLiquid(wideFallbackP) : null;
 }
 
 function gammaFromSchwabChainRow(row: any): number {
@@ -5143,24 +5234,102 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return false;
     }
 
-    // Freshness: re-quote the option immediately before insert so the row's premium
-    // reflects current Schwab market at insert time.
-    let freshPremium: number | null = null;
+    let strategyPersist: "SINGLE" | "DEBIT_SPREAD" = "SINGLE";
+    let spreadShortStrikePersist: string | null = null;
+
+    const strikeNum = parseFloat(String(trade.strikePrice));
+    const expiry = trade.expirationDate;
+    const optionTypeRaw = trade.optionType as string;
+    const optionType = (
+      optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
+    ) as "CALL" | "PUT";
+    let freshPremiumLong: number | null = null;
+
     try {
-      const strikeNum = parseFloat(String(trade.strikePrice));
-      const expiry = trade.expirationDate;
-      const optionType = trade.optionType as "CALL" | "PUT";
       if (Number.isFinite(strikeNum) && expiry) {
-        const occTicker = buildOccTicker(trade.symbol, strikeNum, expiry, optionType);
-        const quote = await fetchLiveOptionPrice(trade.symbol, occTicker, "entry");
-        if (quote != null && quote > 0) freshPremium = quote;
+        const occTickerLong = buildOccTicker(trade.symbol, strikeNum, expiry, optionType);
+        freshPremiumLong = await fetchLiveOptionPrice(trade.symbol, occTickerLong, "entry");
       }
     } catch (e) {
       console.warn(`Premium refresh failed for ${trade?.symbol}: ${(e as Error).message}`);
     }
-    const tradeForInsert = freshPremium != null
-      ? { ...trade, premium: freshPremium.toFixed(2) }
-      : trade;
+
+    let netDebitQuoted: number | null = null;
+    if (
+      liveDebitSpreadExecutionEnabled() &&
+      Number.isFinite(strikeNum) &&
+      strikeNum > 0 &&
+      expiry
+    ) {
+      try {
+        const spotFallback = parseFloat(String(trade.stockPrice));
+        const { expGte, expLte } = getSnapshotExpirationRange();
+        const chain = await fetchSchwabOptionChain(
+          trade.symbol,
+          optionType === "CALL" ? "call" : "put",
+          expGte,
+          expLte,
+        );
+        const spot =
+          Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
+        const shortPick = pickDebitSpreadShortContract(chain, expiry, strikeNum, spot, optionType);
+        if (
+          shortPick != null &&
+          Number.isFinite(shortPick.strikePrice) &&
+          Math.abs(shortPick.strikePrice - strikeNum) > 1e-6
+        ) {
+          const shortK = shortPick.strikePrice;
+          const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
+          let longPx = freshPremiumLong;
+          if (longPx == null || longPx <= 0) {
+            longPx =
+              (await fetchLiveOptionPrice(
+                trade.symbol,
+                buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
+                "entry",
+              )) ?? null;
+          }
+          const shortPx =
+            shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "entry") : null;
+          if (
+            longPx != null &&
+            shortPx != null &&
+            Number.isFinite(longPx) &&
+            Number.isFinite(shortPx) &&
+            longPx > 0 &&
+            longPx > shortPx
+          ) {
+            netDebitQuoted = longPx - shortPx;
+            if (Number.isFinite(netDebitQuoted) && netDebitQuoted > 0) {
+              strategyPersist = "DEBIT_SPREAD";
+              spreadShortStrikePersist = shortK.toFixed(2);
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
+      }
+    }
+
+    let tradeForInsert: any =
+      strategyPersist === "DEBIT_SPREAD" && netDebitQuoted != null
+        ? {
+            ...trade,
+            premium: netDebitQuoted.toFixed(2),
+            strategy: "DEBIT_SPREAD",
+            spreadShortStrike: spreadShortStrikePersist,
+            tradeType: "BUY",
+            optionType,
+          }
+        : freshPremiumLong != null
+          ? {
+              ...trade,
+              premium: freshPremiumLong.toFixed(2),
+              strategy: "SINGLE",
+              spreadShortStrike: null,
+              optionType,
+            }
+          : { ...trade, strategy: "SINGLE", spreadShortStrike: null, optionType };
 
     const inserted = await storage.insertTrade({
       ...tradeForInsert,
@@ -5169,7 +5338,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       alertMode: "HIGH CONFIDENCE",
     });
     console.warn(
-      `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
+      strategyPersist === "DEBIT_SPREAD"
+        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} strategy=DEBIT_SPREAD longStrike=${strikeNum} shortStrike=${spreadShortStrikePersist}`
+        : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
     );
     lastAlertTime[trade.symbol] = Date.now();
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -5178,15 +5349,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const livePrices = await fetchLivePrices();
     const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
 
-    // Reuse the freshPremium already fetched for the row insert above; falls back to
-    // the trade snapshot premium if Schwab declined to quote.
-    const rawEntryPremium = freshPremium != null
-      ? freshPremium
-      : (tradeForInsert.premium != null ? parseFloat(String(tradeForInsert.premium)) : NaN);
+    const rawEntryDebit =
+      strategyPersist === "DEBIT_SPREAD" && netDebitQuoted != null && netDebitQuoted > 0
+        ? netDebitQuoted
+        : freshPremiumLong != null
+          ? freshPremiumLong
+          : tradeForInsert.premium != null
+            ? parseFloat(String(tradeForInsert.premium))
+            : NaN;
 
-    const entryPremiumNumber = !Number.isNaN(rawEntryPremium) && rawEntryPremium > 0
-      ? rawEntryPremium
-      : 1.0;
+    const entryPremiumNumber = !Number.isNaN(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : 1.0;
 
     const entryPremium = entryPremiumNumber.toFixed(2);
     await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
@@ -5194,7 +5366,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     void appendTradeToSheet([
       trade.symbol,
       trade.expirationDate,
-      trade.strikePrice,
+      strategyPersist === "DEBIT_SPREAD" ? `${trade.strikePrice}/${spreadShortStrikePersist}` : trade.strikePrice,
       entryPremium,
       "",
       new Date().toISOString(),
@@ -5204,15 +5376,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       inserted.id,
     ]);
 
-    const existingOpenSameContract = await db.select({ id: backtestPositions.id })
+    const spreadDupCond =
+      strategyPersist === "DEBIT_SPREAD" && spreadShortStrikePersist != null && spreadShortStrikePersist !== ""
+        ? eq(backtestPositions.spreadShortStrike, spreadShortStrikePersist)
+        : isNull(backtestPositions.spreadShortStrike);
+
+    const existingOpenSameContract = await db
+      .select({ id: backtestPositions.id })
       .from(backtestPositions)
-      .where(and(
-        eq(backtestPositions.status, "OPEN"),
-        eq(backtestPositions.symbol, trade.symbol),
-        eq(backtestPositions.optionType, trade.optionType),
-        eq(backtestPositions.strikePrice, trade.strikePrice),
-        eq(backtestPositions.expirationDate, trade.expirationDate),
-      ))
+      .where(
+        and(
+          eq(backtestPositions.status, "OPEN"),
+          eq(backtestPositions.symbol, trade.symbol),
+          eq(backtestPositions.optionType, trade.optionType),
+          eq(backtestPositions.strikePrice, trade.strikePrice),
+          eq(backtestPositions.expirationDate, trade.expirationDate),
+          eq(backtestPositions.strategy, strategyPersist),
+          spreadDupCond,
+        ),
+      )
       .limit(1);
     if (existingOpenSameContract.length > 0) {
       console.warn(`↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice} ${trade.expirationDate}`);
@@ -5221,11 +5403,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         alertId: inserted.id,
         symbol: trade.symbol,
         direction,
-        strategy: "SINGLE",
+        strategy: strategyPersist,
         strikePrice: trade.strikePrice,
         optionIV: trade.impliedVolatility,
         expirationDate: trade.expirationDate,
         optionType: trade.optionType,
+        spreadShortStrike: spreadShortStrikePersist,
         stockEntryPrice: String(realStockNow),
         entryPrice: entryPremium,
         currentPrice: entryPremium,
@@ -5237,7 +5420,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         tradeDate: todayET(),
       });
       console.log(
-        `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
+        strategyPersist === "DEBIT_SPREAD"
+          ? `📊 Live opened DEBIT_SPREAD ${direction} ${trade.symbol} ${trade.optionType} net ~$${entryPremium} (${trade.strikePrice}/${spreadShortStrikePersist}; stock $${realStockNow.toFixed(2)})`
+          : `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
       );
     }
     return true;
@@ -5443,12 +5628,55 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     optionType?: string | null;
     symbol?: string | null;
     direction?: string | null;
+    strategy?: string | null;
+    spreadShortStrike?: string | null;
   }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean }> {
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
-    const iv = parseFloat(pos.optionIV as string);
     const expiry = pos.expirationDate as string;
     const symbol = pos.symbol as string;
+    const optStr = String(pos.optionType ?? "");
+    const isCall = optStr.toUpperCase().startsWith("C");
+
+    const stratNorm = String(pos.strategy ?? "SINGLE").toUpperCase().replace(/-/g, "_");
+    const shortKraw = parseFloat(String(pos.spreadShortStrike ?? ""));
+
+    if (
+      stratNorm === "DEBIT_SPREAD" &&
+      Number.isFinite(shortKraw) &&
+      shortKraw > 0 &&
+      strike > 0 &&
+      expiry &&
+      symbol
+    ) {
+      const occLong = buildOccTicker(symbol, strike, expiry, isCall ? "CALL" : "PUT");
+      const occShort = buildOccTicker(symbol, shortKraw, expiry, isCall ? "CALL" : "PUT");
+      const longPx = await fetchLiveOptionPrice(symbol, occLong);
+      const shortPx = await fetchLiveOptionPrice(symbol, occShort);
+      if (
+        longPx != null &&
+        shortPx != null &&
+        Number.isFinite(longPx) &&
+        Number.isFinite(shortPx) &&
+        longPx > 0
+      ) {
+        const netMid = Math.max(0.01, longPx - shortPx);
+        const pnlSpreadPct =
+          !(isNaN(entryPremium)) && entryPremium > 0 ? ((netMid - entryPremium) / entryPremium) * 100 : 0;
+        const fromLive = true;
+        if (POSITION_UPDATE_TRACE) {
+          console.warn(
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread net=${Number(netMid).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} long=${longPx.toFixed(4)} short=${shortPx.toFixed(4)}`,
+          );
+        }
+        return { currentPremium: netMid, pnlPct: pnlSpreadPct, fromLive };
+      }
+      if (POSITION_UPDATE_TRACE) {
+        console.warn(`POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortKraw}`);
+      }
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+    }
+
     if (!strike || !expiry || isNaN(entryPremium) || !symbol) {
       return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
     }
@@ -5456,8 +5684,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
     const livePrice = await fetchLiveOptionPrice(symbol, ticker);
     if (livePrice != null) {
-      // P&L for this strategy is always based on a long option premium:
-      // profit when premium increases, loss when premium decreases.
+      // P&L for single long: profit when premium increases
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
       if (POSITION_UPDATE_TRACE) {
@@ -5468,7 +5695,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return { currentPremium: livePrice, pnlPct, fromLive: true };
     }
 
-    // No fallback marks: if no Polygon quote/last is available, keep at entry (flat).
+    // No fallback marks: if no quote path here, keep at entry (flat).
     if (POSITION_UPDATE_TRACE) console.warn(`POSITION_QUOTE_STALE symbol=${symbol}`);
     return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
   }
@@ -5523,8 +5750,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
       const etToday = todayET();
-      // Rules match shared/position-exit-config.ts (defaults: stop -50%, trail arms ≥25%, trail width 5pp).
-      const HIGH_TRIGGER = exitCfg.trailActivatePct;
+      // Rules match shared/position-exit-config.ts for SINGLE; DEBIT_SPREAD uses later trail arm (+35% peak default) and higher pre-trail bank (+30% default).
       const TRAIL_PCT = exitCfg.trailDrawdownPct;
       const STOP_LOSS_PCT = exitCfg.stopLossPct;
       // Epsilon-tolerant comparison: pnlPct = ((cur-entry)/entry)*100 has FP
@@ -5532,7 +5758,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
       // price granularity but absorbs the FP error.
       const EPS = 1e-9;
-      const MIN_TP_PCT = minTakeProfitExitPct(exitCfg);
+      const MIN_TP_PCT_SINGLE = minTakeProfitExitPct(exitCfg);
+      const SPREAD_PRE_TRAIL_RAW = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
+      const SPREAD_TRAIL_ARM_RAW = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
+      const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
+      const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
@@ -5554,13 +5784,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           });
           continue;
         }
-        const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync(pos);
+        const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync(pos as any);
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
         peakPnlByPosId[pos.id] = peak;
 
+        const isDebitSpreadOpen =
+          String(pos.strategy ?? "")
+            .toUpperCase()
+            .replace(/-/g, "_") === "DEBIT_SPREAD";
+
+        const trailArmPct = isDebitSpreadOpen ? spreadTrailArmPct : exitCfg.trailActivatePct;
+        const preTrailBankPct = isDebitSpreadOpen ? spreadPreTrailPct : exitCfg.preTrailTakeProfitPct;
+        const minTpPct = isDebitSpreadOpen ? spreadPreTrailPct : MIN_TP_PCT_SINGLE;
+
         const inTrailingRegime =
-          !exitCfg.trailingDisabled && peak + EPS >= HIGH_TRIGGER;
+          !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
 
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
@@ -5610,7 +5849,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const minTp = MIN_TP_PCT;
+          const minTp = minTpPct;
           const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
@@ -5646,13 +5885,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${tgtPct.toFixed(1)}% booked (trail from peak ${peak.toFixed(1)}%)`);
         } else if (
           !inTrailingRegime &&
-          peak + EPS >= exitCfg.preTrailTakeProfitPct &&
-          peak + EPS < HIGH_TRIGGER &&
-          pnlPct <= exitCfg.preTrailTakeProfitPct + EPS
+          peak + EPS >= preTrailBankPct &&
+          peak + EPS < trailArmPct &&
+          pnlPct <= preTrailBankPct + EPS
         ) {
           delete peakPnlByPosId[pos.id];
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = exitCfg.preTrailTakeProfitPct;
+          const tgtPct = preTrailBankPct;
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
@@ -5688,12 +5927,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         } else if (
           !inTrailingRegime &&
           exitCfg.fixedTakeProfitPct != null &&
-          peak + EPS >= Math.max(MIN_TP_PCT, exitCfg.fixedTakeProfitPct) &&
-          pnlPct <= Math.max(MIN_TP_PCT, exitCfg.fixedTakeProfitPct) + EPS
+          peak + EPS >= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) &&
+          pnlPct <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS
         ) {
           delete peakPnlByPosId[pos.id];
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = Math.max(MIN_TP_PCT, exitCfg.fixedTakeProfitPct);
+          const tgtPct = Math.max(minTpPct, exitCfg.fixedTakeProfitPct);
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);

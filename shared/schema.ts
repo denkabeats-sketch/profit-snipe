@@ -28,7 +28,8 @@ export const optionTrades = pgTable("option_trades", {
   gamma: numeric("gamma").notNull(),
   premium: numeric("premium").notNull(),
   tradeType: text("trade_type").notNull(), // BUY or SELL
-  strategy: text("strategy").default("SINGLE").notNull(),
+  strategy: text("strategy").default("SINGLE").notNull(), // SINGLE | DEBIT_SPREAD — short leg strike when DEBIT_SPREAD
+  spreadShortStrike: numeric("spread_short_strike"),
   stockPrice: numeric("stock_price"),
   openingHigh: numeric("opening_high"),
   openingLow: numeric("opening_low"),
@@ -98,6 +99,8 @@ export const backtestPositions = pgTable("backtest_positions", {
   optionIV: numeric("option_iv"),
   expirationDate: text("expiration_date"),
   optionType: text("option_type"),               // CALL | PUT
+  /** Short-leg strike when strategy is DEBIT_SPREAD (null for SINGLE). */
+  spreadShortStrike: numeric("spread_short_strike"),
   stockEntryPrice: numeric("stock_entry_price"), // stock price at alert time (for reference)
   entryPrice: numeric("entry_price").notNull(),  // option premium at entry
   currentPrice: numeric("current_price"),        // current option premium (repriced)
