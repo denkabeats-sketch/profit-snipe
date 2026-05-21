@@ -462,8 +462,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   const strategyLabel: Record<string, string> = {
     SINGLE: "Single Stock",
-    DEBIT_SPREAD: "Debit Spread Direction",
-    CREDIT_SPREAD: "Credit Spread Direction",
+    DEBIT_SPREAD: "Debit Spread",
+    CREDIT_SPREAD: "Credit Spread",
   };
 
 

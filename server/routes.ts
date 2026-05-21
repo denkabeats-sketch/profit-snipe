@@ -1843,19 +1843,21 @@ function liveDebitSpreadExecutionEnabled(): boolean {
 }
 
 /**
- * Prefer a moderately wide vertical that stays liquid — short-leg filters are softer than scanner long-leg.
+ * Ordered short-leg candidates for a vertical debit (same expiry). Tries tighter wings first, then fallbacks.
+ * Opening net uses long ask − short (sell) mark — see commitLiveRankedAlert.
  */
-function pickDebitSpreadShortContract(
+function collectDebitSpreadShortStrikeCandidates(
   contracts: OptionChainContract[],
   targetExpiration: string,
   longStrike: number,
   underlyingSpot: number,
   dir: "CALL" | "PUT",
-): OptionChainContract | null {
+  maxN = 8,
+): OptionChainContract[] {
   const rows = contracts.filter(
     (c) => chainExpirationMatches(String(c.expirationDate), targetExpiration) && Number.isFinite(c.strikePrice),
   );
-  if (rows.length === 0 || !Number.isFinite(longStrike) || longStrike <= 0 || !(underlyingSpot > 0)) return null;
+  if (rows.length === 0 || !Number.isFinite(longStrike) || longStrike <= 0 || !(underlyingSpot > 0)) return [];
 
   const strikes = [...new Set(rows.map((r) => r.strikePrice))].sort((a, b) => a - b);
   let spacing = Infinity;
@@ -1866,60 +1868,80 @@ function pickDebitSpreadShortContract(
 
   const volMinShort = Math.max(200, Math.floor(MIN_CONTRACT_VOLUME * 0.45));
   const oiMinShort = Math.max(80, Math.floor(MIN_CONTRACT_OI * 0.45));
-  const minWingUsd = Math.min(Math.max(spacing * 1.25, underlyingSpot * 0.009, 0.5), 8);
-  const maxWingUsd = Math.min(Math.max(underlyingSpot * 0.045, spacing * 2), 35);
+  /** Was ~0.9% of spot (~$1.80 on a $200 name) — rejected common 1-strike-wide weeklies. */
+  const minWingUsd = Math.min(Math.max(spacing * 0.5, underlyingSpot * 0.0035, 0.2), 8);
+  const maxWingUsd = Math.min(Math.max(underlyingSpot * 0.055, spacing * 2.5), 40);
 
-  const pickPreferLiquid = (cands: OptionChainContract[]): OptionChainContract | null => {
-    const liqFirst = cands.find((row) => row.volume >= volMinShort && row.openInterest >= oiMinShort);
-    return liqFirst ?? cands[0] ?? null;
-  };
+  const scoreLiquidity = (row: OptionChainContract) =>
+    (row.volume >= volMinShort && row.openInterest >= oiMinShort ? 1_000_000 : 0) + row.volume + row.openInterest;
+
+  const wingOf = (k: number) => (dir === "CALL" ? k - longStrike : longStrike - k);
+
+  const sortCands = (cands: OptionChainContract[]) =>
+    [...cands].sort((a, b) => {
+      const wa = wingOf(a.strikePrice);
+      const wb = wingOf(b.strikePrice);
+      if (Math.abs(wa - wb) > 1e-9) return wa - wb;
+      return scoreLiquidity(b) - scoreLiquidity(a);
+    });
+
+  const primary: OptionChainContract[] = [];
+  const wide: OptionChainContract[] = [];
 
   if (dir === "CALL") {
     const aboveSorted = [...new Set(strikes.filter((k) => k > longStrike))].sort((a, b) => a - b);
-    const inBand: OptionChainContract[] = [];
     for (const k of aboveSorted) {
       const wing = k - longStrike;
       if (wing < minWingUsd - 1e-6) continue;
       if (wing > maxWingUsd + 1e-6) break;
       const row = rows.find((r) => r.strikePrice === k);
-      if (row) inBand.push(row);
+      if (row) primary.push(row);
     }
-    if (inBand.length > 0) return pickPreferLiquid(inBand);
-
-    const wideFallback: OptionChainContract[] = [];
     for (const k of aboveSorted) {
-      if (k - longStrike < spacing * 1.1 - 1e-6) continue;
+      if (k - longStrike < spacing * 1.05 - 1e-6) continue;
+      if (k - longStrike > maxWingUsd + 1e-6) continue;
       const row = rows.find((r) => r.strikePrice === k);
-      if (row) {
-        wideFallback.push(row);
-        break;
-      }
+      if (row && !primary.some((p) => p.strikePrice === k)) wide.push(row);
     }
-    return wideFallback.length > 0 ? pickPreferLiquid(wideFallback) : null;
-  }
-
-  /* PUT debit: short strike is strictly below long */
-  const belowSorted = [...new Set(strikes.filter((k) => k < longStrike))].sort((a, b) => b - a);
-  const inBandP: OptionChainContract[] = [];
-  for (const k of belowSorted) {
-    const wing = longStrike - k;
-    if (wing < minWingUsd - 1e-6) continue;
-    if (wing > maxWingUsd + 1e-6) break;
-    const row = rows.find((r) => r.strikePrice === k);
-    if (row) inBandP.push(row);
-  }
-  if (inBandP.length > 0) return pickPreferLiquid(inBandP);
-
-  const wideFallbackP: OptionChainContract[] = [];
-  for (const k of belowSorted) {
-    if (longStrike - k < spacing * 1.1 - 1e-6) continue;
-    const row = rows.find((r) => r.strikePrice === k);
-    if (row) {
-      wideFallbackP.push(row);
-      break;
+  } else {
+    const belowSorted = [...new Set(strikes.filter((k) => k < longStrike))].sort((a, b) => b - a);
+    for (const k of belowSorted) {
+      const wing = longStrike - k;
+      if (wing < minWingUsd - 1e-6) continue;
+      if (wing > maxWingUsd + 1e-6) break;
+      const row = rows.find((r) => r.strikePrice === k);
+      if (row) primary.push(row);
+    }
+    for (const k of belowSorted) {
+      if (longStrike - k < spacing * 1.05 - 1e-6) continue;
+      if (longStrike - k > maxWingUsd + 1e-6) continue;
+      const row = rows.find((r) => r.strikePrice === k);
+      if (row && !primary.some((p) => p.strikePrice === k)) wide.push(row);
     }
   }
-  return wideFallbackP.length > 0 ? pickPreferLiquid(wideFallbackP) : null;
+
+  const ordered = [...sortCands(primary), ...sortCands(wide)];
+  const seen = new Set<number>();
+  const out: OptionChainContract[] = [];
+  for (const row of ordered) {
+    if (seen.has(row.strikePrice)) continue;
+    seen.add(row.strikePrice);
+    out.push(row);
+    if (out.length >= maxN) break;
+  }
+  return out;
+}
+
+/** @deprecated Prefer collectDebitSpreadShortStrikeCandidates when quoting; kept for single-strike callers. */
+function pickDebitSpreadShortContract(
+  contracts: OptionChainContract[],
+  targetExpiration: string,
+  longStrike: number,
+  underlyingSpot: number,
+  dir: "CALL" | "PUT",
+): OptionChainContract | null {
+  const c = collectDebitSpreadShortStrikeCandidates(contracts, targetExpiration, longStrike, underlyingSpot, dir, 1);
+  return c[0] ?? null;
 }
 
 function gammaFromSchwabChainRow(row: any): number {
@@ -5279,25 +5301,33 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         );
         const spot =
           Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
-        const shortPick = pickDebitSpreadShortContract(chain, expiry, strikeNum, spot, optionType);
-        if (
-          shortPick != null &&
-          Number.isFinite(shortPick.strikePrice) &&
-          Math.abs(shortPick.strikePrice - strikeNum) > 1e-6
-        ) {
+        const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
+          chain,
+          expiry,
+          strikeNum,
+          spot,
+          optionType,
+          8,
+        );
+        let longPxBase = freshPremium;
+        if (longPxBase == null || longPxBase <= 0) {
+          longPxBase =
+            (await fetchLiveOptionPrice(
+              trade.symbol,
+              buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
+              "entry",
+            )) ?? null;
+        }
+        for (const shortPick of shortLegCandidates) {
+          if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
+            continue;
+          }
           const shortK = shortPick.strikePrice;
           const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
-          let longPx = freshPremium;
-          if (longPx == null || longPx <= 0) {
-            longPx =
-              (await fetchLiveOptionPrice(
-                trade.symbol,
-                buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
-                "entry",
-              )) ?? null;
-          }
+          /* Open vertical: pay long @ ask (`entry`), sell short @ bid/mid (`exit` / sell-side). */
+          const longPx = longPxBase;
           const shortPx =
-            shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "entry") : null;
+            shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "exit") : null;
           if (
             longPx != null &&
             shortPx != null &&
@@ -5306,12 +5336,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             longPx > 0 &&
             longPx > shortPx
           ) {
-            netDebitQuoted = longPx - shortPx;
-            if (Number.isFinite(netDebitQuoted) && netDebitQuoted > 0) {
+            const nd = longPx - shortPx;
+            if (Number.isFinite(nd) && nd > 0) {
+              netDebitQuoted = nd;
               usedDebitSpread = true;
               spreadCommitShortK = shortK;
+              break;
             }
           }
+        }
+        if (!usedDebitSpread && shortLegCandidates.length > 0) {
+          console.warn(
+            `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
+          );
         }
       } catch (e) {
         console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
@@ -5647,8 +5684,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const shortK = shortC.strikePrice;
       const occL = buildOccTicker(symbol, strike, expiry, dir);
       const occS = buildOccTicker(symbol, shortK, expiry, dir);
-      const longPx = await fetchLiveOptionPrice(symbol, occL);
-      const shortPx = await fetchLiveOptionPrice(symbol, occS);
+      const longPx = await fetchLiveOptionPrice(symbol, occL, "entry");
+      const shortPx = await fetchLiveOptionPrice(symbol, occS, "exit");
       if (longPx == null || shortPx == null || !(longPx > shortPx)) return null;
       const net = longPx - shortPx;
       const entry = parseFloat(String(pos.entryPrice ?? ""));
