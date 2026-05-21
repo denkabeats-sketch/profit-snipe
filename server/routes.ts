@@ -5318,17 +5318,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ? freshPremiumLong
         : parseFloat(String(trade.premium ?? "0"));
 
-    // Alert row: unchanged scanner contract + premium (same object the feed always showed).
-    const tradeForInsert: any = {
-      ...trade,
-      strategy: "SINGLE",
-      tradeType: "BUY",
-      optionType,
-      premium: trade.premium,
-    };
-
+    // Persist only `option_trades` columns (no stray scanner fields / duplicate keys to PG).
     const inserted = await storage.insertTrade({
-      ...tradeForInsert,
+      symbol: String(trade.symbol),
+      strikePrice: trade.strikePrice,
+      expirationDate: trade.expirationDate,
+      optionType,
+      volume: Number(trade.volume),
+      openInterest: Number(trade.openInterest),
+      impliedVolatility: trade.impliedVolatility,
+      gamma: trade.gamma,
+      premium: trade.premium,
+      // Match historical feed: long alerts always show as BUY (scanner uses SELL for long puts).
+      tradeType: "BUY",
+      strategy: "SINGLE",
+      stockPrice: trade.stockPrice ?? undefined,
+      openingHigh: trade.openingHigh ?? undefined,
+      openingLow: trade.openingLow ?? undefined,
+      filterHits: trade.filterHits,
       rankScore,
       rankLabel,
     });

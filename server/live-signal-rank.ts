@@ -230,7 +230,19 @@ const CAPITAL_TAIL_MIN_SCORE = 70;
 // ---------------------------------------------------------------------------
 // Hard mode sizing + early-session protection (selection/capital allocation)
 // ---------------------------------------------------------------------------
-const MAX_TRADE_COST = 250;
+/**
+ * Per-emit notional check (1 contract: premium×100). The old hardcoded $250 cap blocked
+ * virtually all live alerts (premiums above ~$2.50). Default aligns with the daily budget so
+ * `checkLiveCapitalBudget` is the real gate; set MAX_TRADE_COST_USD to tighten (e.g. 400).
+ */
+const MAX_TRADE_COST = (() => {
+  const raw = process.env.MAX_TRADE_COST_USD;
+  if (raw != null && String(raw).trim() !== "") {
+    const n = parseInt(String(raw), 10);
+    if (Number.isFinite(n) && n > 0) return Math.min(n, 100_000);
+  }
+  return DAILY_CAPITAL_LIMIT_USD;
+})();
 const FIRST_15_MINUTES_BLOCK = 15;
 const FIRST_HOUR_MAX_CAPITAL_USAGE = 600;
 
