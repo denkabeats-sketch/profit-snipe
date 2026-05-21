@@ -1184,6 +1184,8 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
   const [meta] = await db
     .select({
       premium: optionTrades.premium,
+      spreadNetDebit: optionTrades.spreadNetDebit,
+      strategy: optionTrades.strategy,
       tradeType: optionTrades.tradeType,
       optionType: optionTrades.optionType,
     })
@@ -1193,9 +1195,15 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
 
   let fill = Number(alert.premium ?? 0);
   if (!Number.isFinite(fill) || fill <= 0) {
-    // Fallback to persisted alert premium so auto-paper doesn't skip fills
-    // when an upstream path omits or rounds premium unexpectedly.
-    fill = Number(meta?.premium ?? 0);
+    const strat = String(meta?.strategy ?? "").toUpperCase();
+    if (strat === "DEBIT_SPREAD") {
+      fill = Number(meta?.spreadNetDebit ?? 0);
+    }
+    if (!Number.isFinite(fill) || fill <= 0) {
+      // Fallback to persisted alert premium so auto-paper doesn't skip fills
+      // when an upstream path omits or rounds premium unexpectedly.
+      fill = Number(meta?.premium ?? 0);
+    }
   }
   if (!Number.isFinite(fill) || fill <= 0) return;
   const tradeType = String(meta?.tradeType ?? "").toUpperCase();
@@ -2198,6 +2206,25 @@ function getStrikeBelow(symbol: string, price: number, expiry?: string): number 
   if (below.length) return below[below.length - 1];
   const inc = STRIKE_INCREMENT[symbol] ?? 5;
   return Math.floor((price - 0.01) / inc) * inc;
+}
+
+/** Debit spread legs — same selection as GET /api/options-chain strategy card (not scanner chain resolver). */
+function resolveDisplayDebitSpreadLegs(
+  symbol: string,
+  longStrike: number,
+  optionType: "CALL" | "PUT",
+): { longStrike: number; shortStrike: number; expiry: string } {
+  const isBullish = optionType === "CALL";
+  const debitExpiry = getExpiryNearDays(symbol, 14);
+  const shortStrike = isBullish
+    ? getStrikeAbove(symbol, longStrike, debitExpiry)
+    : getStrikeBelow(symbol, longStrike, debitExpiry);
+  return { longStrike, shortStrike, expiry: debitExpiry };
+}
+
+function midFromOptionQuote(q: { bid: number | null; ask: number | null } | null): number | null {
+  if (!q || q.bid == null || q.ask == null || q.bid <= 0 || q.ask <= 0) return null;
+  return (q.bid + q.ask) / 2;
 }
 
 // Pick a real near-ATM strike for trade generation
@@ -4195,6 +4222,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   await db.execute(sql`ALTER TABLE backtest_positions ADD COLUMN IF NOT EXISTS short_strike_price numeric`).catch((e) => {
     console.warn("Could not ensure backtest_positions.short_strike_price column:", String(e));
   });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS short_strike_price numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.short_strike_price column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS spread_net_debit numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.spread_net_debit column:", String(e));
+  });
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
       id text PRIMARY KEY,
@@ -5309,6 +5342,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   let backtestMonitorRunning = false;
   /** Process memory only: position id → short strike for internal spread marks (no DB column). */
   const liveDebitSpreadShortKByPositionId = new Map<number, number>();
+  const peakPnlByPosId: Record<number, number> = {};
+
+  function clearPostResetEntryMemory(): void {
+    liveDebitSpreadShortKByPositionId.clear();
+    for (const k of Object.keys(peakPnlByPosId)) delete peakPnlByPosId[Number(k)];
+    Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
+    Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+    invalidateTradeCaches();
+    scannerHealthCache = null;
+    dailySummaryCache = null;
+    pnlSummaryCache = null;
+    scoreBucketsCache = null;
+    sessionReviewCache = null;
+  }
 
   
   /** Persist alert + paper/backtest hooks (shared by ranked and LIVE_RANK_DISABLED paths). */
@@ -5351,77 +5398,49 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     const strikeNum = parseFloat(String(trade.strikePrice));
-    const expiry = trade.expirationDate;
     const optionTypeRaw = trade.optionType as string;
     const optionType = (
       optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
     ) as "CALL" | "PUT";
 
-    /** Journal "Debit Spread" — long quotes fetched only inside spread setup; alert row keeps scanner `premium` (no long-leg overwrite). */
+    /** Journal "Debit Spread" — same legs/expiry as GET /api/options-chain; persisted on alert + position at emit. */
     let usedDebitSpread = false;
     let spreadCommitShortK: number | null = null;
+    let spreadCommitExpiry: string | null = null;
     let netDebitQuoted: number | null = null;
     if (
       liveDebitSpreadExecutionEnabled() &&
       Number.isFinite(strikeNum) &&
-      strikeNum > 0 &&
-      expiry
+      strikeNum > 0
     ) {
       try {
-        const spotFallback = parseFloat(String(trade.stockPrice));
-        const { expGte, expLte } = getSnapshotExpirationRange();
-        const chain = await fetchSchwabOptionChain(
+        const { shortStrike, expiry: debitExpiry } = resolveDisplayDebitSpreadLegs(
           trade.symbol,
-          optionType === "CALL" ? "call" : "put",
-          expGte,
-          expLte,
-        );
-        const spot =
-          Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
-        const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
-          chain,
-          expiry,
           strikeNum,
-          spot,
           optionType,
-          8,
         );
-        let longPxBase =
-          (await fetchLiveOptionPrice(
-            trade.symbol,
-            buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
-            "entry",
-          )) ?? null;
-        for (const shortPick of shortLegCandidates) {
-          if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
-            continue;
-          }
-          const shortK = shortPick.strikePrice;
-          const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
-          /* Open vertical: pay long @ ask (`entry`), sell short @ bid/mid (`exit` / sell-side). */
-          const longPx = longPxBase;
-          const shortPx =
-            shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "exit") : null;
-          if (
-            longPx != null &&
-            shortPx != null &&
-            Number.isFinite(longPx) &&
-            Number.isFinite(shortPx) &&
-            longPx > 0 &&
-            longPx > shortPx
-          ) {
-            const nd = longPx - shortPx;
+        if (Number.isFinite(shortStrike) && shortStrike > 0 && Math.abs(shortStrike - strikeNum) > 1e-6) {
+          const occLong = buildOccTicker(trade.symbol, strikeNum, debitExpiry, optionType);
+          const occShort = buildOccTicker(trade.symbol, shortStrike, debitExpiry, optionType);
+          const [longQ, shortQ] = await Promise.all([
+            fetchLiveOptionQuote(trade.symbol, occLong),
+            fetchLiveOptionQuote(trade.symbol, occShort),
+          ]);
+          const longMid = midFromOptionQuote(longQ);
+          const shortMid = midFromOptionQuote(shortQ);
+          if (longMid != null && shortMid != null && longMid > shortMid) {
+            const nd = Math.abs(longMid - shortMid);
             if (Number.isFinite(nd) && nd > 0) {
               netDebitQuoted = nd;
               usedDebitSpread = true;
-              spreadCommitShortK = shortK;
-              break;
+              spreadCommitShortK = shortStrike;
+              spreadCommitExpiry = debitExpiry;
             }
           }
         }
-        if (!usedDebitSpread && shortLegCandidates.length > 0) {
+        if (!usedDebitSpread) {
           console.warn(
-            `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
+            `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} short=${spreadCommitShortK ?? "?"} expiry=${spreadCommitExpiry ?? getExpiryNearDays(trade.symbol, 14)}`,
           );
         }
       } catch (e) {
@@ -5429,7 +5448,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     }
 
-    const tradeForInsert = { ...trade, optionType };
+    const tradeForInsert = {
+      ...trade,
+      optionType,
+      strategy: usedDebitSpread ? "DEBIT_SPREAD" : String(trade.strategy ?? "SINGLE"),
+      shortStrikePrice:
+        usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK.toFixed(2) : undefined,
+      spreadNetDebit:
+        usedDebitSpread && netDebitQuoted != null ? netDebitQuoted.toFixed(2) : undefined,
+    };
 
     const inserted = await storage.insertTrade({
       ...tradeForInsert,
@@ -5500,6 +5527,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       inserted.id,
     ]);
 
+    const positionExpiry =
+      usedDebitSpread && spreadCommitExpiry ? spreadCommitExpiry : trade.expirationDate;
+
     const existingOpenSameContract = await db
       .select({ id: backtestPositions.id })
       .from(backtestPositions)
@@ -5509,12 +5539,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           eq(backtestPositions.symbol, trade.symbol),
           eq(backtestPositions.optionType, trade.optionType),
           eq(backtestPositions.strikePrice, trade.strikePrice),
-          eq(backtestPositions.expirationDate, trade.expirationDate),
+          eq(backtestPositions.expirationDate, positionExpiry),
+          ...(usedDebitSpread && spreadCommitShortK != null
+            ? [eq(backtestPositions.shortStrikePrice, spreadCommitShortK.toFixed(2))]
+            : []),
         ),
       )
       .limit(1);
     if (existingOpenSameContract.length > 0) {
-      console.warn(`↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice} ${trade.expirationDate}`);
+      console.warn(
+        `↩️ Skipping duplicate OPEN insert for ${trade.symbol} ${trade.optionType} ${trade.strikePrice}${usedDebitSpread && spreadCommitShortK != null ? `/${spreadCommitShortK}` : ""} ${positionExpiry}`,
+      );
     } else {
       const bp = await storage.insertBacktestPosition({
         alertId: inserted.id,
@@ -5525,7 +5560,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         shortStrikePrice:
           usedDebitSpread && spreadCommitShortK != null ? String(spreadCommitShortK.toFixed(2)) : null,
         optionIV: trade.impliedVolatility,
-        expirationDate: trade.expirationDate,
+        expirationDate: positionExpiry,
         optionType: trade.optionType,
         stockEntryPrice: String(realStockNow),
         entryPrice: entryPremium,
@@ -5844,6 +5879,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     direction?: string | null;
     stockEntryPrice?: string | null;
     shortStrikePrice?: string | null;
+    strategy?: string | null;
   }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean }> {
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
@@ -5851,28 +5887,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const symbol = pos.symbol as string;
     const optStr = String(pos.optionType ?? "");
     const isCall = optStr.toUpperCase().startsWith("C");
-
-    const shortFromDb = pos.shortStrikePrice;
-    if (pos.id != null && shortFromDb != null && String(shortFromDb).trim() !== "") {
-      const sk = parseFloat(String(shortFromDb));
-      if (Number.isFinite(sk) && sk > 0) {
-        liveDebitSpreadShortKByPositionId.set(Number(pos.id), sk);
-      }
-    }
+    const strat = String(pos.strategy ?? "").toUpperCase();
 
     let shortK: number | null = null;
-    if (pos.id != null && liveDebitSpreadExecutionEnabled()) {
-      shortK =
-        liveDebitSpreadShortKByPositionId.get(pos.id) ??
-        (await resolveDebitSpreadShortKForOpenPosition({
-          id: pos.id,
-          symbol,
-          strikePrice: pos.strikePrice,
-          expirationDate: pos.expirationDate,
-          optionType: pos.optionType,
-          stockEntryPrice: (pos as any).stockEntryPrice,
-          entryPrice: pos.entryPrice,
-        }));
+    const shortFromDb = pos.shortStrikePrice;
+    if (shortFromDb != null && String(shortFromDb).trim() !== "") {
+      const sk = parseFloat(String(shortFromDb));
+      if (Number.isFinite(sk) && sk > 0) {
+        shortK = sk;
+        if (pos.id != null) liveDebitSpreadShortKByPositionId.set(Number(pos.id), sk);
+      }
+    } else if (pos.id != null && liveDebitSpreadShortKByPositionId.has(pos.id)) {
+      shortK = liveDebitSpreadShortKByPositionId.get(pos.id)!;
     }
 
     if (
@@ -5910,6 +5936,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (POSITION_UPDATE_TRACE) {
         console.warn(`POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortK}`);
       }
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+    }
+
+    if (strat === "DEBIT_SPREAD") {
       return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
     }
 
@@ -5953,8 +5983,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     return { currentPremium: entryPremium, pnlPct: 0 };
   }
-
-  const peakPnlByPosId: Record<number, number> = {};
 
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
@@ -6370,8 +6398,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       ]);
       await setRunStartAt(new Date());
       lastLiveAlertsClearAtMs = Date.now();
-      Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
-      Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+      clearPostResetEntryMemory();
       res.json({
         ok: true,
         deleted: {
@@ -7973,13 +8000,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
     Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
-
-    invalidateTradeCaches();
-    scannerHealthCache = null;
-    dailySummaryCache = null;
-    pnlSummaryCache = null;
-    scoreBucketsCache = null;
-    sessionReviewCache = null;
+    clearPostResetEntryMemory();
 
     console.log(
       JSON.stringify({
@@ -8175,10 +8196,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       });
     }
   });
-
-  setTimeout(() => {
-    void backfillMissingSpreadShortStrikesFromChain();
-  }, 4_000);
 
   routesRegistrationComplete = true;
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);

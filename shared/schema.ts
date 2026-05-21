@@ -29,6 +29,10 @@ export const optionTrades = pgTable("option_trades", {
   premium: numeric("premium").notNull(),
   tradeType: text("trade_type").notNull(), // BUY or SELL
   strategy: text("strategy").default("SINGLE").notNull(),
+  /** Short leg strike for debit/credit spread alerts (null for SINGLE). */
+  shortStrikePrice: numeric("short_strike_price"),
+  /** Net debit per share for debit spread alerts (null for SINGLE). */
+  spreadNetDebit: numeric("spread_net_debit"),
   stockPrice: numeric("stock_price"),
   openingHigh: numeric("opening_high"),
   openingLow: numeric("opening_low"),
