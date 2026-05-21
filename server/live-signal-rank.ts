@@ -456,7 +456,7 @@ function roundUsd(v: number): number {
 async function getDailyAlertAllocatedUsd(db: Db, etDate: string): Promise<number> {
   const [row] = await db
     .select({
-      s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
+      s: sql<number>`coalesce(sum((coalesce(${optionTrades.expectedPrice}, ${optionTrades.premium}))::numeric * 100), 0)::float`,
     })
     .from(optionTrades)
     .where(

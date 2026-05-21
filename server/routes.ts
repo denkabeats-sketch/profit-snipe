@@ -5313,23 +5313,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     }
 
-    let tradeForInsert: any =
-      usedDebitSpread && netDebitQuoted != null
-        ? {
-            ...trade,
-            premium: netDebitQuoted.toFixed(2),
-            strategy: "SINGLE",
-            tradeType: "BUY",
-            optionType,
-          }
-        : freshPremiumLong != null
-          ? {
-              ...trade,
-              premium: freshPremiumLong.toFixed(2),
-              strategy: "SINGLE",
-              optionType,
-            }
-          : { ...trade, strategy: "SINGLE", optionType };
+    const longPxForAlert =
+      freshPremiumLong != null && Number.isFinite(freshPremiumLong) && freshPremiumLong > 0
+        ? freshPremiumLong
+        : parseFloat(String(trade.premium ?? "0"));
+    const longPremStr =
+      Number.isFinite(longPxForAlert) && longPxForAlert > 0
+        ? longPxForAlert.toFixed(2)
+        : String(trade.premium ?? "0");
+
+    const tradeForInsert: any = {
+      ...trade,
+      premium: longPremStr,
+      strategy: "SINGLE",
+      tradeType: "BUY",
+      optionType,
+      ...(usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
+        ? { expectedPrice: netDebitQuoted.toFixed(2) }
+        : { expectedPrice: null }),
+    };
 
     const inserted = await storage.insertTrade({
       ...tradeForInsert,
@@ -5352,8 +5354,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const rawEntryDebit =
       usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
         ? netDebitQuoted
-        : freshPremiumLong != null
-          ? freshPremiumLong
+        : Number.isFinite(longPxForAlert) && longPxForAlert > 0
+          ? longPxForAlert
           : tradeForInsert.premium != null
             ? parseFloat(String(tradeForInsert.premium))
             : NaN;
