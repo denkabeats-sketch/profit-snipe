@@ -5317,27 +5317,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       freshPremiumLong != null && Number.isFinite(freshPremiumLong) && freshPremiumLong > 0
         ? freshPremiumLong
         : parseFloat(String(trade.premium ?? "0"));
-    const longPremStr =
-      Number.isFinite(longPxForAlert) && longPxForAlert > 0
-        ? longPxForAlert.toFixed(2)
-        : String(trade.premium ?? "0");
 
+    // Alert row: unchanged scanner contract + premium (same object the feed always showed).
     const tradeForInsert: any = {
       ...trade,
-      premium: longPremStr,
       strategy: "SINGLE",
       tradeType: "BUY",
       optionType,
-      ...(usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
-        ? { expectedPrice: netDebitQuoted.toFixed(2) }
-        : { expectedPrice: null }),
+      premium: trade.premium,
     };
 
     const inserted = await storage.insertTrade({
       ...tradeForInsert,
       rankScore,
       rankLabel,
-      alertMode: "HIGH CONFIDENCE",
     });
     console.warn(
       usedDebitSpread && spreadCommitShortK != null
@@ -5356,9 +5349,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ? netDebitQuoted
         : Number.isFinite(longPxForAlert) && longPxForAlert > 0
           ? longPxForAlert
-          : tradeForInsert.premium != null
-            ? parseFloat(String(tradeForInsert.premium))
-            : NaN;
+          : parseFloat(String(trade.premium ?? "0"));
 
     const entryPremiumNumber = !Number.isNaN(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : 1.0;
 
