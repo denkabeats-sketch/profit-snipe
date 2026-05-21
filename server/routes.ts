@@ -5292,18 +5292,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
     ) as "CALL" | "PUT";
 
-    // Restore pre-change behavior: refresh long-leg at emit time for the stored row (scanner object + live premium).
-    let freshPremium: number | null = null;
-    try {
-      if (Number.isFinite(strikeNum) && expiry) {
-        const occTickerLong = buildOccTicker(trade.symbol, strikeNum, expiry, optionType);
-        freshPremium = await fetchLiveOptionPrice(trade.symbol, occTickerLong, "entry");
-      }
-    } catch (e) {
-      console.warn(`Premium refresh failed for ${trade?.symbol}: ${(e as Error).message}`);
-    }
-
-    /** Journal "Debit Spread" — sizing only; alert row stays a single long strike (same as before spread work). */
+    /** Journal "Debit Spread" — long quotes fetched only inside spread setup; alert row keeps scanner `premium` (no long-leg overwrite). */
     let usedDebitSpread = false;
     let spreadCommitShortK: number | null = null;
     let netDebitQuoted: number | null = null;
@@ -5332,15 +5321,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           optionType,
           8,
         );
-        let longPxBase = freshPremium;
-        if (longPxBase == null || longPxBase <= 0) {
-          longPxBase =
-            (await fetchLiveOptionPrice(
-              trade.symbol,
-              buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
-              "entry",
-            )) ?? null;
-        }
+        let longPxBase =
+          (await fetchLiveOptionPrice(
+            trade.symbol,
+            buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
+            "entry",
+          )) ?? null;
         for (const shortPick of shortLegCandidates) {
           if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
             continue;
@@ -5378,10 +5364,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     }
 
-    const tradeForInsert =
-      freshPremium != null && Number.isFinite(freshPremium) && freshPremium > 0
-        ? { ...trade, premium: freshPremium.toFixed(2), optionType }
-        : { ...trade, optionType };
+    const tradeForInsert = { ...trade, optionType };
 
     const inserted = await storage.insertTrade({
       ...tradeForInsert,
@@ -5398,28 +5381,43 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     const direction = "LONG";
     const livePrices = await fetchLivePrices();
-    const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
+    let realStockNow = livePrices[trade.symbol];
+    if (!Number.isFinite(realStockNow) || !(realStockNow > 0)) {
+      const fetched = await fetchPriceForSymbol(trade.symbol);
+      if (fetched != null && Number.isFinite(fetched) && fetched > 0) {
+        realStockNow = fetched;
+      }
+    }
+    if (!Number.isFinite(realStockNow) || !(realStockNow > 0)) {
+      const sp = parseFloat(String(trade.stockPrice));
+      if (Number.isFinite(sp) && sp > 0) {
+        realStockNow = sp;
+      }
+    }
 
-    const longPxForAlert =
-      freshPremium != null && Number.isFinite(freshPremium) && freshPremium > 0
-        ? freshPremium
-        : parseFloat(String(trade.premium ?? "0"));
+    const scannerPremium = parseFloat(String(trade.premium ?? "0"));
 
     const rawEntryDebit =
       usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
         ? netDebitQuoted
-        : Number.isFinite(longPxForAlert) && longPxForAlert > 0
-          ? longPxForAlert
-          : parseFloat(String(tradeForInsert.premium ?? "0"));
+        : Number.isFinite(scannerPremium) && scannerPremium > 0
+          ? scannerPremium
+          : NaN;
 
-    const entryPremiumNumber = !Number.isNaN(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : 1.0;
+    const entryPremiumNumber = Number.isFinite(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : NaN;
+    const skipBookPricing = !Number.isFinite(entryPremiumNumber) || entryPremiumNumber <= 0;
+    const skipBookStock = !Number.isFinite(realStockNow) || !(realStockNow > 0);
+    const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(2) : "0.00";
 
-    const entryPremium = entryPremiumNumber.toFixed(2);
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
     if (!openBookRow) {
       console.warn(
         `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_SINGLE_POSITIONS=1 to open single-leg rows`,
+      );
+    } else if (skipBookPricing || skipBookStock) {
+      console.warn(
+        `OPEN_BOOK_SKIP_BAD_MARK symbol=${trade.symbol} alertId=${inserted.id} bad_premium=${skipBookPricing} bad_stock=${skipBookStock} rawDebit=${String(rawEntryDebit)} stock=${String(realStockNow)}`,
       );
     } else {
     await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
