@@ -92,6 +92,8 @@ export const backtestPositions = pgTable("backtest_positions", {
   symbol: text("symbol").notNull(),
   direction: text("direction").notNull(),        // LONG | SHORT
   strategy: text("strategy").notNull(),          // SINGLE | DEBIT_SPREAD | CREDIT_SPREAD
+  /** Short leg strike for spreads (null for SINGLE). Long leg remains `strike_price`. */
+  shortStrikePrice: numeric("short_strike_price"),
   // Option repricing fields — kept for compatibility with historical modules; live engine
   // uses live Schwab option quotes for repricing where available, no internal pricing model.
   strikePrice: numeric("strike_price"),

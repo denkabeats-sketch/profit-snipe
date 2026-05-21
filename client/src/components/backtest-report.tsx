@@ -64,7 +64,9 @@ interface BrokerOrderWithAlert {
   } | null;
   position: {
     status: string;
+    strategy?: string | null;
     strikePrice: string | null;
+    shortStrikePrice?: string | null;
     expirationDate: string | null;
     pnlPct: number | null;
     exitReason: string | null;
@@ -139,6 +141,38 @@ function formatExp(value: string | null | undefined): string {
 
 function expTitle(): string {
   return "Expiration (OCC date). Includes weekly cycles — not only 3rd Friday monthlies.";
+}
+
+function fmtStrikeCell(n: string | number | null | undefined): string {
+  if (n == null || n === "") return "";
+  const v = typeof n === "number" ? n : parseFloat(String(n));
+  return Number.isFinite(v) ? v.toFixed(2) : String(n);
+}
+
+/**
+ * Open/closed tables: show long strike, or `long / short` when both persisted on the position (real DB).
+ */
+function displayPositionStrikes(p: BacktestPosition): string {
+  const long = fmtStrikeCell(p.strikePrice as string | null);
+  if (!long) return "—";
+  if (p.strategy === "DEBIT_SPREAD" || p.strategy === "CREDIT_SPREAD") {
+    const sh = p.shortStrikePrice != null ? fmtStrikeCell(p.shortStrikePrice as string | null) : "";
+    if (sh !== "") return `${long} / ${sh}`;
+  }
+  return long;
+}
+
+function displayBrokerOrderStrikes(o: BrokerOrderWithAlert): string {
+  const pos = o.position;
+  const alert = o.alert;
+  const long = fmtStrikeCell((pos?.strikePrice ?? alert?.strikePrice) as string | null);
+  if (!long) return "—";
+  const strat = pos?.strategy ?? "";
+  if ((strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD") && pos?.shortStrikePrice) {
+    const sh = fmtStrikeCell(pos.shortStrikePrice);
+    if (sh !== "") return `${long} / ${sh}`;
+  }
+  return long;
 }
 
 const OPTION_MULTIPLIER = 100;
@@ -684,7 +718,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <th className="text-left px-3 py-2">Symbol</th>
                             <th className="text-left px-3 py-2">Dir</th>
                             <th className="text-left px-3 py-2">Strategy</th>
-                            <th className="text-right px-3 py-2">Strike</th>
+                            <th
+                              className="text-right px-3 py-2"
+                              title="Long strike; spreads show long / short (from book)."
+                            >
+                              Strikes
+                            </th>
                             <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                             <th className="text-right px-3 py-2">Entry</th>
                             <th className="text-right px-3 py-2" title="Debit at entry: premium × 100 (1 contract)">Invested</th>
@@ -706,7 +745,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
                                 <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
                                 <td className="px-3 py-2 text-muted-foreground">{strategyLabel[p.strategy] ?? p.strategy}</td>
-                                <td className="px-3 py-2 text-right font-mono">{p.strikePrice ?? "—"}</td>
+                                <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
                                 <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                 <td className="px-3 py-2 text-right font-mono">${entry.toFixed(2)}</td>
                                 <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(inv)}</td>
@@ -755,7 +794,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <tr>
                               <th className="text-left px-3 py-2">Symbol</th>
                               <th className="text-left px-3 py-2">Dir</th>
-                              <th className="text-right px-3 py-2">Strike</th>
+                              <th
+                                className="text-right px-3 py-2"
+                                title="Long strike; spreads show long / short (from book)."
+                              >
+                                Strikes
+                              </th>
                               <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                               <th className="text-right px-3 py-2">Entry</th>
                               <th className="text-right px-3 py-2" title="premium × 100">Invested</th>
@@ -772,7 +816,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
                                   <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
                                   <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
-                                  <td className="px-3 py-2 text-right font-mono">{p.strikePrice ?? "—"}</td>
+                                  <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
                                   <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
                                   <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(p.entryPrice))}</td>
@@ -835,7 +879,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     <th className="text-left px-3 py-2">Time (ET)</th>
                     <th className="text-left px-3 py-2">Symbol</th>
                     <th className="text-left px-3 py-2">Side</th>
-                    <th className="text-right px-3 py-2">Strike</th>
+                    <th className="text-right px-3 py-2" title="Long / short strikes when spread (from book).">
+                      Strikes
+                    </th>
                     <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
                     <th className="text-right px-3 py-2">Qty</th>
                     <th className="text-right px-3 py-2">Entry</th>
@@ -866,7 +912,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           {o.side}
                         </span>
                       </td>
-                      <td className="px-3 py-2 text-right font-mono">{o.position?.strikePrice ?? o.alert?.strikePrice ?? "—"}</td>
+                      <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayBrokerOrderStrikes(o)}</td>
                       <td className="px-3 py-2 text-right font-mono">{formatExp(o.position?.expirationDate ?? o.alert?.expirationDate ?? null)}</td>
                       <td className="px-3 py-2 text-right font-mono">{o.quantity}</td>
                       <td className="px-3 py-2 text-right font-mono">${Number(o.fillPrice).toFixed(2)}</td>

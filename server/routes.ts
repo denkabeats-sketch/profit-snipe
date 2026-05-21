@@ -4140,6 +4140,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_option_trades_symbol ON option_trades(symbol)`).catch((e) => {
     console.warn("Could not ensure option_trades.symbol index:", String(e));
   });
+  await db.execute(sql`ALTER TABLE backtest_positions ADD COLUMN IF NOT EXISTS short_strike_price numeric`).catch((e) => {
+    console.warn("Could not ensure backtest_positions.short_strike_price column:", String(e));
+  });
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
       id text PRIMARY KEY,
@@ -4791,10 +4794,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       : [];
     const linkedPositions = ids.length > 0
       ? await db.select({
+          id: backtestPositions.id,
           alertId: backtestPositions.alertId,
           symbol: backtestPositions.symbol,
           status: backtestPositions.status,
+          strategy: backtestPositions.strategy,
           strikePrice: backtestPositions.strikePrice,
+          shortStrikePrice: backtestPositions.shortStrikePrice,
           expirationDate: backtestPositions.expirationDate,
           optionType: backtestPositions.optionType,
           optionIV: backtestPositions.optionIV,
@@ -4803,6 +4809,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           exitReason: backtestPositions.exitReason,
           exitPrice: backtestPositions.exitPrice,
           currentPrice: backtestPositions.currentPrice,
+          stockEntryPrice: backtestPositions.stockEntryPrice,
         }).from(backtestPositions).where(inArray(backtestPositions.alertId, ids))
       : [];
     const alertById = new Map(alerts.map((a) => [a.id, a]));
@@ -4825,12 +4832,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           }
           try {
             const { currentPremium, pnlPct } = await repriceOptionPositionAsync({
+              id: Number(pos.id),
               entryPrice: pos.entryPrice != null ? String(pos.entryPrice) : null,
               strikePrice: pos.strikePrice != null ? String(pos.strikePrice) : null,
               optionIV: pos.optionIV != null ? String(pos.optionIV) : null,
               expirationDate: pos.expirationDate != null ? String(pos.expirationDate) : null,
               optionType: pos.optionType != null ? String(pos.optionType) : null,
               symbol: String(pos.symbol),
+              stockEntryPrice: pos.stockEntryPrice != null ? String(pos.stockEntryPrice) : null,
+              shortStrikePrice: pos.shortStrikePrice != null ? String(pos.shortStrikePrice) : null,
             });
             out = {
               ...out,
@@ -4859,7 +4869,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         alert: alertById.get(o.sourceAlertId) ?? null,
         position: pos ? {
           status: String(pos.status),
+          strategy: pos.strategy != null ? String(pos.strategy) : null,
           strikePrice: pos.strikePrice != null ? String(pos.strikePrice) : null,
+          shortStrikePrice: pos.shortStrikePrice != null ? String(pos.shortStrikePrice) : null,
           expirationDate: pos.expirationDate ? String(pos.expirationDate) : null,
           pnlPct,
           exitReason: pos.exitReason ? String(pos.exitReason) : null,
@@ -5430,6 +5442,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         direction,
         strategy: positionStrategy,
         strikePrice: trade.strikePrice,
+        shortStrikePrice:
+          usedDebitSpread && spreadCommitShortK != null ? String(spreadCommitShortK.toFixed(2)) : null,
         optionIV: trade.impliedVolatility,
         expirationDate: trade.expirationDate,
         optionType: trade.optionType,
@@ -5708,6 +5722,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     optionType?: string | null;
     symbol?: string | null;
     direction?: string | null;
+    stockEntryPrice?: string | null;
+    shortStrikePrice?: string | null;
   }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean }> {
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
@@ -5715,6 +5731,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const symbol = pos.symbol as string;
     const optStr = String(pos.optionType ?? "");
     const isCall = optStr.toUpperCase().startsWith("C");
+
+    const shortFromDb = pos.shortStrikePrice;
+    if (pos.id != null && shortFromDb != null && String(shortFromDb).trim() !== "") {
+      const sk = parseFloat(String(shortFromDb));
+      if (Number.isFinite(sk) && sk > 0) {
+        liveDebitSpreadShortKByPositionId.set(Number(pos.id), sk);
+      }
+    }
 
     let shortK: number | null = null;
     if (pos.id != null && liveDebitSpreadExecutionEnabled()) {
