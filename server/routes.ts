@@ -1831,7 +1831,11 @@ function chainExpirationMatches(chainExp: string, targetExpiration: string): boo
   return chainExp.trim().slice(0, 10) === String(targetExpiration).trim().slice(0, 10);
 }
 
-/** When true (default): ranked alerts persist as DEBIT_SPREAD execution (short leg quoted at commit); set LIVE_DEBIT_SPREAD_EXECUTION=0 to revert to SINGLE. */
+/**
+ * Auto-execution matches the journal "Debit Spread" choice: size entries/prices as a vertical debit
+ * when chain+quotes resolve (same long strike as the scanner alert). Set LIVE_DEBIT_SPREAD_EXECUTION=0
+ * to size single-leg from the long quote only.
+ */
 function liveDebitSpreadExecutionEnabled(): boolean {
   const v = process.env.LIVE_DEBIT_SPREAD_EXECUTION;
   if (v == null || v === "") return true;
@@ -5236,26 +5240,27 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return false;
     }
 
-    let usedDebitSpread = false;
-    let spreadCommitShortK: number | null = null;
-
     const strikeNum = parseFloat(String(trade.strikePrice));
     const expiry = trade.expirationDate;
     const optionTypeRaw = trade.optionType as string;
     const optionType = (
       optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
     ) as "CALL" | "PUT";
-    let freshPremiumLong: number | null = null;
 
+    // Restore pre-change behavior: refresh long-leg at emit time for the stored row (scanner object + live premium).
+    let freshPremium: number | null = null;
     try {
       if (Number.isFinite(strikeNum) && expiry) {
         const occTickerLong = buildOccTicker(trade.symbol, strikeNum, expiry, optionType);
-        freshPremiumLong = await fetchLiveOptionPrice(trade.symbol, occTickerLong, "entry");
+        freshPremium = await fetchLiveOptionPrice(trade.symbol, occTickerLong, "entry");
       }
     } catch (e) {
       console.warn(`Premium refresh failed for ${trade?.symbol}: ${(e as Error).message}`);
     }
 
+    /** Journal "Debit Spread" — sizing only; alert row stays a single long strike (same as before spread work). */
+    let usedDebitSpread = false;
+    let spreadCommitShortK: number | null = null;
     let netDebitQuoted: number | null = null;
     if (
       liveDebitSpreadExecutionEnabled() &&
@@ -5282,7 +5287,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ) {
           const shortK = shortPick.strikePrice;
           const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
-          let longPx = freshPremiumLong;
+          let longPx = freshPremium;
           if (longPx == null || longPx <= 0) {
             longPx =
               (await fetchLiveOptionPrice(
@@ -5313,35 +5318,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
     }
 
-    const longPxForAlert =
-      freshPremiumLong != null && Number.isFinite(freshPremiumLong) && freshPremiumLong > 0
-        ? freshPremiumLong
-        : parseFloat(String(trade.premium ?? "0"));
+    const tradeForInsert =
+      freshPremium != null && Number.isFinite(freshPremium) && freshPremium > 0
+        ? { ...trade, premium: freshPremium.toFixed(2), optionType }
+        : { ...trade, optionType };
 
-    // Persist only `option_trades` columns (no stray scanner fields / duplicate keys to PG).
     const inserted = await storage.insertTrade({
-      symbol: String(trade.symbol),
-      strikePrice: trade.strikePrice,
-      expirationDate: trade.expirationDate,
-      optionType,
-      volume: Number(trade.volume),
-      openInterest: Number(trade.openInterest),
-      impliedVolatility: trade.impliedVolatility,
-      gamma: trade.gamma,
-      premium: trade.premium,
-      // Match historical feed: long alerts always show as BUY (scanner uses SELL for long puts).
-      tradeType: "BUY",
-      strategy: "SINGLE",
-      stockPrice: trade.stockPrice ?? undefined,
-      openingHigh: trade.openingHigh ?? undefined,
-      openingLow: trade.openingLow ?? undefined,
-      filterHits: trade.filterHits,
+      ...tradeForInsert,
       rankScore,
       rankLabel,
     });
     console.warn(
       usedDebitSpread && spreadCommitShortK != null
-        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} internal=debit_spread short=${spreadCommitShortK}`
+        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK}`
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
     );
     lastAlertTime[trade.symbol] = Date.now();
@@ -5351,16 +5340,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const livePrices = await fetchLivePrices();
     const realStockNow = livePrices[trade.symbol] ?? parseFloat(trade.stockPrice);
 
+    const longPxForAlert =
+      freshPremium != null && Number.isFinite(freshPremium) && freshPremium > 0
+        ? freshPremium
+        : parseFloat(String(trade.premium ?? "0"));
+
     const rawEntryDebit =
       usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
         ? netDebitQuoted
         : Number.isFinite(longPxForAlert) && longPxForAlert > 0
           ? longPxForAlert
-          : parseFloat(String(trade.premium ?? "0"));
+          : parseFloat(String(tradeForInsert.premium ?? "0"));
 
     const entryPremiumNumber = !Number.isNaN(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : 1.0;
 
     const entryPremium = entryPremiumNumber.toFixed(2);
+    const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
 
     void appendTradeToSheet([
@@ -5396,7 +5391,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         alertId: inserted.id,
         symbol: trade.symbol,
         direction,
-        strategy: "SINGLE",
+        strategy: positionStrategy,
         strikePrice: trade.strikePrice,
         optionIV: trade.impliedVolatility,
         expirationDate: trade.expirationDate,
@@ -5416,7 +5411,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       console.log(
         usedDebitSpread && spreadCommitShortK != null
-          ? `📊 Live opened (internal debit spread) ${direction} ${trade.symbol} ${trade.optionType} net ~$${entryPremium} strike ${trade.strikePrice} short ${spreadCommitShortK} stock $${realStockNow.toFixed(2)}`
+          ? `📊 Live opened (debit spread / journal) ${direction} ${trade.symbol} ${trade.optionType} net ~$${entryPremium} strike ${trade.strikePrice} short ${spreadCommitShortK} stock $${realStockNow.toFixed(2)}`
           : `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
       );
     }

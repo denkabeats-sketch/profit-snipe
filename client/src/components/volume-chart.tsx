@@ -61,7 +61,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
 
   // Log-trade form state
   const [logFormOpen, setLogFormOpen] = useState(false);
-  const [logStrategy, setLogStrategy] = useState<"SINGLE" | "CREDIT_SPREAD" | "DEBIT_SPREAD">("SINGLE");
+  const [logStrategy, setLogStrategy] = useState<"SINGLE" | "CREDIT_SPREAD" | "DEBIT_SPREAD">("DEBIT_SPREAD");
   const [logContracts, setLogContracts] = useState(1);
   const [logEntryPrice, setLogEntryPrice] = useState("");
   const [logMidPrice, setLogMidPrice] = useState<string | null>(null); // mid price for slippage comparison
