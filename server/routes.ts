@@ -34,7 +34,7 @@ import {
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
-import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max } from "drizzle-orm";
+import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max, isNull } from "drizzle-orm";
 import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { startBacktestJob, backtestJob } from "./historical-backtest";
@@ -1840,6 +1840,17 @@ function liveDebitSpreadExecutionEnabled(): boolean {
   const v = process.env.LIVE_DEBIT_SPREAD_EXECUTION;
   if (v == null || v === "") return true;
   return v !== "0" && String(v).toLowerCase() !== "false";
+}
+
+/**
+ * When true (default), ranked alerts still persist to the feed, but paper/backtest book opens only
+ * if a debit vertical is fully quoted. Prevents "Single Stock" rows from the auto path.
+ * Set LIVE_OPEN_SINGLE_POSITIONS=1 to also open single-leg positions when spread setup fails.
+ */
+function liveOpenDebitSpreadOnly(): boolean {
+  const v = process.env.LIVE_OPEN_SINGLE_POSITIONS;
+  if (v === "1" || String(v).toLowerCase() === "true") return false;
+  return true;
 }
 
 /**
@@ -5405,6 +5416,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     const entryPremium = entryPremiumNumber.toFixed(2);
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
+    const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
+    if (!openBookRow) {
+      console.warn(
+        `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_SINGLE_POSITIONS=1 to open single-leg rows`,
+      );
+    } else {
     await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
 
     void appendTradeToSheet([
@@ -5465,6 +5482,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           ? `📊 Live opened (debit spread / journal) ${direction} ${trade.symbol} ${trade.optionType} net ~$${entryPremium} strike ${trade.strikePrice} short ${spreadCommitShortK} stock $${realStockNow.toFixed(2)}`
           : `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
       );
+    }
     }
     return true;
   }
@@ -5709,6 +5727,45 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return shortK;
     } catch {
       return null;
+    }
+  }
+
+  /** Fills `short_strike_price` for older OPEN debit spreads using live chain (same resolver as runtime). */
+  async function backfillMissingSpreadShortStrikesFromChain(): Promise<void> {
+    try {
+      const rows = await db
+        .select()
+        .from(backtestPositions)
+        .where(
+          and(
+            eq(backtestPositions.status, "OPEN"),
+            eq(backtestPositions.strategy, "DEBIT_SPREAD"),
+            isNull(backtestPositions.shortStrikePrice),
+          ),
+        );
+      for (const p of rows) {
+        const pid = Number(p.id);
+        if (!Number.isFinite(pid)) continue;
+        const sk = await resolveDebitSpreadShortKForOpenPosition({
+          id: pid,
+          symbol: String(p.symbol ?? ""),
+          strikePrice: p.strikePrice,
+          expirationDate: p.expirationDate,
+          optionType: p.optionType,
+          stockEntryPrice: p.stockEntryPrice,
+          entryPrice: p.entryPrice,
+        });
+        if (sk != null && Number.isFinite(sk) && sk > 0) {
+          await db
+            .update(backtestPositions)
+            .set({ shortStrikePrice: sk.toFixed(2) })
+            .where(eq(backtestPositions.id, pid));
+          liveDebitSpreadShortKByPositionId.set(pid, sk);
+          console.warn(`BACKFILL_SPREAD_SHORT id=${pid} symbol=${p.symbol} short=${sk}`);
+        }
+      }
+    } catch (e) {
+      console.warn(`backfillMissingSpreadShortStrikesFromChain: ${(e as Error).message}`);
     }
   }
 
@@ -8044,6 +8101,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       });
     }
   });
+
+  setTimeout(() => {
+    void backfillMissingSpreadShortStrikesFromChain();
+  }, 4_000);
 
   routesRegistrationComplete = true;
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);

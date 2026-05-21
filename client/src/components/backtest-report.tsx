@@ -158,6 +158,7 @@ function displayPositionStrikes(p: BacktestPosition): string {
   if (p.strategy === "DEBIT_SPREAD" || p.strategy === "CREDIT_SPREAD") {
     const sh = p.shortStrikePrice != null ? fmtStrikeCell(p.shortStrikePrice as string | null) : "";
     if (sh !== "") return `${long} / ${sh}`;
+    return `${long} / —`;
   }
   return long;
 }
@@ -171,6 +172,9 @@ function displayBrokerOrderStrikes(o: BrokerOrderWithAlert): string {
   if ((strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD") && pos?.shortStrikePrice) {
     const sh = fmtStrikeCell(pos.shortStrikePrice);
     if (sh !== "") return `${long} / ${sh}`;
+  }
+  if (strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD") {
+    return `${long} / —`;
   }
   return long;
 }
