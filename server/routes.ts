@@ -2868,6 +2868,14 @@ function isOrbLockedSymbol(symbol: string): boolean {
   );
 }
 
+/** Same bounds the ORB status endpoint uses: locked Schwab/session ORB, or opening-window tick accumulation. */
+function getOrbBoundsForScanner(symbol: string): { high: number; low: number } | null {
+  if (isOrbLockedSymbol(symbol)) {
+    return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
+  }
+  return orbBoundsFromRuntimeMaps(symbol);
+}
+
 /** Prefer Schwab candle ORB when available; until then retry. Live tick accumulation may fill gaps. */
 function promoteOrbFromLiveAccum(minutesSinceOpen: number): number {
   if (minutesSinceOpen < 15) return 0;
@@ -3283,9 +3291,9 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }
   }
 
-  const activeSymbols = SYMBOLS.filter((s) => isOrbLockedSymbol(s));
+  const activeSymbols = SYMBOLS.filter((s) => getOrbBoundsForScanner(s) != null);
   if (activeSymbols.length === 0) {
-    if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrades: 0 active symbols (ORB not locked or no prices)");
+    if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrades: 0 active symbols (no ORB bounds yet)");
     return [];
   }
 
@@ -3359,9 +3367,14 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       const b = emptyScannerBlockTally();
       let sigDelta = 0;
 
-    // ── ORB GATE: already guaranteed by activeSymbols filter above ──
-    const orbHigh = lockedOrbHigh[symbol]!;
-    const orbLow  = lockedOrbLow[symbol]!;
+    // ── ORB GATE: same bounds as ORB tracker (locked or opening-range ticks via `getOrbBoundsForScanner`).
+    const ob = getOrbBoundsForScanner(symbol);
+    if (!ob || !(ob.high > 0) || !(ob.low > 0) || ob.high < ob.low) {
+      b.noBar++;
+      return { trade: null, b, sigDelta };
+    }
+    const orbHigh = ob.high;
+    const orbLow = ob.low;
 
     // ── PRICE GATE: prefer last CLOSED 5m bar; if Schwab returns none but spot is valid, use spot as OHLC (ORB already locked).
     let lastClosedBar = await getLastFiveMinuteBar(symbol);
@@ -5955,12 +5968,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           continue;
         }
         const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync(pos as any);
+        if (!fromLive) {
+          continue;
+        }
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
         peakPnlByPosId[pos.id] = peak;
 
+        const strat = String(pos.strategy ?? "").toUpperCase();
+        const hasShortDb =
+          pos.shortStrikePrice != null && String(pos.shortStrikePrice).trim() !== "";
         const isDebitSpreadOpen =
-          pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id));
+          strat === "DEBIT_SPREAD" ||
+          hasShortDb ||
+          (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
 
         const trailArmPct = isDebitSpreadOpen ? spreadTrailArmPct : exitCfg.trailActivatePct;
         const preTrailBankPct = isDebitSpreadOpen ? spreadPreTrailPct : exitCfg.preTrailTakeProfitPct;
