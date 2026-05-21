@@ -2470,6 +2470,8 @@ interface FiveMinBar {
   close: number;
   high: number;
   low: number;
+  /** When set: candle end time (ms). Used to drop stale history when the API omits recent bars. */
+  barEndMs?: number;
 }
 
 interface FiveMinBarExt extends FiveMinBar {
@@ -2513,12 +2515,15 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
     withT.sort((a, b) => a.t - b.t);
     const closedBars = withT.filter((x) => x.t < now - FIVE_MIN_MS);
     if (closedBars.length === 0) return null;
-    const last = closedBars[closedBars.length - 1].b;
+    const lastEntry = closedBars[closedBars.length - 1];
+    const last = lastEntry.b;
+    const barStartMs = lastEntry.t;
+    const barEndMs = barStartMs + FIVE_MIN_MS;
     const close = Number(last.close ?? last.c);
     const high = Number(last.high ?? last.h);
     const low = Number(last.low ?? last.l);
     if (!Number.isFinite(close) || !Number.isFinite(high) || !Number.isFinite(low)) return null;
-    return { close, high, low };
+    return { close, high, low, barEndMs };
   } catch {
     return null;
   }
@@ -3136,6 +3141,12 @@ const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerCycleAt = 0;
 /** Rotates which symbol is processed first each scan so `SYMBOLS` order does not always favor the front of the list. */
 let scannerSymbolOrderRotation = 0;
+/** When admin archives alerts via /api/trades/clear — used to block stale/synthetic bar replay. */
+let lastLiveAlertsClearAtMs = 0;
+/** If Schwab's last *closed* 5m candle ended longer ago than this, do not qualify (avoids hours-old bars). */
+const SCANNER_MAX_CLOSED_BAR_AGE_MS = 25 * 60 * 1000;
+/** After clear, do not use spot-only synthetic "bar" for this long (stops immediate duplicate junk emits). */
+const POST_CLEAR_SYNTHETIC_BAR_BLOCK_MS = 15 * 60 * 1000;
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
 // Computes the average intraday drift across all priced symbols vs. session open.
@@ -3388,9 +3399,26 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       }
     }
     if (!lastClosedBar && Number.isFinite(S) && S != null && S > 0) {
-      lastClosedBar = { close: S, high: S, low: S };
+      // Spot-only "bar" after admin clear caused instant duplicate emits; block briefly so the next emit needs real candles or a fresh cycle.
+      if (
+        lastLiveAlertsClearAtMs > 0 &&
+        Date.now() - lastLiveAlertsClearAtMs < POST_CLEAR_SYNTHETIC_BAR_BLOCK_MS
+      ) {
+        b.noBar++;
+        return { trade: null, b, sigDelta };
+      }
+      lastClosedBar = { close: S, high: S, low: S, barEndMs: Date.now() };
     }
     if (!lastClosedBar) { b.noBar++; return { trade: null, b, sigDelta }; }
+    const beMs = lastClosedBar.barEndMs;
+    if (
+      typeof beMs === "number" &&
+      Number.isFinite(beMs) &&
+      Date.now() - beMs > SCANNER_MAX_CLOSED_BAR_AGE_MS
+    ) {
+      b.noBar++;
+      return { trade: null, b, sigDelta };
+    }
     if (!Number.isFinite(S) || S == null || S <= 0) {
       b.noBar++;
       return { trade: null, b, sigDelta };
@@ -5298,6 +5326,30 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return false;
     }
 
+    try {
+      const optNorm = String(trade?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+      const dup = await db
+        .select({ id: optionTrades.id })
+        .from(optionTrades)
+        .where(
+          and(
+            eq(optionTrades.symbol, trade.symbol),
+            eq(optionTrades.optionType, optNorm),
+            gt(optionTrades.timestamp, new Date(Date.now() - ALERT_COOLDOWN_MS)),
+            optionTradeIsVisible(),
+          ),
+        )
+        .limit(1);
+      if (dup.length > 0) {
+        console.warn(
+          `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=dedupe symbol+direction within cooldown`,
+        );
+        return false;
+      }
+    } catch (e) {
+      console.warn(`ALERT_COMMIT_DEDUPE_QUERY_FAIL ${(e as Error).message}`);
+    }
+
     const strikeNum = parseFloat(String(trade.strikePrice));
     const expiry = trade.expirationDate;
     const optionTypeRaw = trade.optionType as string;
@@ -6317,6 +6369,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         db.delete(brokerPaperOrders).returning({ id: brokerPaperOrders.id }),
       ]);
       await setRunStartAt(new Date());
+      lastLiveAlertsClearAtMs = Date.now();
       Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
       Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
       res.json({
@@ -7894,6 +7947,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         lastTickAgeMs,
       }),
     );
+
+    lastLiveAlertsClearAtMs = Date.now();
 
     let rowsArchived = 0;
     try {
