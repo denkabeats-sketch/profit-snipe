@@ -19,6 +19,12 @@ import {
   clearPendingCapitalReservations,
   ALERT_SYSTEM_VERSION,
 } from "./live-signal-rank";
+import {
+  creditSpreadMetrics,
+  debitSpreadMetrics,
+  legMid,
+  spreadWidthUsd,
+} from "@shared/spread-math";
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
 import {
@@ -1630,6 +1636,19 @@ async function buildContractCache() {
     await sleep(200);
   }
   contractCacheBuilt = true;
+}
+
+/** Lazy-load Schwab strike/expiry cache for one symbol (options-chain / spread legs). */
+async function ensureContractCacheForSymbol(symbol: string): Promise<void> {
+  const sym = String(symbol ?? "").trim().toUpperCase();
+  if (!sym) return;
+  if (contractCache[sym]?.expiries?.length) return;
+  try {
+    contractCache[sym] = await fetchSchwabContractsForSymbol(sym);
+  } catch (e) {
+    console.warn(`ensureContractCacheForSymbol ${sym}: ${String(e)}`);
+    contractCache[sym] = { expiries: [], strikesByExpiry: {}, allStrikes: [] };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -5458,6 +5477,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         usedDebitSpread && netDebitQuoted != null ? netDebitQuoted.toFixed(2) : undefined,
     };
 
+    try {
+      const occAlert = buildOccTicker(
+        trade.symbol,
+        strikeNum,
+        trade.expirationDate,
+        optionType,
+      );
+      const alertQ = await fetchLiveOptionQuote(trade.symbol, occAlert);
+      if (alertQ?.bid != null && alertQ?.ask != null && alertQ.bid > 0 && alertQ.ask > 0) {
+        (tradeForInsert as any).bidPrice = alertQ.bid.toFixed(4);
+        (tradeForInsert as any).askPrice = alertQ.ask.toFixed(4);
+        const mid = legMid(alertQ.bid, alertQ.ask);
+        if (mid != null) (tradeForInsert as any).markPrice = mid.toFixed(4);
+      }
+    } catch {
+      /* non-fatal — alert still persists with scanner premium */
+    }
+
     const inserted = await storage.insertTrade({
       ...tradeForInsert,
       rankScore,
@@ -7490,7 +7527,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // Options pricing via live Polygon quotes + real spread strikes from Polygon
+  // Options pricing via live Schwab quotes + real spread strikes from Schwab chain cache
   app.get("/api/options-chain", async (req, res) => {
     const symbol = sanitizeSymbol(req.query.symbol);
     const strike = String(req.query.strike ?? "").trim();
@@ -7498,11 +7535,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const ivParam = req.query.iv as string | undefined;
     const tradeTypeParam = req.query.tradeType as string | undefined;
     const expiryParam = req.query.expiry as string | undefined;
+    const strategyParam = String(req.query.strategy ?? "").trim().toUpperCase();
+    const shortStrikeParam = String(req.query.shortStrike ?? "").trim();
     if (!symbol || !strike || !type || !["call", "put"].includes(type)) {
       return res.status(400).json({ message: "Missing or invalid symbol, strike, or type (call|put)" });
     }
 
     try {
+      await ensureContractCacheForSymbol(symbol);
+
       const prices = await fetchLivePrices();
       const S = prices[symbol];
       if (!S) return res.status(404).json({ message: `No live price for ${symbol}` });
@@ -7514,9 +7555,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const contractType = type as "call" | "put";
       const tradeType = tradeTypeParam?.toUpperCase() === "SELL" ? "SELL" : "BUY";
 
-      // Option TYPE drives strategy direction: CALL flow → call strategies, PUT flow → put strategies.
-      // The BUY/SELL side reflects who was the aggressor (market sentiment) but the strategy
-      // always follows the option type — unusual CALL activity means trade the call side.
       const isBullish = contractType === "call";
 
       const expiry = (typeof expiryParam === "string" && expiryParam.length <= 10 && expiryParam.match(/^\d{4}-\d{2}-\d{2}$/))
@@ -7524,37 +7562,38 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         : null;
 
       const singleType  = isBullish ? "call" : "put";
-      const creditType  = isBullish ? "put"  : "call";  // Bull Put Credit / Bear Call Credit
-      const debitType   = isBullish ? "call" : "put";   // Bull Call Debit / Bear Put Debit
+      const creditType  = isBullish ? "put"  : "call";
+      const debitType   = isBullish ? "call" : "put";
 
-      // Credit spread: very next real expiry from Polygon (shortest theta decay)
       const { date: creditExpiry, dte: creditDTE } = getNextExpiry(symbol);
 
-      // Single option: use the detected trade's own expiry
       const tradeExpiry = expiry ?? getExpiryNearDays(symbol, 14);
       const tradeDTE = Math.max(1, Math.round(
         (new Date(tradeExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));
 
-      // Debit spread: real Polygon date closest to 2 weeks out (independent of trade expiry)
-      const debitExpiry = getExpiryNearDays(symbol, 14);
+      // Debit spread: use alert expiry + short strike when the alert was emitted as a spread.
+      const shortFromAlert = Number(shortStrikeParam);
+      const hasAlertShort = Number.isFinite(shortFromAlert) && shortFromAlert > 0;
+      const debitExpiry =
+        strategyParam === "DEBIT_SPREAD" && expiry ? expiry : getExpiryNearDays(symbol, 14);
       const debitDTE = Math.max(1, Math.round(
         (new Date(debitExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));
 
-      // Spread strikes via Polygon contract cache
       const creditSoldStrike   = K;
       const creditBoughtStrike = isBullish
-        ? getStrikeBelow(symbol, K)
-        : getStrikeAbove(symbol, K);
+        ? getStrikeBelow(symbol, K, creditExpiry)
+        : getStrikeAbove(symbol, K, creditExpiry);
 
       const debitBoughtStrike = K;
-      const debitSoldStrike   = isBullish
-        ? getStrikeAbove(symbol, K)
-        : getStrikeBelow(symbol, K);
+      let debitSoldStrike = isBullish
+        ? getStrikeAbove(symbol, K, debitExpiry)
+        : getStrikeBelow(symbol, K, debitExpiry);
+      if (hasAlertShort) {
+        debitSoldStrike = shortFromAlert;
+      }
 
-      // Build all legs purely from live Polygon quotes when available; if a quote is
-      // missing, leave that leg undefined so the frontend can treat it as unavailable.
       const singleTicker = buildOccTicker(symbol, K, tradeExpiry, singleType);
       const debitBuyTicker = buildOccTicker(symbol, debitBoughtStrike, debitExpiry, debitType);
       const debitSellTicker = buildOccTicker(symbol, debitSoldStrike, debitExpiry, debitType);
@@ -7572,12 +7611,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const buildLeg = (q: { bid: number | null; ask: number | null; last: number | null } | null) => {
         if (!q) return null;
         if (q.bid == null || q.ask == null || q.bid <= 0 || q.ask <= 0) return null;
-        const mid = (q.bid + q.ask) / 2;
-        const last = q.last ?? mid;
+        const mid = legMid(q.bid, q.ask);
+        if (mid == null) return null;
         return {
           bid: q.bid,
           ask: q.ask,
-          last,
+          last: q.last ?? mid,
+          mid,
           iv,
           delta: 0,
           gamma: 0,
@@ -7590,6 +7630,41 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const creditSoldLeg  = buildLeg(creditSoldQ);
       const creditBoughtLeg= buildLeg(creditBoughtQ);
 
+      const creditWidth = spreadWidthUsd(creditSoldStrike, creditBoughtStrike);
+      const debitWidth = spreadWidthUsd(debitBoughtStrike, debitSoldStrike);
+
+      const creditNetMid =
+        creditSoldLeg && creditBoughtLeg
+          ? Math.max(0, (creditSoldLeg.mid ?? 0) - (creditBoughtLeg.mid ?? 0))
+          : null;
+      const debitNetMid =
+        debitBoughtLeg && debitSoldLeg
+          ? Math.max(0, (debitBoughtLeg.mid ?? 0) - (debitSoldLeg.mid ?? 0))
+          : null;
+
+      const creditQuotesValid =
+        creditNetMid != null && creditWidth > 0 && creditNetMid <= creditWidth * 1.02;
+      const debitQuotesValid =
+        debitNetMid != null && debitWidth > 0 && debitNetMid <= debitWidth * 1.02;
+
+      const creditSpread =
+        creditQuotesValid
+          ? { ...creditSpreadMetrics(creditWidth, creditNetMid!), legsComplete: true }
+          : { spreadWidth: creditWidth, netCredit: 0, maxProfitUsd: 0, maxRiskUsd: 0, legsComplete: false };
+
+      const debitSpread =
+        debitQuotesValid
+          ? { ...debitSpreadMetrics(debitWidth, debitNetMid!), legsComplete: true }
+          : { spreadWidth: debitWidth, netDebit: 0, maxRiskUsd: 0, maxProfitUsd: 0, legsComplete: false };
+
+      const singleMid = mainLeg?.mid ?? null;
+      const singleMetrics = {
+        mid: singleMid,
+        totalUsd: singleMid != null ? singleMid * 100 : null,
+        maxRiskUsd: singleMid != null ? singleMid * 100 : null,
+        quoteAvailable: singleMid != null,
+      };
+
       res.json({
         single:           mainLeg,
         creditSoldLeg,
@@ -7598,18 +7673,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         debitSoldLeg,
         spotPrice:        S,
         tradeExpiry,
+        tradeDTE,
         debitExpiry,
+        debitDTE,
         creditExpiry,
         creditDTE,
         creditSoldStrike,
         creditBoughtStrike,
         debitBoughtStrike,
         debitSoldStrike,
+        creditSpread,
+        debitSpread,
+        singleMetrics,
         isBullish,
         singleType,
         creditType,
         debitType,
-        pricingModel: "Live Polygon quotes (spread strikes)",
+        pricingModel: "Schwab live quotes",
+        quotedAt: new Date().toISOString(),
       });
     } catch (err) {
       console.error("Options pricing error:", err);

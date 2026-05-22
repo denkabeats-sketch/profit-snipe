@@ -105,7 +105,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     },
   });
 
-  const { data: optionsChain, isLoading: isLoadingChain } = useQuery<any>({
+  const { data: optionsChain, isLoading: isLoadingChain, isFetching: isFetchingChain } = useQuery<any>({
     queryKey: [
       "/api/options-chain",
       highlightedTrade?.symbol,
@@ -113,9 +113,12 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       highlightedTrade?.optionType,
       highlightedTrade?.tradeType,
       highlightedTrade?.expirationDate,
+      highlightedTrade?.strategy,
+      highlightedTrade?.shortStrikePrice,
     ],
     enabled: isDetailsOpen && !!highlightedTrade?.symbol,
-    staleTime: 60_000,
+    staleTime: 0,
+    refetchInterval: isDetailsOpen ? 5_000 : false,
     queryFn: async () => {
       const params = new URLSearchParams({
         symbol: highlightedTrade.symbol,
@@ -124,6 +127,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         iv: String(highlightedTrade.impliedVolatility ?? 0.25),
         tradeType: highlightedTrade.tradeType ?? "BUY",
         expiry: highlightedTrade.expirationDate ?? "",
+        strategy: highlightedTrade.strategy ?? "SINGLE",
+        shortStrike: highlightedTrade.shortStrikePrice
+          ? String(Number(highlightedTrade.shortStrikePrice))
+          : "",
       });
       const res = await fetch(`/api/options-chain?${params}`);
       if (!res.ok) return null;
@@ -174,54 +181,46 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     }
   }, [isDetailsOpen]);
 
-  // Auto-fill entry price when strategy selection or live pricing changes
-  const optionsChainForLog = useQuery<any>({
-    queryKey: [
-      "/api/options-chain",
-      highlightedTrade?.symbol,
-      highlightedTrade?.strikePrice,
-      highlightedTrade?.optionType,
-      highlightedTrade?.tradeType,
-      highlightedTrade?.expirationDate,
-    ],
-    enabled: false, // we only use the cached result here — the main query below does the fetching
-    staleTime: Infinity,
-  });
-
+  // Auto-fill entry price when strategy selection or live Schwab pricing changes
   useEffect(() => {
     if (!logFormOpen) return;
-    const chain = optionsChainForLog.data;
+    const chain = optionsChain;
     const prem = Number(highlightedTrade?.premium ?? 0);
-    const midOf = (leg: any) => leg ? ((leg.bid + leg.ask) / 2) : 0;
+    const spreadDebit = Number(highlightedTrade?.spreadNetDebit ?? 0);
+    const legMid = (leg: { mid?: number; bid?: number; ask?: number } | null | undefined) => {
+      if (!leg) return null;
+      if (leg.mid != null) return leg.mid;
+      if (leg.bid != null && leg.ask != null) return (leg.bid + leg.ask) / 2;
+      return null;
+    };
 
     if (logStrategy === "SINGLE") {
-      const mid   = chain?.single ? midOf(chain.single)   : prem;
-      // Fill at ask — buyers pay the ask, not the mid
-      const fill  = chain?.single ? chain.single.ask       : prem * 1.05;
-      setLogMidPrice(mid.toFixed(2));
-      setLogEntryPrice(Math.max(0.01, fill).toFixed(2));
+      const mid = chain?.single ? legMid(chain.single) : null;
+      const fill = chain?.single?.ask ?? null;
+      if (mid != null) setLogMidPrice(mid.toFixed(2));
+      if (fill != null) setLogEntryPrice(Math.max(0.01, fill).toFixed(2));
+      else if (prem > 0) setLogEntryPrice(prem.toFixed(2));
     } else if (logStrategy === "CREDIT_SPREAD") {
-      // Sell at bid, buy protection at ask — both legs move against you vs mid
-      const mid  = chain?.creditSoldLeg && chain?.creditBoughtLeg
-        ? midOf(chain.creditSoldLeg) - midOf(chain.creditBoughtLeg)
-        : prem * 0.62;
-      const fill = chain?.creditSoldLeg && chain?.creditBoughtLeg
-        ? chain.creditSoldLeg.bid - chain.creditBoughtLeg.ask   // sold @ bid, bought @ ask
-        : prem * 0.62 * 0.93;
-      setLogMidPrice(Math.max(0, mid).toFixed(2));
-      setLogEntryPrice(Math.max(0, fill).toFixed(2));
+      const cs = chain?.creditSpread;
+      if (cs?.legsComplete && chain?.creditSoldLeg && chain?.creditBoughtLeg) {
+        const mid = cs.netCredit;
+        const fill = chain.creditSoldLeg.bid - chain.creditBoughtLeg.ask;
+        setLogMidPrice(mid.toFixed(2));
+        setLogEntryPrice(Math.max(0, fill).toFixed(2));
+      }
     } else {
-      // Debit spread: buy at ask, sell protection at bid
-      const mid  = chain?.debitBoughtLeg && chain?.debitSoldLeg
-        ? midOf(chain.debitBoughtLeg) - midOf(chain.debitSoldLeg)
-        : prem * 0.72 * 0.62;
-      const fill = chain?.debitBoughtLeg && chain?.debitSoldLeg
-        ? chain.debitBoughtLeg.ask - chain.debitSoldLeg.bid     // bought @ ask, sold @ bid
-        : prem * 0.72 * 0.62 * 1.07;
-      setLogMidPrice(Math.max(0, mid).toFixed(2));
-      setLogEntryPrice(Math.max(0, fill).toFixed(2));
+      const ds = chain?.debitSpread;
+      if (ds?.legsComplete && chain?.debitBoughtLeg && chain?.debitSoldLeg) {
+        const mid = ds.netDebit;
+        const fill = chain.debitBoughtLeg.ask - chain.debitSoldLeg.bid;
+        setLogMidPrice(mid.toFixed(2));
+        setLogEntryPrice(Math.max(0, fill).toFixed(2));
+      } else if (spreadDebit > 0) {
+        setLogMidPrice(spreadDebit.toFixed(2));
+        setLogEntryPrice(spreadDebit.toFixed(2));
+      }
     }
-  }, [logStrategy, logFormOpen, optionsChainForLog.data, highlightedTrade]);
+  }, [logStrategy, logFormOpen, optionsChain, highlightedTrade]);
 
   // Mutation to save a trade log
   const logMutation = useMutation({
@@ -1041,7 +1040,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             )}
 
             <div className="absolute bottom-3 right-5 text-[9px] font-black text-slate-600 uppercase tracking-[0.2em]">
-              30-Day Price · Polygon
+              30-Day Price · Schwab
             </div>
           </div>
 
@@ -1051,61 +1050,80 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             </h4>
             {(() => {
               const prem = Number(highlightedTrade?.premium ?? 0);
-              const hasRealData = !!optionsChain && !isLoadingChain;
+              const chainReady = !!optionsChain && !isLoadingChain;
+              const chainLive = chainReady && optionsChain?.pricingModel?.includes("Schwab");
 
-              // Option TYPE drives strategy direction: CALL flow → call strategies (bullish),
-              // PUT flow → put strategies (bearish). BUY/SELL side is sentiment only.
               const localBullish = highlightedTrade?.optionType === 'CALL';
-              const isBullish: boolean = hasRealData ? (optionsChain.isBullish ?? localBullish) : localBullish;
+              const isBullish: boolean = chainReady ? (optionsChain.isBullish ?? localBullish) : localBullish;
 
-              // Option types per leg — from API when available, derived otherwise
-              const singleType  = hasRealData ? (optionsChain.singleType ?? (isBullish ? 'call' : 'put')) : (isBullish ? 'call' : 'put');
-              const creditType  = hasRealData ? (optionsChain.creditType  ?? (isBullish ? 'put'  : 'call')) : (isBullish ? 'put'  : 'call');
-              const debitType   = hasRealData ? (optionsChain.debitType   ?? (isBullish ? 'call' : 'put'))  : (isBullish ? 'call' : 'put');
+              const singleType  = chainReady ? (optionsChain.singleType ?? (isBullish ? 'call' : 'put')) : (isBullish ? 'call' : 'put');
+              const creditType  = chainReady ? (optionsChain.creditType  ?? (isBullish ? 'put'  : 'call')) : (isBullish ? 'put'  : 'call');
+              const debitType   = chainReady ? (optionsChain.debitType   ?? (isBullish ? 'call' : 'put'))  : (isBullish ? 'call' : 'put');
 
-              // Strike formatter — preserves half-dollar increments ($207.50 not $208)
               const fmtK = (n: number | string) => { const v = Number(n); return v % 1 === 0 ? v.toFixed(0) : v.toFixed(2); };
 
-              const midOf = (leg: any) => leg ? ((leg.bid + leg.ask) / 2) : null;
+              const legMid = (leg: { mid?: number; bid?: number; ask?: number } | null | undefined) => {
+                if (!leg) return null;
+                if (leg.mid != null && Number.isFinite(leg.mid)) return leg.mid;
+                if (leg.bid != null && leg.ask != null && leg.bid > 0 && leg.ask > 0) {
+                  return (leg.bid + leg.ask) / 2;
+                }
+                return null;
+              };
 
-              const singleCost = hasRealData && optionsChain.single
-                ? midOf(optionsChain.single) ?? prem
-                : prem;
-              const singleTotal = singleCost * 100;
+              const singleMetrics = optionsChain?.singleMetrics;
+              const singleCost =
+                chainLive && singleMetrics?.mid != null
+                  ? singleMetrics.mid
+                  : chainReady && optionsChain.single
+                    ? legMid(optionsChain.single)
+                    : null;
+              const singleTotal = singleCost != null ? singleCost * 100 : null;
 
-              const soldLeg = hasRealData && optionsChain.creditSoldLeg
-                ? midOf(optionsChain.creditSoldLeg) ?? prem
-                : prem;
-              const boughtLeg = hasRealData && optionsChain.creditBoughtLeg
-                ? midOf(optionsChain.creditBoughtLeg) ?? prem * 0.38
-                : prem * 0.38;
-              const netCredit = Math.abs(soldLeg - boughtLeg);
-              const creditMaxProfit = netCredit * 100;
-              const creditMaxLoss = (5 - netCredit) * 100;
+              const creditSpread = optionsChain?.creditSpread;
+              const soldLeg = chainReady ? legMid(optionsChain.creditSoldLeg) : null;
+              const boughtLeg = chainReady ? legMid(optionsChain.creditBoughtLeg) : null;
+              const netCredit = creditSpread?.legsComplete ? creditSpread.netCredit : null;
+              const creditMaxProfit = creditSpread?.legsComplete ? creditSpread.maxProfitUsd : null;
+              const creditMaxLoss = creditSpread?.legsComplete ? creditSpread.maxRiskUsd : null;
 
-              const debitBuyLeg = hasRealData && optionsChain.debitBoughtLeg
-                ? midOf(optionsChain.debitBoughtLeg) ?? prem * 0.72
-                : prem * 0.72;
-              const debitSellLeg = hasRealData && optionsChain.debitSoldLeg
-                ? midOf(optionsChain.debitSoldLeg) ?? prem * 0.72 * 0.38
-                : prem * 0.72 * 0.38;
-              const netDebit = Math.abs(debitBuyLeg - debitSellLeg);
-              const debitMaxRisk = netDebit * 100;
-              const debitMaxProfit = (5 - netDebit) * 100;
-              const priceLabel = hasRealData ? "Mid" : "Est";
+              const debitSpread = optionsChain?.debitSpread;
+              const debitBuyLeg = chainReady ? legMid(optionsChain.debitBoughtLeg) : null;
+              const debitSellLeg = chainReady ? legMid(optionsChain.debitSoldLeg) : null;
+              const netDebit = debitSpread?.legsComplete ? debitSpread.netDebit : null;
+              const debitMaxRisk = debitSpread?.legsComplete ? debitSpread.maxRiskUsd : null;
+              const debitMaxProfit = debitSpread?.legsComplete ? debitSpread.maxProfitUsd : null;
 
-              // Expiry dates
+              const priceLabel = chainLive ? "Mid" : "—";
+              const quotedAt = optionsChain?.quotedAt
+                ? format(new Date(optionsChain.quotedAt), "HH:mm:ss")
+                : null;
+
               const tradeExpiry = highlightedTrade?.expirationDate;
               const debitExpiry = optionsChain?.debitExpiry;
               const creditExpiryDate = optionsChain?.creditExpiry;
 
-              // Spread name labels
               const creditName = isBullish ? 'Bull Put Spread' : 'Bear Call Spread';
               const debitName  = isBullish ? 'Bull Call Spread'  : 'Bear Put Spread';
               const creditDir  = isBullish ? 'above' : 'below';
 
+              const Unavailable = ({ label }: { label: string }) => (
+                <div className="flex items-center gap-2 text-muted-foreground text-xs">
+                  {isLoadingChain || isFetchingChain ? (
+                    <><Loader2 className="w-3 h-3 animate-spin" /> Fetching Schwab quotes…</>
+                  ) : (
+                    <span>{label} — Schwab quote unavailable</span>
+                  )}
+                </div>
+              );
+
               return (
                 <div className="grid grid-cols-1 gap-2">
+                  {quotedAt && (
+                    <p className="text-[9px] text-muted-foreground font-mono text-right">
+                      Schwab · updated {quotedAt} ET
+                    </p>
+                  )}
                   {/* ── Choice 1: Single Option ── */}
                   <div className="p-3 rounded-xl border-2 border-emerald-500/20 bg-emerald-500/5 flex flex-col gap-1.5 shadow-sm">
                     <div className="flex justify-between items-center border-b border-emerald-500/10 pb-1.5">
@@ -1125,10 +1143,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       </div>
                     </div>
                     <div className="flex items-center gap-4 pt-1 border-t border-emerald-500/10 mt-1">
-                      {isLoadingChain ? (
-                        <div className="flex items-center gap-2 text-muted-foreground text-xs">
-                          <Loader2 className="w-3 h-3 animate-spin" /> Fetching live price...
-                        </div>
+                      {singleCost == null || singleTotal == null ? (
+                        <Unavailable label="Single leg" />
                       ) : (
                         <>
                           <div>
@@ -1154,7 +1170,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       <div className="flex items-center gap-1.5">
                         {creditExpiryDate && (
                           <Badge className="bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] border-none font-mono">
-                            Exp {format(new Date(creditExpiryDate + "T12:00:00"), "MMM d")} ({optionsChain.creditDTE}d)
+                            Exp {format(new Date(creditExpiryDate + "T12:00:00"), "MMM d")} ({optionsChain?.creditDTE}d)
                           </Badge>
                         )}
                         <Badge className="bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 text-[9px] border-none">Income Play</Badge>
@@ -1163,23 +1179,24 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     <div className="py-1 flex flex-col gap-1">
                       <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
                         <span className="text-rose-400 w-10">SELL</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.creditSoldStrike ?? highlightedTrade?.strikePrice ?? 0)} {creditType.toUpperCase()}
-                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${soldLeg.toFixed(2)}</span>
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">{soldLeg != null ? `$${soldLeg.toFixed(2)}` : "—"}</span>
                       </div>
                       <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
-                        <span className="text-emerald-400 w-10">BUY</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.creditBoughtStrike ?? (Number(highlightedTrade?.strikePrice ?? 0) + (isBullish ? -5 : 5)))} {creditType.toUpperCase()}
-                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${boughtLeg.toFixed(2)}</span>
+                        <span className="text-emerald-400 w-10">BUY</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.creditBoughtStrike ?? 0)} {creditType.toUpperCase()}
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">{boughtLeg != null ? `$${boughtLeg.toFixed(2)}` : "—"}</span>
                       </div>
+                      {creditSpread?.spreadWidth > 0 && (
+                        <p className="text-[9px] text-muted-foreground font-mono">Width ${creditSpread.spreadWidth.toFixed(2)}</p>
+                      )}
                     </div>
                     <div className="flex items-center gap-4 pt-1 border-t border-blue-500/10 mt-1">
-                      {isLoadingChain ? (
-                        <div className="flex items-center gap-2 text-muted-foreground text-xs">
-                          <Loader2 className="w-3 h-3 animate-spin" /> Fetching live prices...
-                        </div>
+                      {netCredit == null || creditMaxLoss == null ? (
+                        <Unavailable label="Credit spread" />
                       ) : (
                         <>
                           <div>
-                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Price</p>
-                            <p className="text-base font-mono font-bold text-emerald-400">${netCredit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${creditMaxProfit.toFixed(0)} max profit)</span></p>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Credit</p>
+                            <p className="text-base font-mono font-bold text-emerald-400">${netCredit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${creditMaxProfit!.toFixed(0)} max profit)</span></p>
                           </div>
                           <div>
                             <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Max Risk</p>
@@ -1189,7 +1206,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       )}
                     </div>
                     <p className="text-[10px] text-muted-foreground leading-relaxed font-medium">
-                      {creditName} — shortest expiry for maximum decay. Profit if {highlightedTrade?.symbol} stays {creditDir} the sold strike at expiry.
+                      {creditName} — shortest expiry for maximum decay. Profit if {highlightedTrade?.symbol} stays {creditDir} the sold strike at expiry. Max loss = spread width − credit received.
                     </p>
                   </div>
 
@@ -1209,33 +1226,34 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     <div className="py-1 flex flex-col gap-1">
                       <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
                         <span className="text-emerald-400 w-10">BUY</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.debitBoughtStrike ?? highlightedTrade?.strikePrice ?? 0)} {debitType.toUpperCase()}
-                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${debitBuyLeg.toFixed(2)}</span>
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">{debitBuyLeg != null ? `$${debitBuyLeg.toFixed(2)}` : "—"}</span>
                       </div>
                       <div className="text-base font-mono font-bold text-white tracking-tight flex items-center gap-2">
-                        <span className="text-rose-400 w-10">SELL</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.debitSoldStrike ?? (Number(highlightedTrade?.strikePrice ?? 0) + (isBullish ? 5 : -5)))} {debitType.toUpperCase()}
-                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">${debitSellLeg.toFixed(2)}</span>
+                        <span className="text-rose-400 w-10">SELL</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.debitSoldStrike ?? highlightedTrade?.shortStrikePrice ?? 0)} {debitType.toUpperCase()}
+                        <span className="text-[10px] text-muted-foreground ml-auto font-normal">{debitSellLeg != null ? `$${debitSellLeg.toFixed(2)}` : "—"}</span>
                       </div>
+                      {debitSpread?.spreadWidth > 0 && (
+                        <p className="text-[9px] text-muted-foreground font-mono">Width ${debitSpread.spreadWidth.toFixed(2)}</p>
+                      )}
                     </div>
                     <div className="flex items-center gap-4 pt-1 border-t border-purple-500/10 mt-1">
-                      {isLoadingChain ? (
-                        <div className="flex items-center gap-2 text-muted-foreground text-xs">
-                          <Loader2 className="w-3 h-3 animate-spin" /> Fetching live prices...
-                        </div>
+                      {netDebit == null || debitMaxRisk == null ? (
+                        <Unavailable label="Debit spread" />
                       ) : (
                         <>
                           <div>
-                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Price</p>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Debit</p>
                             <p className="text-base font-mono font-bold text-rose-400">${netDebit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${debitMaxRisk.toFixed(0)} max risk)</span></p>
                           </div>
                           <div>
                             <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Max Profit</p>
-                            <p className="text-base font-mono font-bold text-emerald-400">${debitMaxProfit.toFixed(0)}</p>
+                            <p className="text-base font-mono font-bold text-emerald-400">${debitMaxProfit!.toFixed(0)}</p>
                           </div>
                         </>
                       )}
                     </div>
                     <p className="text-[10px] text-muted-foreground leading-relaxed font-medium">
-                      {debitName} — defined-risk directional play following the flow. Pays if price moves {isBullish ? 'above' : 'below'} the bought strike at expiry.
+                      {debitName} — defined-risk directional play following the flow. Pays if price moves {isBullish ? 'above' : 'below'} the bought strike at expiry. Max profit = spread width − net debit.
                     </p>
                   </div>
                 </div>
