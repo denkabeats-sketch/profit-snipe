@@ -2208,28 +2208,92 @@ function getNextExpiry(symbol: string): { date: string; dte: number } {
   return { date, dte };
 }
 
+// Find the adjacent spread wing strike (never skip to a distant strike from allStrikes union).
+function nearestStrikeAbove(strikes: number[], price: number, symbol: string): number {
+  const sorted = [...strikes].filter((s) => s > price).sort((a, b) => a - b);
+  if (sorted.length) return sorted[0];
+  const inc = STRIKE_INCREMENT[symbol] ?? 1;
+  return Math.ceil((price + 0.001) / inc) * inc;
+}
+
+function nearestStrikeBelow(strikes: number[], price: number, symbol: string): number {
+  const sorted = [...strikes].filter((s) => s < price).sort((a, b) => b - a);
+  if (sorted.length) return sorted[0];
+  const inc = STRIKE_INCREMENT[symbol] ?? 1;
+  return Math.floor((price - 0.001) / inc) * inc;
+}
+
+/** Load sorted strikes for one expiry (cache → on-demand Schwab chain). */
+async function getStrikesForSymbolExpiry(symbol: string, expiry: string): Promise<number[]> {
+  await ensureContractCacheForSymbol(symbol);
+  const sym = symbol.toUpperCase();
+  let list = contractCache[sym]?.strikesByExpiry?.[expiry] ?? [];
+  if (list.length >= 2) return list;
+
+  try {
+    const params = new URLSearchParams({
+      symbol: sym,
+      contractType: "ALL",
+      fromDate: expiry,
+      toDate: expiry,
+      strikeCount: "100",
+      includeQuotes: "FALSE",
+      strategy: "SINGLE",
+    });
+    const json = await fetchSchwabJsonAnyUser(`/marketdata/v1/chains?${params.toString()}`);
+    const strikes = new Set<number>();
+    for (const map of [json?.callExpDateMap, json?.putExpDateMap]) {
+      if (!map || typeof map !== "object") continue;
+      for (const [expKey, byStrike] of Object.entries(map as Record<string, unknown>)) {
+        if (!String(expKey).startsWith(expiry)) continue;
+        for (const k of Object.keys((byStrike ?? {}) as Record<string, unknown>)) {
+          const s = Number(k);
+          if (Number.isFinite(s) && s > 0) strikes.add(s);
+        }
+      }
+    }
+    list = [...strikes].sort((a, b) => a - b);
+    if (list.length && contractCache[sym]) {
+      contractCache[sym].strikesByExpiry[expiry] = list;
+      if (!contractCache[sym].expiries.includes(expiry)) {
+        contractCache[sym].expiries = [...contractCache[sym].expiries, expiry].sort();
+      }
+    }
+  } catch (e) {
+    console.warn(`getStrikesForSymbolExpiry ${sym} ${expiry}: ${String(e)}`);
+  }
+  return list;
+}
+
 // Find the next real strike above `price` for spread legs
 function getStrikeAbove(symbol: string, price: number, expiry?: string): number {
   const cache = contractCache[symbol];
-  const strikes = expiry
-    ? (cache?.strikesByExpiry?.[expiry] ?? cache?.allStrikes ?? [])
-    : (cache?.allStrikes ?? []);
-  const above = strikes.filter(s => s > price);
-  if (above.length) return above[0];
-  // Fallback: next increment
-  const inc = STRIKE_INCREMENT[symbol] ?? 5;
-  return Math.ceil((price + 0.01) / inc) * inc;
+  const inc = STRIKE_INCREMENT[symbol] ?? 1;
+  if (expiry) {
+    const forExp = cache?.strikesByExpiry?.[expiry];
+    if (forExp?.length) return nearestStrikeAbove(forExp, price, symbol);
+  }
+  const all = cache?.allStrikes ?? [];
+  if (all.length && !expiry) {
+    const above = all.filter((s) => s > price);
+    if (above.length) return above[0];
+  }
+  return Math.ceil((price + 0.001) / inc) * inc;
 }
 
 function getStrikeBelow(symbol: string, price: number, expiry?: string): number {
   const cache = contractCache[symbol];
-  const strikes = expiry
-    ? (cache?.strikesByExpiry?.[expiry] ?? cache?.allStrikes ?? [])
-    : (cache?.allStrikes ?? []);
-  const below = strikes.filter(s => s < price);
-  if (below.length) return below[below.length - 1];
-  const inc = STRIKE_INCREMENT[symbol] ?? 5;
-  return Math.floor((price - 0.01) / inc) * inc;
+  const inc = STRIKE_INCREMENT[symbol] ?? 1;
+  if (expiry) {
+    const forExp = cache?.strikesByExpiry?.[expiry];
+    if (forExp?.length) return nearestStrikeBelow(forExp, price, symbol);
+  }
+  const all = cache?.allStrikes ?? [];
+  if (all.length && !expiry) {
+    const below = all.filter((s) => s < price);
+    if (below.length) return below[below.length - 1];
+  }
+  return Math.floor((price - 0.001) / inc) * inc;
 }
 
 /** Debit spread legs — same selection as GET /api/options-chain strategy card (not scanner chain resolver). */
@@ -7610,7 +7674,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         (new Date(tradeExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));
 
-      // Debit spread: use alert expiry + short strike when the alert was emitted as a spread.
       const shortFromAlert = Number(shortStrikeParam);
       const hasAlertShort = Number.isFinite(shortFromAlert) && shortFromAlert > 0;
       const debitExpiry =
@@ -7619,15 +7682,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         (new Date(debitExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));
 
+      const [creditStrikes, debitStrikes] = await Promise.all([
+        getStrikesForSymbolExpiry(symbol, creditExpiry),
+        getStrikesForSymbolExpiry(symbol, debitExpiry),
+      ]);
+
       const creditSoldStrike   = K;
       const creditBoughtStrike = isBullish
-        ? getStrikeBelow(symbol, K, creditExpiry)
-        : getStrikeAbove(symbol, K, creditExpiry);
+        ? nearestStrikeBelow(creditStrikes.length ? creditStrikes : [K], K, symbol)
+        : nearestStrikeAbove(creditStrikes.length ? creditStrikes : [K], K, symbol);
 
       const debitBoughtStrike = K;
       let debitSoldStrike = isBullish
-        ? getStrikeAbove(symbol, K, debitExpiry)
-        : getStrikeBelow(symbol, K, debitExpiry);
+        ? nearestStrikeAbove(debitStrikes.length ? debitStrikes : [K], K, symbol)
+        : nearestStrikeBelow(debitStrikes.length ? debitStrikes : [K], K, symbol);
       if (hasAlertShort) {
         debitSoldStrike = shortFromAlert;
       }
@@ -7681,9 +7749,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           : null;
 
       const creditQuotesValid =
-        creditNetMid != null && creditWidth > 0 && creditNetMid <= creditWidth * 1.02;
+        creditNetMid != null &&
+        creditWidth > 0 &&
+        creditNetMid <= creditWidth * 1.05 + 0.01;
       const debitQuotesValid =
-        debitNetMid != null && debitWidth > 0 && debitNetMid <= debitWidth * 1.02;
+        debitNetMid != null &&
+        debitWidth > 0 &&
+        debitNetMid <= debitWidth * 1.05 + 0.01;
 
       const creditSpread =
         creditQuotesValid

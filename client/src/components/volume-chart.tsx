@@ -12,6 +12,7 @@ import {
   contractPassesVolOiFilter,
   alertFilterHitCount,
 } from "@shared/scanner-filters";
+import { creditSpreadMetrics, debitSpreadMetrics, spreadWidthUsd } from "@shared/spread-math";
 import { 
   BarChart, 
   Bar, 
@@ -1083,16 +1084,50 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               const creditSpread = optionsChain?.creditSpread;
               const soldLeg = chainReady ? legMid(optionsChain.creditSoldLeg) : null;
               const boughtLeg = chainReady ? legMid(optionsChain.creditBoughtLeg) : null;
-              const netCredit = creditSpread?.legsComplete ? creditSpread.netCredit : null;
-              const creditMaxProfit = creditSpread?.legsComplete ? creditSpread.maxProfitUsd : null;
-              const creditMaxLoss = creditSpread?.legsComplete ? creditSpread.maxRiskUsd : null;
+              const creditWidthFromStrikes =
+                optionsChain?.creditSoldStrike != null && optionsChain?.creditBoughtStrike != null
+                  ? spreadWidthUsd(
+                      Number(optionsChain.creditSoldStrike),
+                      Number(optionsChain.creditBoughtStrike),
+                    )
+                  : 0;
+              const creditFromLegs =
+                soldLeg != null && boughtLeg != null && creditWidthFromStrikes > 0
+                  ? creditSpreadMetrics(creditWidthFromStrikes, Math.max(0, soldLeg - boughtLeg))
+                  : null;
+              const netCredit =
+                creditFromLegs?.netCredit ??
+                (creditSpread?.legsComplete ? creditSpread.netCredit : null);
+              const creditMaxProfit =
+                creditFromLegs?.maxProfitUsd ??
+                (creditSpread?.legsComplete ? creditSpread.maxProfitUsd : null);
+              const creditMaxLoss =
+                creditFromLegs?.maxRiskUsd ??
+                (creditSpread?.legsComplete ? creditSpread.maxRiskUsd : null);
 
               const debitSpread = optionsChain?.debitSpread;
               const debitBuyLeg = chainReady ? legMid(optionsChain.debitBoughtLeg) : null;
               const debitSellLeg = chainReady ? legMid(optionsChain.debitSoldLeg) : null;
-              const netDebit = debitSpread?.legsComplete ? debitSpread.netDebit : null;
-              const debitMaxRisk = debitSpread?.legsComplete ? debitSpread.maxRiskUsd : null;
-              const debitMaxProfit = debitSpread?.legsComplete ? debitSpread.maxProfitUsd : null;
+              const debitWidthFromStrikes =
+                optionsChain?.debitBoughtStrike != null && optionsChain?.debitSoldStrike != null
+                  ? spreadWidthUsd(
+                      Number(optionsChain.debitBoughtStrike),
+                      Number(optionsChain.debitSoldStrike),
+                    )
+                  : 0;
+              const debitFromLegs =
+                debitBuyLeg != null && debitSellLeg != null && debitWidthFromStrikes > 0
+                  ? debitSpreadMetrics(debitWidthFromStrikes, Math.max(0, debitBuyLeg - debitSellLeg))
+                  : null;
+              const netDebit =
+                debitFromLegs?.netDebit ??
+                (debitSpread?.legsComplete ? debitSpread.netDebit : null);
+              const debitMaxRisk =
+                debitFromLegs?.maxRiskUsd ??
+                (debitSpread?.legsComplete ? debitSpread.maxRiskUsd : null);
+              const debitMaxProfit =
+                debitFromLegs?.maxProfitUsd ??
+                (debitSpread?.legsComplete ? debitSpread.maxProfitUsd : null);
 
               const priceLabel = chainLive ? "Mid" : "—";
               const quotedAt = optionsChain?.quotedAt
@@ -1185,8 +1220,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                         <span className="text-emerald-400 w-10">BUY</span> {highlightedTrade?.symbol} ${fmtK(optionsChain?.creditBoughtStrike ?? 0)} {creditType.toUpperCase()}
                         <span className="text-[10px] text-muted-foreground ml-auto font-normal">{boughtLeg != null ? `$${boughtLeg.toFixed(2)}` : "—"}</span>
                       </div>
-                      {creditSpread?.spreadWidth > 0 && (
-                        <p className="text-[9px] text-muted-foreground font-mono">Width ${creditSpread.spreadWidth.toFixed(2)}</p>
+                      {(creditFromLegs?.spreadWidth ?? creditSpread?.spreadWidth ?? 0) > 0 && (
+                        <p className="text-[9px] text-muted-foreground font-mono">
+                          Width ${(creditFromLegs?.spreadWidth ?? creditSpread?.spreadWidth ?? 0).toFixed(2)}
+                        </p>
                       )}
                     </div>
                     <div className="flex items-center gap-4 pt-1 border-t border-blue-500/10 mt-1">
