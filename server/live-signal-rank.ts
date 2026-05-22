@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.11-emit-fifo-scan-rotate";
+export const ALERT_SYSTEM_VERSION = "v3.12-filter-hit-emit-floor";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -218,6 +218,35 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
     1_400,
   ),
 );
+
+/** Minimum rank score to emit by scanner filter-hit count (3-of-5 qualification). */
+function filterHitsEmitFloor(filterHits: number | null | undefined): number {
+  const hits = filterHits != null ? Number(filterHits) : NaN;
+  if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
+  if (hits >= 5) return 60;
+  if (hits >= 4) return 52;
+  if (hits >= 3) return 45;
+  return STATIC_RANK_FLOOR;
+}
+
+/**
+ * Align emit floor with scanner qualification: 3/5 trades score ~45–60, so a flat 68 floor
+ * rejected nearly every qualified candidate. Under the daily capital target, use hit-based floors;
+ * after target, apply throttle pressure so late-day emits stay selective.
+ */
+export function effectiveEmitFloor(
+  trade: { filterHits?: number | null },
+  ctx: RankThrottleContext,
+): number {
+  const hitsFloor = filterHitsEmitFloor(trade.filterHits);
+  if (ctx.dailyCapitalUsed >= MIN_CAPITAL_TARGET_USD) {
+    return Math.max(hitsFloor, ctx.floor);
+  }
+  let floor = hitsFloor;
+  if (ctx.sentToday >= 20) floor += 4;
+  if (ctx.sentToday >= 23) floor += 6;
+  return Math.min(94, floor);
+}
 
 /** Same as hard daily cap — alias for operators / logs. */
 export const MAX_CAPITAL_LIMIT_USD = DAILY_CAPITAL_LIMIT_USD;
@@ -790,7 +819,7 @@ export async function evaluateLiveAlertEmit(
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
-  const emitFloor = ctx.floor;
+  const emitFloor = effectiveEmitFloor(trade, ctx);
 
   const baseLog = {
     symbol: trade.symbol,

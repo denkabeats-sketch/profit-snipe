@@ -73,7 +73,7 @@ const SYMBOLS = [
 ];
 
 /** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
- * Live emit rank/capital thresholds are in `evaluateLiveAlertEmit` (single rank floor for all symbols).
+ * Live emit rank/capital thresholds are in `evaluateLiveAlertEmit` (filter-hit-aware floor + capital throttle).
  * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
  */
@@ -3622,7 +3622,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
-    // Hard live-alert requirement: public/live alerts must be 5/5 only.
+    // Rank emit floor scales with hit count (3/5→45, 4/5→52, 5/5→60); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({
@@ -5611,6 +5611,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     let emittedThisTick = 0;
     try {
       console.warn("SCANNER_TICK");
+
+      const connectedSchwab =
+        schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
+      if (connectedSchwab === 0) {
+        console.warn(
+          "SCANNER_NO_SCHWAB: no OAuth tokens in DB — connect Schwab in Settings or alerts cannot fire",
+        );
+      }
 
       await updateRealPriceState(); // refresh live prices, lock ORB, update ticks
 
@@ -8084,25 +8092,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const minutesSinceOpen = getMarketMinutesSinceOpen();
       const isMarketOpenNow = isMarketOpen();
       
-      const activeSymbols = SYMBOLS.filter((s) => isOrbLockedSymbol(s));
-      const pricedSymbols = Object.keys(livePrices).length;
       const orbLocked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+      const activeForScanning = SYMBOLS.filter((s) => getOrbBoundsForScanner(s) != null).length;
+      const pricedSymbols = Object.keys(livePrices).length;
+      const connectedSchwab =
+        schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
       
       const scannerState = {
         timestamp: now.toISOString(),
         etTime: etNow.toISOString(),
         minutesSinceMarketOpen: minutesSinceOpen,
         isMarketOpen: isMarketOpenNow,
+        connectedSchwabUsers: connectedSchwab,
         symbols: {
           total: SYMBOLS.length,
           withPrices: pricedSymbols,
           withOrbLocked: orbLocked,
-          activeForScanning: activeSymbols.length
+          activeForScanning,
         },
         orbStatus: {
           locked: orbLocked,
           required: minutesSinceOpen >= 15,
-          canScan: activeSymbols.length > 0
+          canScan: activeForScanning > 0,
         },
         last_scan_cycle_at: lastScannerCycleAt,
       };
