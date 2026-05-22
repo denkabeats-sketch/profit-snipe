@@ -1870,14 +1870,19 @@ function liveDebitSpreadExecutionEnabled(): boolean {
 }
 
 /**
- * When true (default), ranked alerts still persist to the feed, but paper/backtest book opens only
- * if a debit vertical is fully quoted. Prevents "Single Stock" rows from the auto path.
- * Set LIVE_OPEN_SINGLE_POSITIONS=1 to also open single-leg positions when spread setup fails.
+ * When true, ranked alerts still persist to the feed, but paper/backtest book opens only
+ * if a debit vertical is fully quoted. Default off so single-leg opens when spread setup fails
+ * (restores pre-regression behavior for SPY and other symbols).
+ * Set LIVE_OPEN_DEBIT_SPREAD_ONLY=1 to require a quoted spread before opening the book.
  */
 function liveOpenDebitSpreadOnly(): boolean {
-  const v = process.env.LIVE_OPEN_SINGLE_POSITIONS;
-  if (v === "1" || String(v).toLowerCase() === "true") return false;
-  return true;
+  const spreadOnly = process.env.LIVE_OPEN_DEBIT_SPREAD_ONLY;
+  if (spreadOnly === "1" || String(spreadOnly).toLowerCase() === "true") return true;
+  if (spreadOnly === "0" || String(spreadOnly).toLowerCase() === "false") return false;
+  // Legacy: LIVE_OPEN_SINGLE_POSITIONS=1 allowed single-leg fallback when spread quote failed.
+  const legacySingles = process.env.LIVE_OPEN_SINGLE_POSITIONS;
+  if (legacySingles === "1" || String(legacySingles).toLowerCase() === "true") return false;
+  return false;
 }
 
 /**
@@ -1906,8 +1911,8 @@ function collectDebitSpreadShortStrikeCandidates(
 
   const volMinShort = Math.max(200, Math.floor(MIN_CONTRACT_VOLUME * 0.45));
   const oiMinShort = Math.max(80, Math.floor(MIN_CONTRACT_OI * 0.45));
-  /** Was ~0.9% of spot (~$1.80 on a $200 name) — rejected common 1-strike-wide weeklies. */
-  const minWingUsd = Math.min(Math.max(spacing * 0.5, underlyingSpot * 0.0035, 0.2), 8);
+  /** One strike step minimum — do not use % of spot (blocked SPY/QQQ $1-wide weeklies). */
+  const minWingUsd = Math.min(Math.max(spacing * 0.85, 0.2), 8);
   const maxWingUsd = Math.min(Math.max(underlyingSpot * 0.055, spacing * 2.5), 40);
 
   const scoreLiquidity = (row: OptionChainContract) =>
@@ -5417,12 +5422,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     const strikeNum = parseFloat(String(trade.strikePrice));
+    const expiry = String(trade.expirationDate ?? "").trim();
     const optionTypeRaw = trade.optionType as string;
     const optionType = (
       optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
     ) as "CALL" | "PUT";
 
-    /** Journal "Debit Spread" — same legs/expiry as GET /api/options-chain; persisted on alert + position at emit. */
+    /** Debit spread execution uses the alert's expiry + Schwab chain (not display-card 14d legs). */
     let usedDebitSpread = false;
     let spreadCommitShortK: number | null = null;
     let spreadCommitExpiry: string | null = null;
@@ -5430,36 +5436,68 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (
       liveDebitSpreadExecutionEnabled() &&
       Number.isFinite(strikeNum) &&
-      strikeNum > 0
+      strikeNum > 0 &&
+      expiry
     ) {
       try {
-        const { shortStrike, expiry: debitExpiry } = resolveDisplayDebitSpreadLegs(
+        const spotFallback = parseFloat(String(trade.stockPrice));
+        const { expGte, expLte } = getSnapshotExpirationRange();
+        const chain = await fetchSchwabOptionChain(
           trade.symbol,
-          strikeNum,
-          optionType,
+          optionType === "CALL" ? "call" : "put",
+          expGte,
+          expLte,
         );
-        if (Number.isFinite(shortStrike) && shortStrike > 0 && Math.abs(shortStrike - strikeNum) > 1e-6) {
-          const occLong = buildOccTicker(trade.symbol, strikeNum, debitExpiry, optionType);
-          const occShort = buildOccTicker(trade.symbol, shortStrike, debitExpiry, optionType);
-          const [longQ, shortQ] = await Promise.all([
-            fetchLiveOptionQuote(trade.symbol, occLong),
-            fetchLiveOptionQuote(trade.symbol, occShort),
-          ]);
-          const longMid = midFromOptionQuote(longQ);
-          const shortMid = midFromOptionQuote(shortQ);
-          if (longMid != null && shortMid != null && longMid > shortMid) {
-            const nd = Math.abs(longMid - shortMid);
+        const spot =
+          Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
+        const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
+          chain,
+          expiry,
+          strikeNum,
+          spot,
+          optionType,
+          8,
+        );
+        let longPxBase =
+          (await fetchLiveOptionPrice(
+            trade.symbol,
+            buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
+            "entry",
+          )) ?? null;
+        if (longPxBase == null || longPxBase <= 0) {
+          const scannerPrem = parseFloat(String(trade.premium ?? "0"));
+          if (Number.isFinite(scannerPrem) && scannerPrem > 0) longPxBase = scannerPrem;
+        }
+        for (const shortPick of shortLegCandidates) {
+          if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
+            continue;
+          }
+          const shortK = shortPick.strikePrice;
+          const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
+          const longPx = longPxBase;
+          const shortPx =
+            shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "exit") : null;
+          if (
+            longPx != null &&
+            shortPx != null &&
+            Number.isFinite(longPx) &&
+            Number.isFinite(shortPx) &&
+            longPx > 0 &&
+            longPx > shortPx
+          ) {
+            const nd = longPx - shortPx;
             if (Number.isFinite(nd) && nd > 0) {
               netDebitQuoted = nd;
               usedDebitSpread = true;
-              spreadCommitShortK = shortStrike;
-              spreadCommitExpiry = debitExpiry;
+              spreadCommitShortK = shortK;
+              spreadCommitExpiry = expiry;
+              break;
             }
           }
         }
-        if (!usedDebitSpread) {
+        if (!usedDebitSpread && shortLegCandidates.length > 0) {
           console.warn(
-            `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} short=${spreadCommitShortK ?? "?"} expiry=${spreadCommitExpiry ?? getExpiryNearDays(trade.symbol, 14)}`,
+            `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} expiry=${expiry} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
           );
         }
       } catch (e) {
@@ -5542,7 +5580,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
     if (!openBookRow) {
       console.warn(
-        `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_SINGLE_POSITIONS=1 to open single-leg rows`,
+        `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_DEBIT_SPREAD_ONLY=0 to allow single-leg fallback`,
       );
     } else if (skipBookPricing || skipBookStock) {
       console.warn(
