@@ -36,6 +36,7 @@ import {
   conditionsMet,
   contractPassesVolOiFilter,
   alertFilterHitCount,
+  contractFlowPickScore,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -3343,6 +3344,12 @@ function pickContractForAlert(qualifying: OptionChainContract[], spot: number): 
       atmDist < MIN_ATM_DISTANCE ? (MIN_ATM_DISTANCE - atmDist) * 10 :
       atmDist > MAX_ATM_DISTANCE ? (atmDist - MAX_ATM_DISTANCE) * 10 :
       0;
+    const flowScore = contractFlowPickScore({
+      volume: c.volume ?? 0,
+      openInterest: c.openInterest ?? 0,
+      premium,
+      filterHits: hits,
+    });
     return {
       c,
       hits,
@@ -3350,15 +3357,14 @@ function pickContractForAlert(qualifying: OptionChainContract[], spot: number): 
       premiumPenalty,
       distancePenalty,
       atmDist,
-      notional: (c.volume ?? 0) * premium * 100,
+      flowScore,
     };
   });
   scored.sort((a, b) => {
     if (a.premiumPenalty !== b.premiumPenalty) return a.premiumPenalty - b.premiumPenalty;
     if (a.distancePenalty !== b.distancePenalty) return a.distancePenalty - b.distancePenalty;
-    if (b.hits !== a.hits) return b.hits - a.hits;
+    if (b.flowScore !== a.flowScore) return b.flowScore - a.flowScore;
     if (Math.abs(a.atmDist - b.atmDist) > 0.0001) return a.atmDist - b.atmDist;
-    if (Math.abs(a.notional - b.notional) > 1) return b.notional - a.notional;
     return (b.c.gamma ?? 0) - (a.c.gamma ?? 0);
   });
   return scored[0]?.c ?? qualifying[0];
@@ -3727,19 +3733,22 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       sigDelta++;
       return { trade: null, b, sigDelta };
     }
-    // Favor higher-conviction contracts so rank selection is not dominated by low-score B entries.
+    // Favor flow-quality contracts (moderate notional, sane vol/OI) over mega-block hedges.
     const selected = [...eligibleHits]
       .sort((a, b) => {
-        if (a.hits !== b.hits) return b.hits - a.hits;
-        const aNotional = (Number(a.c.volume ?? 0) * Number(a.c.premium ?? 0) * 100);
-        const bNotional = (Number(b.c.volume ?? 0) * Number(b.c.premium ?? 0) * 100);
-        if (aNotional !== bNotional) return bNotional - aNotional;
-        const aGamma = Number(a.c.gamma ?? 0);
-        const bGamma = Number(b.c.gamma ?? 0);
-        if (aGamma !== bGamma) return bGamma - aGamma;
-        const aVolOi = Number(a.c.openInterest ?? 0) > 0 ? Number(a.c.volume ?? 0) / Number(a.c.openInterest ?? 1) : 0;
-        const bVolOi = Number(b.c.openInterest ?? 0) > 0 ? Number(b.c.volume ?? 0) / Number(b.c.openInterest ?? 1) : 0;
-        if (aVolOi !== bVolOi) return bVolOi - aVolOi;
+        const aScore = contractFlowPickScore({
+          volume: Number(a.c.volume ?? 0),
+          openInterest: Number(a.c.openInterest ?? 0),
+          premium: Number(a.c.premium ?? 0),
+          filterHits: a.hits,
+        });
+        const bScore = contractFlowPickScore({
+          volume: Number(b.c.volume ?? 0),
+          openInterest: Number(b.c.openInterest ?? 0),
+          premium: Number(b.c.premium ?? 0),
+          filterHits: b.hits,
+        });
+        if (bScore !== aScore) return bScore - aScore;
         const aDist = Math.abs(a.c.strikePrice - S);
         const bDist = Math.abs(b.c.strikePrice - S);
         if (aDist !== bDist) return aDist - bDist;
@@ -5773,10 +5782,26 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       // Emit in scanner qualification order only (`rank_score` is still computed per trade for gates & persistence).
       const emitOrder = qualifiedTrades;
+      const openBook = await storage.getOpenBacktestPositions();
+      const openSymDirKeys = new Set(
+        openBook.map((p) => {
+          const sym = String(p.symbol ?? "").toUpperCase();
+          const dir = String(p.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
+          return `${sym}_${dir}`;
+        }),
+      );
 
       for (const trade of emitOrder) {
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
+        const emitSym = String(trade.symbol ?? "").toUpperCase();
+        const emitDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
+        if (openSymDirKeys.has(`${emitSym}_${emitDir}`)) {
+          console.warn(
+            `REJECT_REASON symbol=${trade.symbol} reason=open_position hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+          );
+          continue;
+        }
         let tctx = await getRankThrottleContext(db, etNow, atMs);
 
         const sideways = await evaluateSidewaysPreTradeFilter({
@@ -5859,7 +5884,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               `REJECT_REASON symbol=${trade.symbol} reason=alert_commit_skip hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
             );
           }
-          if (committed) emittedThisTick += 1;
+          if (committed) {
+            emittedThisTick += 1;
+            openSymDirKeys.add(`${emitSym}_${emitDir}`);
+          }
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }

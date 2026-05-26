@@ -2,8 +2,8 @@
  * Live-only ranking / throttle layer (does not change scanner qualification rules).
  *
  * Calibrated from fields already on each alert (same inputs the desk sees post-hoc):
- * - Higher gamma and 4–5/5 filter hits skew toward resolved winners in live book history.
- * - Notional and block-style volume vs OI line up with institutional flow prints.
+ * - 3–4/5 filter hits + moderate notional ($150k–$400k) beat 5/5 mega-block hedges in live book.
+ * - Extreme vol/OI (>8×) and notional >$750k anti-correlate with winners — score down, not block.
  * - ORB break magnitude (spot past high/low) and mid-morning timing reduce opening noise.
  *
  * Top drivers (for tuning): filterHits, gamma, notional depth, volume/OI gap, ORB extension %, minutes since open.
@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.12-filter-hit-emit-floor";
+export const ALERT_SYSTEM_VERSION = "v3.13-live-book-calibration";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -47,20 +47,30 @@ function scoreGamma(gamma: number): number {
 
 function scoreFilterHits(hits: number): number {
   if (hits <= 2) return 25;
-  if (hits === 3) return 52;
-  if (hits === 4) return 78;
-  return 100;
+  if (hits === 3) return 58;
+  if (hits === 4) return 100;
+  if (hits === 5) return 76;
+  return 76;
 }
 
 function scoreNotional(notional: number): number {
   const base = COND_NOTIONAL_MIN;
-  return Math.max(0, Math.min(100, ((notional / base - 1) / 1.5) * 100));
+  if (notional <= base) return 0;
+  const sweetHigh = 400_000;
+  if (notional <= sweetHigh) {
+    return Math.max(0, Math.min(100, ((notional / base - 1) / 1.2) * 100));
+  }
+  const decay = Math.min(55, ((notional - sweetHigh) / 600_000) * 55);
+  return Math.max(25, 100 - decay);
 }
 
 function scoreVolOiRatio(volume: number, oi: number): number {
   if (oi <= 0) return 40;
   const r = volume / oi;
-  return Math.max(0, Math.min(100, ((r - 1) / 3) * 100));
+  if (r <= 1) return Math.max(0, r * 40);
+  if (r <= 4) return 40 + ((r - 1) / 3) * 60;
+  if (r <= 8) return Math.max(20, 100 - ((r - 4) / 4) * 80);
+  return Math.max(0, 20 - ((r - 8) / 6) * 20);
 }
 
 function scoreOrbExtension(
