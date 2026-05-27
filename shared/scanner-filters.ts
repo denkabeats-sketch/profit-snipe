@@ -23,8 +23,8 @@ export const COND_BLOCK_MIN = 175;
 /** Live emit bar: 4/5 filters including $$$ ($150k+ notional) — blocks thin 4/5 like $72k AAPL. */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
-/** Minimum 1-contract debit to count toward the $1.5k–$2k daily envelope ($0.60 = $60/contract). */
-export const LIVE_MIN_EMIT_TRADE_COST_USD = 60;
+/** Reject contracts above this per-share premium ($5 → $500/contract max debit). */
+export const LIVE_MAX_EMIT_PREMIUM = 5;
 
 export function contractNotionalUsd(input: {
   volume: number;
@@ -84,7 +84,7 @@ export type LiveFlowQualityReject =
   | "high_rank_mega_flow"
   | "insufficient_filters"
   | "thin_notional"
-  | "trade_cost_too_low";
+  | "premium_too_high";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -142,7 +142,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k flow + anti-hedge + minimum debit size. */
+/** Full live emit gate: 4/5 + $150k flow + anti-hedge; daily budget is $1.5k–$2k total only. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -155,17 +155,15 @@ export function passesLiveQualityEmitGate(input: {
   rankScore?: number | null;
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
   const hits = input.filterHits ?? 0;
+  const prem = input.premium ?? 0;
   if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
     return { ok: false, reason: "insufficient_filters" };
   }
-  if (!contractHitsNotionalFilter({ volume: input.volume, premium: input.premium })) {
+  if (!contractHitsNotionalFilter({ volume: input.volume, premium: prem })) {
     return { ok: false, reason: "thin_notional" };
   }
-  const tradeCost = contractNotionalUsd({ volume: input.volume, premium: input.premium }) / 100;
-  const debitCost = (input.premium ?? 0) * 100;
-  const cost = Number.isFinite(debitCost) && debitCost > 0 ? debitCost : tradeCost;
-  if (cost < LIVE_MIN_EMIT_TRADE_COST_USD) {
-    return { ok: false, reason: "trade_cost_too_low" };
+  if (prem > LIVE_MAX_EMIT_PREMIUM) {
+    return { ok: false, reason: "premium_too_high" };
   }
   return passesLiveAntiHedgeGate(input);
 }
@@ -215,10 +213,7 @@ export function pickBestFlowContract<T extends {
       premium: Number(b.c.premium ?? 0),
       filterHits: b.hits,
     });
-    if (Math.abs(bScore - aScore) > 3) return bScore - aScore;
-    const aDebit = Number(a.c.premium ?? 0) * 100;
-    const bDebit = Number(b.c.premium ?? 0) * 100;
-    if (bDebit !== aDebit) return bDebit - aDebit;
+    if (bScore !== aScore) return bScore - aScore;
     const aDist = Math.abs(a.c.strikePrice - spot);
     const bDist = Math.abs(b.c.strikePrice - spot);
     if (aDist !== bDist) return aDist - bDist;

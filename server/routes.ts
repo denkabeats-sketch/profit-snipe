@@ -3251,8 +3251,8 @@ const MAX_DTE          = 7;
 const MAX_IV           = 0.60;
 const MIN_PREMIUM      = 0.30;
 const MIN_PREMIUM_RELAXED = 0.25;
-const PREFERRED_MAX_PREMIUM = 1.00;
-const MAX_PREMIUM      = 1.20;
+const PREFERRED_MAX_PREMIUM = 2.50;
+const MAX_PREMIUM      = 5.00;
 const MIN_CONTRACT_VOLUME = 550;
 const MIN_CONTRACT_OI = 120;
 const MIN_ATM_DISTANCE = 0.01;
@@ -5792,10 +5792,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const emitOrder = [...qualifiedTrades].sort((a, b) => {
         const sa = computeLiveSignalScore(a, Date.now()).score;
         const sb = computeLiveSignalScore(b, Date.now()).score;
-        const costA = estimateLiveTradeCapitalUsd(a);
-        const costB = estimateLiveTradeCapitalUsd(b);
-        if (sb !== sa) return sb - sa;
-        return costB - costA;
+        return sb - sa;
       });
       const openBook = await storage.getOpenBacktestPositions();
       const openSymDirKeys = new Set(
