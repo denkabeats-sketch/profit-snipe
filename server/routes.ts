@@ -37,6 +37,7 @@ import {
   contractPassesVolOiFilter,
   alertFilterHitCount,
   contractFlowPickScore,
+  passesLiveFlowQualityGate,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -3668,6 +3669,13 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         return false;
       }
       if (!basicOk(c)) return false;
+      const hits = alertFilterHitCount({
+        orbBreakout: true,
+        gamma: c.gamma,
+        volume: c.volume,
+        openInterest: c.openInterest,
+        premium: c.premium,
+      });
       const score = {
         orb: true,
         highGamma:  c.gamma >= COND_GAMMA_MIN,
@@ -3675,7 +3683,17 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
         blockTrade: c.volume >= COND_BLOCK_MIN,
       };
-      return conditionsMet(score);
+      if (!conditionsMet(score)) return false;
+      return passesLiveFlowQualityGate({
+        optionType,
+        stockPrice: S,
+        openingHigh: orbHigh,
+        openingLow: orbLow,
+        volume: c.volume,
+        openInterest: c.openInterest,
+        premium: c.premium,
+        filterHits: hits,
+      }).ok;
     });
 
     if (qualifying.length === 0) {
@@ -5802,7 +5820,36 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           );
           continue;
         }
+
         let tctx = await getRankThrottleContext(db, etNow, atMs);
+
+        const flowGate = passesLiveFlowQualityGate({
+          optionType: trade.optionType,
+          stockPrice: parseFloat(String(trade.stockPrice ?? 0)),
+          openingHigh: parseFloat(String(trade.openingHigh ?? 0)),
+          openingLow: parseFloat(String(trade.openingLow ?? 0)),
+          volume: Number(trade.volume ?? 0),
+          openInterest: Number(trade.openInterest ?? 0),
+          premium: parseFloat(String(trade.premium ?? 0)),
+          filterHits: Number(trade.filterHits ?? 0),
+          rankScore: ranked.score,
+        });
+        if (!flowGate.ok) {
+          console.warn(
+            `REJECT_REASON symbol=${trade.symbol} reason=flow_quality_${flowGate.reason} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+          );
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: estimateLiveTradeCapitalUsd(trade),
+            dailyCapitalUsed: tctx.dailyCapitalUsed,
+            alertsSentToday: tctx.sentToday,
+            decision: "BLOCKED",
+            reason: `flow_quality:${flowGate.reason}`,
+          });
+          continue;
+        }
 
         const sideways = await evaluateSidewaysPreTradeFilter({
           trade: trade as any,

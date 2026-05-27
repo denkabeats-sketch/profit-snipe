@@ -5,12 +5,8 @@ import { desc, eq, and } from "drizzle-orm";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { notifyTradeFeedPersisted } from "./trade-feed-sync";
 import { recordTradeInserted } from "./trades-feed-diagnostics";
-import { contractPassesVolOiFilter } from "@shared/scanner-filters";
+import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN } from "@shared/scanner-filters";
 
-const ALERT_GAMMA_MIN = 0.006;
-const ALERT_NOTIONAL_MIN = 90_000;
-const ALERT_BLOCK_MIN = 175;
-/** Must match `LIVE_ALERT_FILTER_HITS_REQUIRED` in routes + `conditionsMet` (3-of-5 bar filters). */
 const ALERT_MIN_FILTER_HITS = 3;
 
 function toNum(value: unknown): number {
@@ -42,10 +38,10 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
 
   return {
     orbBreakout,
-    highGamma: gamma >= ALERT_GAMMA_MIN,
+    highGamma: gamma >= COND_GAMMA_MIN,
     highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
-    highNotional: notional >= ALERT_NOTIONAL_MIN,
-    blockTrade: volume >= ALERT_BLOCK_MIN,
+    highNotional: notional >= COND_NOTIONAL_MIN,
+    blockTrade: volume >= COND_BLOCK_MIN,
   };
 }
 

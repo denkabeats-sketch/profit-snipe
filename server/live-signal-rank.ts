@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.13-live-book-calibration";
+export const ALERT_SYSTEM_VERSION = "v3.14-flow-quality-alerts";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -178,10 +178,10 @@ export async function countRankedAlertsEtDate(db: Db, etDate: string): Promise<n
   return Number(row?.c ?? 0);
 }
 
-/** Fixed daily rank floor (no overnight adaptive drift). Never below A-tier cutoff (68). */
+/** Label/tier reference floor only — emit uses hit-based floors in `effectiveEmitFloor`. */
 const STATIC_RANK_FLOOR = Math.max(
-  68,
-  Math.min(90, parseInt(process.env.LIVE_RANK_MIN_SCORE ?? "68", 10) || 68),
+  45,
+  Math.min(90, parseInt(process.env.LIVE_RANK_MIN_SCORE ?? "45", 10) || 45),
 );
 
 type AlertSystemMode = "normal" | "legacy";
@@ -240,19 +240,18 @@ function filterHitsEmitFloor(filterHits: number | null | undefined): number {
 }
 
 /**
- * Align emit floor with scanner qualification: 3/5 trades score ~45–60, so a flat 68 floor
- * rejected nearly every qualified candidate. Under the daily capital target, use hit-based floors;
- * after target, apply throttle pressure so late-day emits stay selective.
+ * Hit-based emit floor (3/5→45, 4/5→52, 5/5→60). Never regress to the static 68 tier floor
+ * after the daily capital target — that was blocking qualified alerts mid-session.
+ * Late-day bumps only tighten after many sends.
  */
 export function effectiveEmitFloor(
   trade: { filterHits?: number | null },
   ctx: RankThrottleContext,
 ): number {
-  const hitsFloor = filterHitsEmitFloor(trade.filterHits);
-  if (ctx.dailyCapitalUsed >= MIN_CAPITAL_TARGET_USD) {
-    return Math.max(hitsFloor, ctx.floor);
+  let floor = filterHitsEmitFloor(trade.filterHits);
+  if (ctx.dailyCapitalUsed >= MIN_CAPITAL_TARGET_USD && ctx.sentToday >= 12) {
+    floor += 2;
   }
-  let floor = hitsFloor;
   if (ctx.sentToday >= 20) floor += 4;
   if (ctx.sentToday >= 23) floor += 6;
   return Math.min(94, floor);
@@ -560,7 +559,8 @@ export type AlertControlLogReason =
   | "early_session_15m"
   | "early_session_capital"
   | "trade_cost_cap"
-  | "trade_cost_range";
+  | "trade_cost_range"
+  | "flow_quality";
 
 /** Kept for callers; live temp logs are SCANNER_TICK / ALERT_EMITTED only (routes). */
 export function logAlertControlDecision(_entry: {

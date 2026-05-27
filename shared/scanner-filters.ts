@@ -6,6 +6,17 @@ export const COND_VOL_OI_MIN_MULTIPLE = 1.0;
 export const COND_VOL_OI_MIN_ABS_VOL = 500;
 export const COND_VOL_OI_MIN_ABS_OI = 1;
 export const COND_NOTIONAL_MIN = 150_000;
+/** Live book: mega-block hedges above ~$650k hit -50% stop; winners clustered $150k–$400k. */
+export const COND_NOTIONAL_MAX = 650_000;
+/** 5/5 filter hits above this notional are typically institutional hedges, not momentum flow. */
+export const COND_MEGA_BLOCK_NOTIONAL = 450_000;
+/** Extreme vol/OI above this with large notional anti-correlates with winners in live book. */
+export const COND_VOL_OI_MAX_RATIO = 8;
+/** High rank score + large notional = mega-flow hedges that lost at -50% in live book. */
+export const LIVE_HIGH_RANK_NOTIONAL_SCORE = 63;
+export const LIVE_HIGH_RANK_NOTIONAL_MIN = 380_000;
+/** CALL side underperformed in live book (30% WR); require stronger break. */
+export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const COND_BLOCK_MIN = 175;
 
 export function conditionsMet(score: {
@@ -23,6 +34,85 @@ export function conditionsMet(score: {
     score.blockTrade,
   ].filter(Boolean).length;
   return hits >= 3;
+}
+
+export function computeOrbExtensionPct(input: {
+  optionType: string;
+  stockPrice: number;
+  openingHigh: number;
+  openingLow: number;
+}): number {
+  const spot = input.stockPrice ?? 0;
+  const isCall = String(input.optionType ?? "").toUpperCase().startsWith("C");
+  if (!Number.isFinite(spot) || spot <= 0) return 0;
+  if (isCall) {
+    const h = input.openingHigh ?? 0;
+    if (!(h > 0)) return 0;
+    return Math.max(0, (spot - h) / h) * 100;
+  }
+  const l = input.openingLow ?? 0;
+  if (!(l > 0)) return 0;
+  return Math.max(0, (l - spot) / l) * 100;
+}
+
+export type LiveFlowQualityReject =
+  | "notional_cap"
+  | "mega_block_hedge"
+  | "extreme_vol_oi"
+  | "weak_orb_extension"
+  | "high_rank_mega_flow";
+
+/** Hard emit gate calibrated from live closed-trade book (does not change stop/TP). */
+export function passesLiveFlowQualityGate(input: {
+  optionType: string;
+  stockPrice: number;
+  openingHigh: number;
+  openingLow: number;
+  volume: number;
+  openInterest: number;
+  premium: number;
+  filterHits: number;
+  rankScore?: number | null;
+}): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
+  const v = input.volume ?? 0;
+  const oi = Math.max(1, input.openInterest ?? 0);
+  const prem = input.premium ?? 0;
+  const notional = v * prem * 100;
+  const volOi = v / oi;
+  const hits = input.filterHits ?? 0;
+  const isCall = String(input.optionType ?? "").toUpperCase().startsWith("C");
+  const rankScore = input.rankScore != null ? Number(input.rankScore) : NaN;
+
+  if (notional > COND_NOTIONAL_MAX) {
+    return { ok: false, reason: "notional_cap" };
+  }
+  if (hits >= 5 && notional > COND_MEGA_BLOCK_NOTIONAL) {
+    return { ok: false, reason: "mega_block_hedge" };
+  }
+  if (volOi > COND_VOL_OI_MAX_RATIO && notional > COND_MEGA_BLOCK_NOTIONAL) {
+    return { ok: false, reason: "extreme_vol_oi" };
+  }
+  if (
+    Number.isFinite(rankScore) &&
+    rankScore >= LIVE_HIGH_RANK_NOTIONAL_SCORE &&
+    notional > LIVE_HIGH_RANK_NOTIONAL_MIN
+  ) {
+    return { ok: false, reason: "high_rank_mega_flow" };
+  }
+
+  if (isCall) {
+    const orbExt = computeOrbExtensionPct({
+      optionType: input.optionType,
+      stockPrice: input.stockPrice,
+      openingHigh: input.openingHigh,
+      openingLow: input.openingLow,
+    });
+    if (orbExt < LIVE_CALL_MIN_ORB_EXTENSION_PCT) {
+      return { ok: false, reason: "weak_orb_extension" };
+    }
+  }
+
+  return { ok: true };
 }
 
 export function contractPassesVolOiFilter(c: { volume: number; openInterest: number }): boolean {

@@ -18,6 +18,7 @@ import {
   COND_NOTIONAL_MIN,
   COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_ABS_VOL,
+  passesLiveFlowQualityGate,
 } from "@shared/scanner-filters";
 
 /** Backtest-only filter profile (does not change live `scanner-filters.ts`). */
@@ -797,6 +798,19 @@ function collectDaySignals(
       }
     }
     if (hits < relax.minFilterHits) continue;
+
+    const optionType = isCall ? "CALL" : "PUT";
+    const flowOk = passesLiveFlowQualityGate({
+      optionType,
+      stockPrice: S,
+      openingHigh: orbH,
+      openingLow: orbL,
+      volume: vAdj,
+      openInterest: synthOi,
+      premium: prem,
+      filterHits: hits,
+    });
+    if (!flowOk.ok) continue;
 
     out.push({
       tradeDate: ymd,
