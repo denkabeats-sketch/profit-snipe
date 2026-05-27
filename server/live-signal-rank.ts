@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.17-capital-envelope-only";
+export const ALERT_SYSTEM_VERSION = "v3.18-alert-pacing";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -191,6 +191,26 @@ function getAlertSystemMode(): AlertSystemMode {
 
 // Strict daily model (control-plane only): keep alerts + capital inside the $2k envelope.
 const MAX_PER_DAY = 18;
+
+/** One ranked alert per 10s scanner tick — prevents 6+ megacap dumps in a single pass. */
+export const MAX_EMITS_PER_SCANNER_TICK = 1;
+
+/** Minimum gap between ranked alerts (spread $1.5k–$2k across the session). */
+export function minMsBetweenRankedAlerts(dailyCapitalUsedUsd: number): number {
+  const underDeploy = dailyCapitalUsedUsd < MIN_CAPITAL_TARGET_USD;
+  const fallback = underDeploy ? 3 * 60_000 : 5 * 60_000;
+  const raw = parseInt(process.env.LIVE_MIN_MS_BETWEEN_ALERTS ?? String(fallback), 10);
+  return Math.max(60_000, Math.min(15 * 60_000, Number.isFinite(raw) ? raw : fallback));
+}
+
+export function isRankedAlertSpacingBlocked(
+  lastAlertAtMs: number | null,
+  atMs: number,
+  dailyCapitalUsedUsd: number,
+): boolean {
+  if (lastAlertAtMs == null || !Number.isFinite(lastAlertAtMs)) return false;
+  return atMs - lastAlertAtMs < minMsBetweenRankedAlerts(dailyCapitalUsedUsd);
+}
 
 /** Hard daily capital cap for ranked live alerts (allocation, not scoring). Env: DAILY_CAPITAL_LIMIT_USD */
 const DAILY_CAPITAL_LIMIT_USD = 2_000;

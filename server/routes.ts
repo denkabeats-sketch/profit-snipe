@@ -18,6 +18,10 @@ import {
   getDailyCapitalLimitUsd,
   clearPendingCapitalReservations,
   ALERT_SYSTEM_VERSION,
+  MAX_EMITS_PER_SCANNER_TICK,
+  isRankedAlertSpacingBlocked,
+  minMsBetweenRankedAlerts,
+  MIN_CAPITAL_TARGET_USD,
 } from "./live-signal-rank";
 import {
   creditSpreadMetrics,
@@ -5789,6 +5793,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               .join(",");
       console.warn(`SCAN_QUALIFIED count=${qualifiedTrades.length} syms=${symDirFull}`);
 
+      const paceCtx = await getRankThrottleContext(db, etNow, Date.now());
+      const paceNow = Date.now();
+      if (
+        qualifiedTrades.length > 0 &&
+        isRankedAlertSpacingBlocked(paceCtx.lastAlertAtMs, paceNow, paceCtx.dailyCapitalUsed)
+      ) {
+        const since = paceCtx.lastAlertAtMs != null ? paceNow - paceCtx.lastAlertAtMs : 0;
+        console.warn(
+          `SCAN_PACE_WAIT ms_since_last=${since} need=${minMsBetweenRankedAlerts(paceCtx.dailyCapitalUsed)} capital=$${paceCtx.dailyCapitalUsed.toFixed(0)} target=$${MIN_CAPITAL_TARGET_USD}`,
+        );
+      } else if (qualifiedTrades.length > 0) {
       const emitOrder = [...qualifiedTrades].sort((a, b) => {
         const sa = computeLiveSignalScore(a, Date.now()).score;
         const sb = computeLiveSignalScore(b, Date.now()).score;
@@ -5804,6 +5819,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       );
 
       for (const trade of emitOrder) {
+        if (emittedThisTick >= MAX_EMITS_PER_SCANNER_TICK) break;
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
         const emitSym = String(trade.symbol ?? "").toUpperCase();
@@ -5928,12 +5944,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           if (committed) {
             emittedThisTick += 1;
             openSymDirKeys.add(`${emitSym}_${emitDir}`);
+            break;
           }
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
         }
 
         await getRankThrottleContext(db, etNow, Date.now());
+      }
       }
 
     } catch (err) {
