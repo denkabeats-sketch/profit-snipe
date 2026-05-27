@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.20-flow-book-fix";
+export const ALERT_SYSTEM_VERSION = "v3.21-spread-premium-sync";
 
 /** More alerts per tick while under daily deploy target ($1.5k). */
 export function maxEmitsPerScannerTick(dailyCapitalUsedUsd: number): number {
@@ -486,30 +486,54 @@ export type LiveTradeCapitalInput = {
   spreadWidth?: string | number | null;
   /** Net credit per share; defaults to `premium` when omitted. */
   netCredit?: string | number | null;
+  /** Net debit per share for DEBIT_SPREAD (falls back to premium). */
+  spreadNetDebit?: string | number | null;
+  /** Contracts for this alert (default 1). */
+  contracts?: number | null;
   /** From live scanner qualification; tightens adaptive rank floor alignment with filter threshold. */
   filterHits?: number | null;
 };
 
+/** Size contracts to fill the daily deploy envelope without per-trade minimum hacks. */
+export function computeAlertContractQty(
+  costPerContractUsd: number,
+  dailyCapitalUsedUsd: number,
+): number {
+  if (!Number.isFinite(costPerContractUsd) || costPerContractUsd <= 0) return 1;
+  const remaining = Math.max(0, MIN_CAPITAL_TARGET_USD - dailyCapitalUsedUsd);
+  if (remaining < 75) return 1;
+  const slice = Math.min(500, Math.max(200, remaining / 3));
+  const qty = Math.floor(slice / costPerContractUsd);
+  return Math.max(1, Math.min(30, qty));
+}
+
 /**
- * Capital allocated per alert (1 contract): debit strategies use debit×100; credit spreads use (width−credit)×100.
- * Live scanner rows are typically SINGLE (net debit = premium).
+ * Capital allocated per alert: per-contract cost × contracts.
+ * DEBIT_SPREAD uses spread net debit; CREDIT_SPREAD uses width − credit.
  */
 export function estimateLiveTradeCapitalUsd(trade: LiveTradeCapitalInput): number {
+  const qty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
   const strategy = String(trade.strategy ?? "SINGLE").toUpperCase().replace(/-/g, "_");
   if (strategy === "CREDIT_SPREAD") {
     const w = Number(trade.spreadWidth);
     const credit = Number(trade.netCredit ?? trade.premium);
     if (Number.isFinite(w) && w > 0 && Number.isFinite(credit) && credit >= 0) {
       const maxLossPerShare = Math.max(0, w - credit);
-      return Math.round(maxLossPerShare * 100 * 100) / 100;
+      return Math.round(maxLossPerShare * 100 * qty * 100) / 100;
     }
     const p = Number(trade.premium);
     if (!Number.isFinite(p) || p <= 0) return 0;
-    return Math.round(p * 100 * 100) / 100;
+    return Math.round(p * 100 * qty * 100) / 100;
+  }
+  if (strategy === "DEBIT_SPREAD") {
+    const nd = Number(trade.spreadNetDebit ?? trade.premium);
+    if (Number.isFinite(nd) && nd > 0) {
+      return Math.round(nd * 100 * qty * 100) / 100;
+    }
   }
   const p = Number(trade.premium);
   if (!Number.isFinite(p) || p <= 0) return 0;
-  return Math.round(p * 100 * 100) / 100;
+  return Math.round(p * 100 * qty * 100) / 100;
 }
 
 export async function getDailyCapitalUsedUsd(db: Db, etDate: string): Promise<number> {
@@ -523,7 +547,13 @@ function roundUsd(v: number): number {
 async function getDailyAlertAllocatedUsd(db: Db, etDate: string): Promise<number> {
   const [row] = await db
     .select({
-      s: sql<number>`coalesce(sum((${optionTrades.premium})::numeric * 100), 0)::float`,
+      s: sql<number>`coalesce(sum(
+        case
+          when upper(${optionTrades.strategy}) = 'DEBIT_SPREAD' and ${optionTrades.spreadNetDebit} is not null
+            then (${optionTrades.spreadNetDebit})::numeric * 100 * coalesce(${optionTrades.contracts}, 1)
+          else (${optionTrades.premium})::numeric * 100 * coalesce(${optionTrades.contracts}, 1)
+        end
+      ), 0)::float`,
     })
     .from(optionTrades)
     .where(

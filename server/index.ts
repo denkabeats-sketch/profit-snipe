@@ -9,9 +9,9 @@ import helmet from "helmet";
 import cors from "cors";
 import rateLimit from "express-rate-limit";
 import { registerRoutes } from "./routes";
+import { pool } from "./db";
 import { serveStatic } from "./static";
 import { createServer } from "http";
-import { pool } from "./db";
 import "./auth";
 import { handleStripeWebhook } from "./stripe-webhook";
 
@@ -236,6 +236,14 @@ app.use((req, res, next) => {
 });
 
 (async () => {
+  try {
+    await pool.query(
+      "ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS contracts integer NOT NULL DEFAULT 1",
+    );
+  } catch (e) {
+    console.warn("option_trades.contracts column ensure skipped:", String(e));
+  }
+
   try {
     await registerRoutes(httpServer, app);
   } catch (e) {

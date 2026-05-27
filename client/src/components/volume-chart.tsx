@@ -140,7 +140,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         iv: String(highlightedTrade.impliedVolatility ?? 0.25),
         tradeType: highlightedTrade.tradeType ?? "BUY",
         expiry: highlightedTrade.expirationDate ?? "",
-        strategy: highlightedTrade.strategy ?? "SINGLE",
+        strategy: highlightedTrade.strategy ?? (highlightedTrade.spreadNetDebit ? "DEBIT_SPREAD" : "SINGLE"),
         shortStrike: highlightedTrade.shortStrikePrice
           ? String(Number(highlightedTrade.shortStrikePrice))
           : "",

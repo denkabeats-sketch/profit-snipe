@@ -33,6 +33,8 @@ export const optionTrades = pgTable("option_trades", {
   shortStrikePrice: numeric("short_strike_price"),
   /** Net debit per share for debit spread alerts (null for SINGLE). */
   spreadNetDebit: numeric("spread_net_debit"),
+  /** Contracts sized for daily deploy target ($1.5k–$2k). */
+  contracts: integer("contracts").notNull().default(1),
   stockPrice: numeric("stock_price"),
   openingHigh: numeric("opening_high"),
   openingLow: numeric("opening_low"),

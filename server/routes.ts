@@ -10,6 +10,7 @@ import {
   evaluateLiveAlertEmit,
   getRankThrottleContext,
   estimateLiveTradeCapitalUsd,
+  computeAlertContractQty,
   countRankedAlertsEtDate,
   getDailyCapitalUsedUsd,
   reserveDailyCapitalForEmit,
@@ -5519,6 +5520,133 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     sessionReviewCache = null;
   }
 
+/** Quote debit spread for alert emit + commit (same expiry/strikes as scanner). */
+async function quoteDebitSpreadForAlert(trade: {
+  symbol: string;
+  strikePrice: string | number;
+  expirationDate: string;
+  optionType: string;
+  stockPrice?: string | number;
+  premium?: string | number;
+}): Promise<{
+  usedDebitSpread: boolean;
+  netDebitQuoted: number | null;
+  spreadCommitShortK: number | null;
+  spreadCommitExpiry: string | null;
+}> {
+  const strikeNum = parseFloat(String(trade.strikePrice));
+  const expiry = String(trade.expirationDate ?? "").trim();
+  const optionType = (
+    String(trade.optionType ?? "").toUpperCase().startsWith("C") ? "CALL" : "PUT"
+  ) as "CALL" | "PUT";
+  let usedDebitSpread = false;
+  let spreadCommitShortK: number | null = null;
+  let spreadCommitExpiry: string | null = null;
+  let netDebitQuoted: number | null = null;
+
+  if (!liveDebitSpreadExecutionEnabled() || !Number.isFinite(strikeNum) || strikeNum <= 0 || !expiry) {
+    return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
+  }
+
+  try {
+    const spotFallback = parseFloat(String(trade.stockPrice));
+    const { expGte, expLte } = getSnapshotExpirationRange();
+    const chain = await fetchSchwabOptionChain(
+      trade.symbol,
+      optionType === "CALL" ? "call" : "put",
+      expGte,
+      expLte,
+    );
+    const spot = Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
+    const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
+      chain,
+      expiry,
+      strikeNum,
+      spot,
+      optionType,
+      8,
+    );
+    let longPxBase =
+      (await fetchLiveOptionPrice(
+        trade.symbol,
+        buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
+        "entry",
+      )) ?? null;
+    if (longPxBase == null || longPxBase <= 0) {
+      const scannerPrem = parseFloat(String(trade.premium ?? "0"));
+      if (Number.isFinite(scannerPrem) && scannerPrem > 0) longPxBase = scannerPrem;
+    }
+    for (const shortPick of shortLegCandidates) {
+      if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
+        continue;
+      }
+      const shortK = shortPick.strikePrice;
+      const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
+      const longPx = longPxBase;
+      const shortPx = shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "exit") : null;
+      if (
+        longPx != null &&
+        shortPx != null &&
+        Number.isFinite(longPx) &&
+        Number.isFinite(shortPx) &&
+        longPx > 0 &&
+        longPx > shortPx
+      ) {
+        const nd = longPx - shortPx;
+        if (Number.isFinite(nd) && nd > 0) {
+          netDebitQuoted = nd;
+          usedDebitSpread = true;
+          spreadCommitShortK = shortK;
+          spreadCommitExpiry = expiry;
+          break;
+        }
+      }
+    }
+    if (!usedDebitSpread && shortLegCandidates.length > 0) {
+      console.warn(
+        `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} expiry=${expiry} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
+      );
+    }
+  } catch (e) {
+    console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
+  }
+
+  return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
+}
+
+async function buildEmitTradeWithExecution(
+  trade: any,
+  dailyCapitalUsed: number,
+): Promise<any> {
+  const spread = await quoteDebitSpreadForAlert(trade);
+  const scannerPrem = parseFloat(String(trade.premium ?? "0"));
+  const perContractUsd =
+    spread.usedDebitSpread && spread.netDebitQuoted != null && spread.netDebitQuoted > 0
+      ? spread.netDebitQuoted * 100
+      : Number.isFinite(scannerPrem) && scannerPrem > 0
+        ? scannerPrem * 100
+        : 0;
+  const contractQty = computeAlertContractQty(perContractUsd, dailyCapitalUsed);
+  const displayPrem =
+    spread.usedDebitSpread && spread.netDebitQuoted != null
+      ? spread.netDebitQuoted
+      : scannerPrem;
+
+  return {
+    ...trade,
+    contracts: contractQty,
+    strategy: spread.usedDebitSpread ? "DEBIT_SPREAD" : String(trade.strategy ?? "SINGLE"),
+    spreadNetDebit:
+      spread.usedDebitSpread && spread.netDebitQuoted != null
+        ? spread.netDebitQuoted.toFixed(4)
+        : undefined,
+    shortStrikePrice:
+      spread.spreadCommitShortK != null ? spread.spreadCommitShortK.toFixed(2) : trade.shortStrikePrice,
+    premium: Number.isFinite(displayPrem) ? displayPrem.toFixed(4) : trade.premium,
+    _spreadResolved: spread,
+  };
+}
+
   
   /** Persist alert + paper/backtest hooks (shared by ranked and LIVE_RANK_DISABLED paths). */
   async function commitLiveRankedAlert(
@@ -5566,91 +5694,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
     ) as "CALL" | "PUT";
 
-    /** Debit spread execution uses the alert's expiry + Schwab chain (not display-card 14d legs). */
-    let usedDebitSpread = false;
-    let spreadCommitShortK: number | null = null;
-    let spreadCommitExpiry: string | null = null;
-    let netDebitQuoted: number | null = null;
-    if (
-      liveDebitSpreadExecutionEnabled() &&
-      Number.isFinite(strikeNum) &&
-      strikeNum > 0 &&
-      expiry
-    ) {
-      try {
-        const spotFallback = parseFloat(String(trade.stockPrice));
-        const { expGte, expLte } = getSnapshotExpirationRange();
-        const chain = await fetchSchwabOptionChain(
-          trade.symbol,
-          optionType === "CALL" ? "call" : "put",
-          expGte,
-          expLte,
-        );
-        const spot =
-          Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
-        const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
-          chain,
-          expiry,
-          strikeNum,
-          spot,
-          optionType,
-          8,
-        );
-        let longPxBase =
-          (await fetchLiveOptionPrice(
-            trade.symbol,
-            buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
-            "entry",
-          )) ?? null;
-        if (longPxBase == null || longPxBase <= 0) {
-          const scannerPrem = parseFloat(String(trade.premium ?? "0"));
-          if (Number.isFinite(scannerPrem) && scannerPrem > 0) longPxBase = scannerPrem;
-        }
-        for (const shortPick of shortLegCandidates) {
-          if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
-            continue;
-          }
-          const shortK = shortPick.strikePrice;
-          const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
-          const longPx = longPxBase;
-          const shortPx =
-            shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "exit") : null;
-          if (
-            longPx != null &&
-            shortPx != null &&
-            Number.isFinite(longPx) &&
-            Number.isFinite(shortPx) &&
-            longPx > 0 &&
-            longPx > shortPx
-          ) {
-            const nd = longPx - shortPx;
-            if (Number.isFinite(nd) && nd > 0) {
-              netDebitQuoted = nd;
-              usedDebitSpread = true;
-              spreadCommitShortK = shortK;
-              spreadCommitExpiry = expiry;
-              break;
-            }
-          }
-        }
-        if (!usedDebitSpread && shortLegCandidates.length > 0) {
-          console.warn(
-            `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} expiry=${expiry} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
-          );
-        }
-      } catch (e) {
-        console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
-      }
-    }
+    const preSpread = trade._spreadResolved as Awaited<ReturnType<typeof quoteDebitSpreadForAlert>> | undefined;
+    const spreadQuote = preSpread ?? (await quoteDebitSpreadForAlert(trade));
+    const { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry } = spreadQuote;
+
+    const contractQty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
+    const displayPremium =
+      usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
+        ? netDebitQuoted
+        : parseFloat(String(trade.premium ?? "0"));
 
     const tradeForInsert = {
       ...trade,
       optionType,
+      contracts: contractQty,
       strategy: usedDebitSpread ? "DEBIT_SPREAD" : String(trade.strategy ?? "SINGLE"),
       shortStrikePrice:
         usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK.toFixed(2) : undefined,
       spreadNetDebit:
-        usedDebitSpread && netDebitQuoted != null ? netDebitQuoted.toFixed(2) : undefined,
+        usedDebitSpread && netDebitQuoted != null ? netDebitQuoted.toFixed(4) : undefined,
+      premium: Number.isFinite(displayPremium) && displayPremium > 0
+        ? displayPremium.toFixed(4)
+        : trade.premium,
     };
 
     try {
@@ -5671,8 +5736,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       /* non-fatal — alert still persists with scanner premium */
     }
 
+    const { _spreadResolved: _omitSpread, ...tradeForDb } = tradeForInsert as Record<string, unknown>;
+
     const inserted = await storage.insertTrade({
-      ...tradeForInsert,
+      ...(tradeForDb as typeof tradeForInsert),
       rankScore,
       rankLabel,
     });
@@ -5884,16 +5951,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
 
         let tctx = await getRankThrottleContext(db, etNow, atMs);
+        const execTrade = await buildEmitTradeWithExecution(trade, tctx.dailyCapitalUsed);
 
         const flowGate = passesLiveQualityEmitGate({
-          optionType: trade.optionType,
-          stockPrice: parseFloat(String(trade.stockPrice ?? 0)),
-          openingHigh: parseFloat(String(trade.openingHigh ?? 0)),
-          openingLow: parseFloat(String(trade.openingLow ?? 0)),
-          volume: Number(trade.volume ?? 0),
-          openInterest: Number(trade.openInterest ?? 0),
-          premium: parseFloat(String(trade.premium ?? 0)),
-          filterHits: Number(trade.filterHits ?? 0),
+          optionType: execTrade.optionType,
+          stockPrice: parseFloat(String(execTrade.stockPrice ?? 0)),
+          openingHigh: parseFloat(String(execTrade.openingHigh ?? 0)),
+          openingLow: parseFloat(String(execTrade.openingLow ?? 0)),
+          volume: Number(execTrade.volume ?? 0),
+          openInterest: Number(execTrade.openInterest ?? 0),
+          premium: parseFloat(String(execTrade.premium ?? 0)),
+          filterHits: Number(execTrade.filterHits ?? 0),
           rankScore: ranked.score,
         });
         if (!flowGate.ok) {
@@ -5904,7 +5972,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             symbol: trade.symbol,
             score: ranked.score,
             label: ranked.label,
-            tradeCost: estimateLiveTradeCapitalUsd(trade),
+            tradeCost: estimateLiveTradeCapitalUsd(execTrade),
             dailyCapitalUsed: tctx.dailyCapitalUsed,
             alertsSentToday: tctx.sentToday,
             decision: "BLOCKED",
@@ -5914,7 +5982,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
 
         const sideways = await evaluateSidewaysPreTradeFilter({
-          trade: trade as any,
+          trade: execTrade as any,
           score: ranked.score,
         });
         if (sideways.blocked) {
@@ -5925,7 +5993,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             symbol: trade.symbol,
             score: ranked.score,
             label: ranked.label,
-            tradeCost: estimateLiveTradeCapitalUsd(trade),
+            tradeCost: estimateLiveTradeCapitalUsd(execTrade),
             dailyCapitalUsed: tctx.dailyCapitalUsed,
             alertsSentToday: tctx.sentToday,
             decision: "BLOCKED",
@@ -5937,7 +6005,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const ev = await evaluateLiveAlertEmit(
           db,
           etNow,
-          { ...trade, symbol: trade.symbol },
+          { ...execTrade, symbol: execTrade.symbol },
           ranked.score,
           ranked.label,
           atMs,
@@ -5983,10 +6051,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         console.warn(`FINAL_SELECTION symbol=${trade.symbol} direction=${selDir} score=${ranked.score}`);
         try {
           const committed = await commitLiveRankedAlert(
-            trade as any,
+            execTrade as any,
             ranked.score,
             ranked.label,
-            (trade.filterHits || 5) < 5,
+            (execTrade.filterHits || 5) < 5,
           );
           if (!committed) {
             console.warn(
@@ -7827,13 +7895,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const shortFromAlert = Number(shortStrikeParam);
       const hasAlertShort = Number.isFinite(shortFromAlert) && shortFromAlert > 0;
-      const debitExpiry =
-        strategyParam === "DEBIT_SPREAD" && expiry ? expiry : getExpiryNearDays(symbol, 14);
+      const debitExpiry = expiry ?? getExpiryNearDays(symbol, 14);
       const debitDTE = Math.max(1, Math.round(
         (new Date(debitExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));
 
-      const [creditStrikes, debitStrikes] = await Promise.all([
+      const [creditStrikes, debitStrikesFromCache] = await Promise.all([
         getStrikesForSymbolExpiry(symbol, creditExpiry),
         getStrikesForSymbolExpiry(symbol, debitExpiry),
       ]);
@@ -7845,10 +7912,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       const debitBoughtStrike = K;
       let debitSoldStrike = isBullish
-        ? nearestStrikeAbove(debitStrikes.length ? debitStrikes : [K], K, symbol)
-        : nearestStrikeBelow(debitStrikes.length ? debitStrikes : [K], K, symbol);
+        ? nearestStrikeAbove(debitStrikesFromCache.length ? debitStrikesFromCache : [K], K, symbol)
+        : nearestStrikeBelow(debitStrikesFromCache.length ? debitStrikesFromCache : [K], K, symbol);
+
       if (hasAlertShort) {
         debitSoldStrike = shortFromAlert;
+      } else if (expiry) {
+        const { expGte, expLte } = getSnapshotExpirationRange();
+        const debitChain = await fetchSchwabOptionChain(symbol, debitType, expGte, expLte);
+        const dir = isBullish ? "CALL" : "PUT";
+        const cands = collectDebitSpreadShortStrikeCandidates(debitChain, expiry, K, S, dir, 8);
+        if (cands[0]?.strikePrice != null) {
+          debitSoldStrike = cands[0].strikePrice;
+        }
       }
 
       const singleTicker = buildOccTicker(symbol, K, tradeExpiry, singleType);

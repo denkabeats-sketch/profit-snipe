@@ -112,7 +112,14 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const volume    = Number(trade.volume);
                 const oi        = Number(trade.openInterest);
                 const premium   = Number(trade.premium);
-                const notional  = volume * premium * 100;
+                const strategy  = String(trade.strategy ?? "SINGLE").toUpperCase();
+                const spreadDebit = trade.spreadNetDebit != null ? Number(trade.spreadNetDebit) : NaN;
+                const displayPrem =
+                  strategy === "DEBIT_SPREAD" && Number.isFinite(spreadDebit) && spreadDebit > 0
+                    ? spreadDebit
+                    : premium;
+                const contracts = Math.max(1, Number(trade.contracts ?? 1) || 1);
+                const notional  = volume * displayPrem * 100;
                 const stockPrice  = Number(trade.stockPrice);
                 const orbHigh   = Number(trade.openingHigh);
                 const orbLow    = Number(trade.openingLow);
@@ -251,7 +258,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                       <div className="flex flex-col items-end gap-1">
                         <div>
                           ${getBestDisplayPrice({
-                          premium,
+                          premium: displayPrem,
                           bidPrice: trade.bidPrice ? Number(trade.bidPrice) : null,
                           askPrice: trade.askPrice ? Number(trade.askPrice) : null,
                           markPrice: trade.markPrice ? Number(trade.markPrice) : null,
@@ -260,6 +267,9 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                           tradeType: String(trade.tradeType ?? "BUY").toUpperCase() === "SELL" ? "SELL" : "BUY"
                         }).toFixed(2)}
                         </div>
+                        {strategy === "DEBIT_SPREAD" && (
+                          <span className="text-[9px] text-purple-300 font-sans">spread net · {contracts}×</span>
+                        )}
                       </div>
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right font-mono", cNotional && "text-emerald-300 font-bold")}>
