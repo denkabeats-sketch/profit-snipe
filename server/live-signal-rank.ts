@@ -16,7 +16,13 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.18-alert-pacing";
+export const ALERT_SYSTEM_VERSION = "v3.19-86pct-gate";
+
+/** More alerts per tick while under daily deploy target ($1.5k). */
+export function maxEmitsPerScannerTick(dailyCapitalUsedUsd: number): number {
+  if (dailyCapitalUsedUsd < MIN_CAPITAL_TARGET_USD) return 2;
+  return 1;
+}
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -49,8 +55,8 @@ function scoreFilterHits(hits: number): number {
   if (hits <= 2) return 25;
   if (hits === 3) return 58;
   if (hits === 4) return 100;
-  if (hits === 5) return 76;
-  return 76;
+  if (hits === 5) return 100;
+  return 100;
 }
 
 function scoreNotional(notional: number): number {
@@ -192,15 +198,15 @@ function getAlertSystemMode(): AlertSystemMode {
 // Strict daily model (control-plane only): keep alerts + capital inside the $2k envelope.
 const MAX_PER_DAY = 18;
 
-/** One ranked alert per 10s scanner tick — prevents 6+ megacap dumps in a single pass. */
+/** One ranked alert per 10s tick once deploy target is met. */
 export const MAX_EMITS_PER_SCANNER_TICK = 1;
 
-/** Minimum gap between ranked alerts (spread $1.5k–$2k across the session). */
+/** Minimum gap between ranked alerts — faster fill toward $1.5k deploy target. */
 export function minMsBetweenRankedAlerts(dailyCapitalUsedUsd: number): number {
-  const underDeploy = dailyCapitalUsedUsd < MIN_CAPITAL_TARGET_USD;
-  const fallback = underDeploy ? 3 * 60_000 : 5 * 60_000;
-  const raw = parseInt(process.env.LIVE_MIN_MS_BETWEEN_ALERTS ?? String(fallback), 10);
-  return Math.max(60_000, Math.min(15 * 60_000, Number.isFinite(raw) ? raw : fallback));
+  if (dailyCapitalUsedUsd < 1_000) return 60_000;
+  if (dailyCapitalUsedUsd < MIN_CAPITAL_TARGET_USD) return 90_000;
+  const raw = parseInt(process.env.LIVE_MIN_MS_BETWEEN_ALERTS ?? String(5 * 60_000), 10);
+  return Math.max(60_000, Math.min(15 * 60_000, Number.isFinite(raw) ? raw : 5 * 60_000));
 }
 
 export function isRankedAlertSpacingBlocked(

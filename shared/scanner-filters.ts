@@ -20,11 +20,21 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 4/5 filters including $$$ ($150k+ notional) — blocks thin 4/5 like $72k AAPL. */
-export const LIVE_EMIT_MIN_FILTER_HITS = 4;
+/** Live emit bar: 5/5 only — 4/5 alerts were ~50% WR in live book. */
+export const LIVE_EMIT_MIN_FILTER_HITS = 5;
 
-/** Reject contracts above this per-share premium ($5 → $500/contract max debit). */
+/** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
+export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
+export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
+
+/** Must be outside ORB (blocks 0% extension prints); winners can be ~0.32%+. */
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
+
+/** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
+
+/** Quality band for ~86% WR — live losers averaged ~$2.54–$3.45/contract. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 3.0;
 
 export function contractNotionalUsd(input: {
   volume: number;
@@ -84,6 +94,7 @@ export type LiveFlowQualityReject =
   | "high_rank_mega_flow"
   | "insufficient_filters"
   | "thin_notional"
+  | "notional_above_sweet"
   | "premium_too_high";
 
 /**
@@ -142,7 +153,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k flow + anti-hedge; daily budget is $1.5k–$2k total only. */
+/** Full live emit gate: 5/5 + $150k–$400k sweet spot + ORB extension + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -156,15 +167,34 @@ export function passesLiveQualityEmitGate(input: {
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
   const hits = input.filterHits ?? 0;
   const prem = input.premium ?? 0;
+  const notional = contractNotionalUsd({ volume: input.volume, premium: prem });
+
   if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
     return { ok: false, reason: "insufficient_filters" };
   }
-  if (!contractHitsNotionalFilter({ volume: input.volume, premium: prem })) {
+  if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
+  }
+  if (notional > LIVE_EMIT_NOTIONAL_SWEET_MAX) {
+    return { ok: false, reason: "notional_above_sweet" };
   }
   if (prem > LIVE_MAX_EMIT_PREMIUM) {
     return { ok: false, reason: "premium_too_high" };
   }
+  if (prem > LIVE_EMIT_QUALITY_MAX_PREMIUM) {
+    return { ok: false, reason: "premium_too_high" };
+  }
+
+  const orbExt = computeOrbExtensionPct({
+    optionType: input.optionType,
+    stockPrice: input.stockPrice,
+    openingHigh: input.openingHigh,
+    openingLow: input.openingLow,
+  });
+  if (orbExt < LIVE_MIN_ORB_EXTENSION_PCT) {
+    return { ok: false, reason: "weak_orb_extension" };
+  }
+
   return passesLiveAntiHedgeGate(input);
 }
 
@@ -183,6 +213,11 @@ export function passesLiveFlowQualityGate(input: {
   return passesLiveAntiHedgeGate(input);
 }
 
+export function contractInEmitSweetSpot(input: { volume: number; premium: number }): boolean {
+  const n = contractNotionalUsd(input);
+  return n >= LIVE_EMIT_NOTIONAL_MIN && n <= LIVE_EMIT_NOTIONAL_SWEET_MAX;
+}
+
 /** Prefer contracts that clear the $$$ filter when the chain has any. */
 export function pickBestFlowContract<T extends {
   volume: number;
@@ -196,8 +231,11 @@ export function pickBestFlowContract<T extends {
 ): T | null {
   if (candidates.length === 0) return null;
   const withHits = candidates.map((c) => ({ c, hits: hitsFor(c) }));
-  const pool = withHits.filter((x) =>
-    contractHitsNotionalFilter({ volume: x.c.volume, premium: x.c.premium }),
+  const pool = withHits.filter(
+    (x) =>
+      x.hits >= LIVE_EMIT_MIN_FILTER_HITS &&
+      contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }) &&
+      x.c.premium <= LIVE_EMIT_QUALITY_MAX_PREMIUM,
   );
   if (pool.length === 0) return null;
   const sorted = [...pool].sort((a, b) => {

@@ -18,7 +18,7 @@ import {
   getDailyCapitalLimitUsd,
   clearPendingCapitalReservations,
   ALERT_SYSTEM_VERSION,
-  MAX_EMITS_PER_SCANNER_TICK,
+  maxEmitsPerScannerTick,
   isRankedAlertSpacingBlocked,
   minMsBetweenRankedAlerts,
   MIN_CAPITAL_TARGET_USD,
@@ -43,8 +43,11 @@ import {
   contractFlowPickScore,
   pickBestFlowContract,
   passesLiveQualityEmitGate,
-  contractHitsNotionalFilter,
+  contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
+  LIVE_MIN_ORB_EXTENSION_PCT,
+  LIVE_EMIT_QUALITY_MAX_PREMIUM,
+  computeOrbExtensionPct,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -92,7 +95,7 @@ const SYMBOLS = [
  * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
  */
-/** Scanner + emit require 4/5 with $$$ notional (see LIVE_EMIT_MIN_FILTER_HITS). */
+/** Scanner + emit require 5/5 in $150k–$400k sweet spot (see LIVE_EMIT_MIN_FILTER_HITS). */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
 type TimedCache<T> = { value: T; expiresAt: number };
@@ -3614,6 +3617,16 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (close5m < MIN_STOCK_PRICE) { b.minStock++; return { trade: null, b, sigDelta }; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+    const orbExtSpot = computeOrbExtensionPct({
+      optionType,
+      stockPrice: S,
+      openingHigh: orbHigh,
+      openingLow: orbLow,
+    });
+    if (orbExtSpot < LIVE_MIN_ORB_EXTENSION_PCT) {
+      b.insideOrb++;
+      return { trade: null, b, sigDelta };
+    }
     const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
     // Per-symbol+direction cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
     if (symbolsInCooldown.has(cooldownKey)) {
@@ -3739,7 +3752,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const eligibleHits = withHits.filter(
       (x) =>
         x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
-        contractHitsNotionalFilter({ volume: x.c.volume, premium: x.c.premium }),
+        contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }) &&
+        x.c.premium <= LIVE_EMIT_QUALITY_MAX_PREMIUM,
     );
     if (eligibleHits.length === 0) {
       b.finalGate++;
@@ -5819,7 +5833,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       );
 
       for (const trade of emitOrder) {
-        if (emittedThisTick >= MAX_EMITS_PER_SCANNER_TICK) break;
+        if (emittedThisTick >= maxEmitsPerScannerTick(paceCtx.dailyCapitalUsed)) break;
         const atMs = Date.now();
         const ranked = computeLiveSignalScore(trade, atMs);
         const emitSym = String(trade.symbol ?? "").toUpperCase();
