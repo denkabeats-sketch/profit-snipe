@@ -37,7 +37,8 @@ import {
   contractPassesVolOiFilter,
   alertFilterHitCount,
   contractFlowPickScore,
-  passesLiveFlowQualityGate,
+  pickBestFlowContract,
+  passesLiveAntiHedgeGate,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -3669,13 +3670,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         return false;
       }
       if (!basicOk(c)) return false;
-      const hits = alertFilterHitCount({
-        orbBreakout: true,
-        gamma: c.gamma,
-        volume: c.volume,
-        openInterest: c.openInterest,
-        premium: c.premium,
-      });
       const score = {
         orb: true,
         highGamma:  c.gamma >= COND_GAMMA_MIN,
@@ -3683,17 +3677,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
         blockTrade: c.volume >= COND_BLOCK_MIN,
       };
-      if (!conditionsMet(score)) return false;
-      return passesLiveFlowQualityGate({
-        optionType,
-        stockPrice: S,
-        openingHigh: orbHigh,
-        openingLow: orbLow,
-        volume: c.volume,
-        openInterest: c.openInterest,
-        premium: c.premium,
-        filterHits: hits,
-      }).ok;
+      return conditionsMet(score);
     });
 
     if (qualifying.length === 0) {
@@ -3751,31 +3735,31 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       sigDelta++;
       return { trade: null, b, sigDelta };
     }
-    // Favor flow-quality contracts (moderate notional, sane vol/OI) over mega-block hedges.
-    const selected = [...eligibleHits]
-      .sort((a, b) => {
-        const aScore = contractFlowPickScore({
-          volume: Number(a.c.volume ?? 0),
-          openInterest: Number(a.c.openInterest ?? 0),
-          premium: Number(a.c.premium ?? 0),
-          filterHits: a.hits,
-        });
-        const bScore = contractFlowPickScore({
-          volume: Number(b.c.volume ?? 0),
-          openInterest: Number(b.c.openInterest ?? 0),
-          premium: Number(b.c.premium ?? 0),
-          filterHits: b.hits,
-        });
-        if (bScore !== aScore) return bScore - aScore;
-        const aDist = Math.abs(a.c.strikePrice - S);
-        const bDist = Math.abs(b.c.strikePrice - S);
-        if (aDist !== bDist) return aDist - bDist;
-        const liqA = Math.min(a.c.volume, a.c.openInterest);
-        const liqB = Math.min(b.c.volume, b.c.openInterest);
-        return liqB - liqA;
-      })[0];
-    const selectedBest = selected.c;
-    const finalHits = selected.hits;
+    // Prefer $$$-clearing contracts when available; fall back to best 3/5 otherwise.
+    const selectedBest = pickBestFlowContract(
+      eligibleHits.map((x) => x.c),
+      S,
+      (c) =>
+        alertFilterHitCount({
+          orbBreakout: true,
+          gamma: c.gamma,
+          volume: c.volume,
+          openInterest: c.openInterest,
+          premium: c.premium,
+        }),
+    );
+    if (!selectedBest) {
+      b.finalGate++;
+      sigDelta++;
+      return { trade: null, b, sigDelta };
+    }
+    const finalHits = alertFilterHitCount({
+      orbBreakout: true,
+      gamma: selectedBest.gamma,
+      volume: selectedBest.volume,
+      openInterest: selectedBest.openInterest,
+      premium: selectedBest.premium,
+    });
 
     const originalCandidate = [...contracts]
       .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
@@ -5823,7 +5807,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         let tctx = await getRankThrottleContext(db, etNow, atMs);
 
-        const flowGate = passesLiveFlowQualityGate({
+        const flowGate = passesLiveAntiHedgeGate({
           optionType: trade.optionType,
           stockPrice: parseFloat(String(trade.stockPrice ?? 0)),
           openingHigh: parseFloat(String(trade.openingHigh ?? 0)),

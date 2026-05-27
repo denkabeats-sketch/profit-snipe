@@ -1,1 +1,1 @@
-// deploy trigger 2026-05-27T14:10:00Z — flow-quality gate + alert emit floor fix (v3.14)
+// deploy trigger 2026-05-27T15:00:00Z — alert volume fix + $$$ contract preference (v3.15)

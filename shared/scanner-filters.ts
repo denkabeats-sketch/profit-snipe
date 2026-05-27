@@ -15,9 +15,24 @@ export const COND_VOL_OI_MAX_RATIO = 8;
 /** High rank score + large notional = mega-flow hedges that lost at -50% in live book. */
 export const LIVE_HIGH_RANK_NOTIONAL_SCORE = 63;
 export const LIVE_HIGH_RANK_NOTIONAL_MIN = 380_000;
-/** CALL side underperformed in live book (30% WR); require stronger break. */
+/** CALL ORB extension gate only applies when flow is large enough to behave like a mega-print. */
 export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
+export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
+
+export function contractNotionalUsd(input: {
+  volume: number;
+  premium: number;
+}): number {
+  return (input.volume ?? 0) * (input.premium ?? 0) * 100;
+}
+
+export function contractHitsNotionalFilter(input: {
+  volume: number;
+  premium: number;
+}): boolean {
+  return contractNotionalUsd(input) >= COND_NOTIONAL_MIN;
+}
 
 export function conditionsMet(score: {
   orb: boolean;
@@ -62,8 +77,11 @@ export type LiveFlowQualityReject =
   | "weak_orb_extension"
   | "high_rank_mega_flow";
 
-/** Hard emit gate calibrated from live closed-trade book (does not change stop/TP). */
-export function passesLiveFlowQualityGate(input: {
+/**
+ * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
+ * Does NOT block thin/moderate flow — scanner 3/5 qualification handles entry bar.
+ */
+export function passesLiveAntiHedgeGate(input: {
   optionType: string;
   stockPrice: number;
   openingHigh: number;
@@ -77,7 +95,7 @@ export function passesLiveFlowQualityGate(input: {
   const v = input.volume ?? 0;
   const oi = Math.max(1, input.openInterest ?? 0);
   const prem = input.premium ?? 0;
-  const notional = v * prem * 100;
+  const notional = contractNotionalUsd({ volume: v, premium: prem });
   const volOi = v / oi;
   const hits = input.filterHits ?? 0;
   const isCall = String(input.optionType ?? "").toUpperCase().startsWith("C");
@@ -100,7 +118,7 @@ export function passesLiveFlowQualityGate(input: {
     return { ok: false, reason: "high_rank_mega_flow" };
   }
 
-  if (isCall) {
+  if (isCall && notional >= LIVE_CALL_ORB_GATE_NOTIONAL_MIN) {
     const orbExt = computeOrbExtensionPct({
       optionType: input.optionType,
       stockPrice: input.stockPrice,
@@ -113,6 +131,62 @@ export function passesLiveFlowQualityGate(input: {
   }
 
   return { ok: true };
+}
+
+/** @deprecated Use passesLiveAntiHedgeGate — kept for scripts. */
+export function passesLiveFlowQualityGate(input: {
+  optionType: string;
+  stockPrice: number;
+  openingHigh: number;
+  openingLow: number;
+  volume: number;
+  openInterest: number;
+  premium: number;
+  filterHits: number;
+  rankScore?: number | null;
+}): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
+  return passesLiveAntiHedgeGate(input);
+}
+
+/** Prefer contracts that clear the $$$ filter when the chain has any. */
+export function pickBestFlowContract<T extends {
+  volume: number;
+  openInterest: number;
+  premium: number;
+  strikePrice: number;
+}>(
+  candidates: T[],
+  spot: number,
+  hitsFor: (c: T) => number,
+): T | null {
+  if (candidates.length === 0) return null;
+  const withHits = candidates.map((c) => ({ c, hits: hitsFor(c) }));
+  const withNotional = withHits.filter((x) =>
+    contractHitsNotionalFilter({ volume: x.c.volume, premium: x.c.premium }),
+  );
+  const pool = withNotional.length > 0 ? withNotional : withHits;
+  const sorted = [...pool].sort((a, b) => {
+    const aScore = contractFlowPickScore({
+      volume: Number(a.c.volume ?? 0),
+      openInterest: Number(a.c.openInterest ?? 0),
+      premium: Number(a.c.premium ?? 0),
+      filterHits: a.hits,
+    });
+    const bScore = contractFlowPickScore({
+      volume: Number(b.c.volume ?? 0),
+      openInterest: Number(b.c.openInterest ?? 0),
+      premium: Number(b.c.premium ?? 0),
+      filterHits: b.hits,
+    });
+    if (bScore !== aScore) return bScore - aScore;
+    const aDist = Math.abs(a.c.strikePrice - spot);
+    const bDist = Math.abs(b.c.strikePrice - spot);
+    if (aDist !== bDist) return aDist - bDist;
+    const liqA = Math.min(a.c.volume, a.c.openInterest);
+    const liqB = Math.min(b.c.volume, b.c.openInterest);
+    return liqB - liqA;
+  });
+  return sorted[0]?.c ?? null;
 }
 
 export function contractPassesVolOiFilter(c: { volume: number; openInterest: number }): boolean {
