@@ -6,7 +6,7 @@ import "dotenv/config";
 import { eq, and, isNotNull } from "drizzle-orm";
 import { db } from "../server/db";
 import * as schema from "@shared/schema";
-import { passesLiveFlowQualityGate } from "../shared/scanner-filters";
+import { passesLiveQualityEmitGate } from "../shared/scanner-filters";
 
 const { backtestPositions, optionTrades } = schema;
 
@@ -32,7 +32,7 @@ async function main() {
     const oh = parseFloat(String(ot.openingHigh ?? "0"));
     const ol = parseFloat(String(ot.openingLow ?? "0"));
     const fh = Number(ot.filterHits ?? 0);
-    const gate = passesLiveFlowQualityGate({
+    const gate = passesLiveQualityEmitGate({
       optionType: String(ot.optionType ?? "CALL"),
       stockPrice: sp,
       openingHigh: oh,

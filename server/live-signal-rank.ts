@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.15-alert-volume-fix";
+export const ALERT_SYSTEM_VERSION = "v3.16-quality-capital-1500";
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -220,21 +220,18 @@ const LEGACY_CAPITAL_TAIL_MIN_SCORE = Math.max(
   Math.min(100, parseInt(process.env.CAPITAL_TAIL_MIN_SCORE ?? "75", 10) || 75),
 );
 
-/** Target minimum deployed capital (ET day); below this we ease score floor (not scoring weights). Env: MIN_CAPITAL_TARGET_USD */
+/** Target minimum deployed capital (ET day); below this we ease score floor to fill the envelope. */
 export const MIN_CAPITAL_TARGET_USD = Math.max(
-  500,
-  Math.min(
-    DAILY_CAPITAL_LIMIT_USD,
-    1_400,
-  ),
+  1_500,
+  Math.min(DAILY_CAPITAL_LIMIT_USD, parseInt(process.env.MIN_CAPITAL_TARGET_USD ?? "1500", 10) || 1500),
 );
 
 /** Minimum rank score to emit by scanner filter-hit count (3-of-5 qualification). */
 function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   const hits = filterHits != null ? Number(filterHits) : NaN;
   if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
-  if (hits >= 5) return 60;
-  if (hits >= 4) return 52;
+  if (hits >= 5) return 55;
+  if (hits >= 4) return 46;
   if (hits >= 3) return 45;
   return STATIC_RANK_FLOOR;
 }
@@ -249,9 +246,11 @@ export function effectiveEmitFloor(
   ctx: RankThrottleContext,
 ): number {
   let floor = filterHitsEmitFloor(trade.filterHits);
-  if (ctx.dailyCapitalUsed >= MIN_CAPITAL_TARGET_USD && ctx.sentToday >= 12) {
-    floor += 2;
+  const underDeploy = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
+  if (underDeploy) {
+    return Math.min(94, floor);
   }
+  if (ctx.sentToday >= 12) floor += 2;
   if (ctx.sentToday >= 20) floor += 4;
   if (ctx.sentToday >= 23) floor += 6;
   return Math.min(94, floor);
@@ -418,23 +417,15 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
     };
   }
 
-  let baseFloor = STATIC_RANK_FLOOR;
   const underCapitalTarget = dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
+  let baseFloor = underCapitalTarget ? 46 : 68;
   if (!underCapitalTarget) {
     if (sentToday >= 20) baseFloor += 4;
     if (sentToday >= 23) baseFloor += 6;
+    const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
+    baseFloor = Math.min(94, baseFloor + Math.min(12, Math.round(pressure * 12)));
   }
-  baseFloor = Math.max(68, Math.min(94, baseFloor));
-
-  const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
-  const capitalBoost = dailyCapitalUsed < 1_000
-    ? 0
-    : (underCapitalTarget
-      ? Math.min(22, Math.round(pressure * 11))
-      : Math.min(22, Math.round(pressure * 22)));
-  baseFloor = Math.max(68, Math.min(94, baseFloor + capitalBoost));
-
-  const floor = baseFloor;
+  const floor = Math.max(46, Math.min(94, baseFloor));
 
   return {
     floor,

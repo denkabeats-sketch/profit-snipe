@@ -20,6 +20,12 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
+/** Live emit bar: 4/5 filters including $$$ ($150k+ notional) — blocks thin 4/5 like $72k AAPL. */
+export const LIVE_EMIT_MIN_FILTER_HITS = 4;
+
+/** Minimum 1-contract debit to count toward the $1.5k–$2k daily envelope ($0.60 = $60/contract). */
+export const LIVE_MIN_EMIT_TRADE_COST_USD = 60;
+
 export function contractNotionalUsd(input: {
   volume: number;
   premium: number;
@@ -75,7 +81,10 @@ export type LiveFlowQualityReject =
   | "mega_block_hedge"
   | "extreme_vol_oi"
   | "weak_orb_extension"
-  | "high_rank_mega_flow";
+  | "high_rank_mega_flow"
+  | "insufficient_filters"
+  | "thin_notional"
+  | "trade_cost_too_low";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -133,6 +142,34 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
+/** Full live emit gate: 4/5 + $150k flow + anti-hedge + minimum debit size. */
+export function passesLiveQualityEmitGate(input: {
+  optionType: string;
+  stockPrice: number;
+  openingHigh: number;
+  openingLow: number;
+  volume: number;
+  openInterest: number;
+  premium: number;
+  filterHits: number;
+  rankScore?: number | null;
+}): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
+  const hits = input.filterHits ?? 0;
+  if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
+    return { ok: false, reason: "insufficient_filters" };
+  }
+  if (!contractHitsNotionalFilter({ volume: input.volume, premium: input.premium })) {
+    return { ok: false, reason: "thin_notional" };
+  }
+  const tradeCost = contractNotionalUsd({ volume: input.volume, premium: input.premium }) / 100;
+  const debitCost = (input.premium ?? 0) * 100;
+  const cost = Number.isFinite(debitCost) && debitCost > 0 ? debitCost : tradeCost;
+  if (cost < LIVE_MIN_EMIT_TRADE_COST_USD) {
+    return { ok: false, reason: "trade_cost_too_low" };
+  }
+  return passesLiveAntiHedgeGate(input);
+}
+
 /** @deprecated Use passesLiveAntiHedgeGate — kept for scripts. */
 export function passesLiveFlowQualityGate(input: {
   optionType: string;
@@ -161,10 +198,10 @@ export function pickBestFlowContract<T extends {
 ): T | null {
   if (candidates.length === 0) return null;
   const withHits = candidates.map((c) => ({ c, hits: hitsFor(c) }));
-  const withNotional = withHits.filter((x) =>
+  const pool = withHits.filter((x) =>
     contractHitsNotionalFilter({ volume: x.c.volume, premium: x.c.premium }),
   );
-  const pool = withNotional.length > 0 ? withNotional : withHits;
+  if (pool.length === 0) return null;
   const sorted = [...pool].sort((a, b) => {
     const aScore = contractFlowPickScore({
       volume: Number(a.c.volume ?? 0),
@@ -178,7 +215,10 @@ export function pickBestFlowContract<T extends {
       premium: Number(b.c.premium ?? 0),
       filterHits: b.hits,
     });
-    if (bScore !== aScore) return bScore - aScore;
+    if (Math.abs(bScore - aScore) > 3) return bScore - aScore;
+    const aDebit = Number(a.c.premium ?? 0) * 100;
+    const bDebit = Number(b.c.premium ?? 0) * 100;
+    if (bDebit !== aDebit) return bDebit - aDebit;
     const aDist = Math.abs(a.c.strikePrice - spot);
     const bDist = Math.abs(b.c.strikePrice - spot);
     if (aDist !== bDist) return aDist - bDist;

@@ -38,7 +38,9 @@ import {
   alertFilterHitCount,
   contractFlowPickScore,
   pickBestFlowContract,
-  passesLiveAntiHedgeGate,
+  passesLiveQualityEmitGate,
+  contractHitsNotionalFilter,
+  LIVE_EMIT_MIN_FILTER_HITS,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -86,7 +88,8 @@ const SYMBOLS = [
  * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
  */
-const LIVE_ALERT_FILTER_HITS_REQUIRED = 3;
+/** Scanner + emit require 4/5 with $$$ notional (see LIVE_EMIT_MIN_FILTER_HITS). */
+const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
 type TimedCache<T> = { value: T; expiresAt: number };
 let latestTradeCache: TimedCache<any | null> | null = null;
@@ -3250,8 +3253,8 @@ const MIN_PREMIUM      = 0.30;
 const MIN_PREMIUM_RELAXED = 0.25;
 const PREFERRED_MAX_PREMIUM = 1.00;
 const MAX_PREMIUM      = 1.20;
-const MIN_CONTRACT_VOLUME = 700;
-const MIN_CONTRACT_OI = 150;
+const MIN_CONTRACT_VOLUME = 550;
+const MIN_CONTRACT_OI = 120;
 const MIN_ATM_DISTANCE = 0.01;
 const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
@@ -3729,13 +3732,17 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         premium: c.premium,
       }),
     }));
-    const eligibleHits = withHits.filter((x) => x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED);
+    const eligibleHits = withHits.filter(
+      (x) =>
+        x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
+        contractHitsNotionalFilter({ volume: x.c.volume, premium: x.c.premium }),
+    );
     if (eligibleHits.length === 0) {
       b.finalGate++;
       sigDelta++;
       return { trade: null, b, sigDelta };
     }
-    // Prefer $$$-clearing contracts when available; fall back to best 3/5 otherwise.
+    // Only $$$-clearing contracts (≥$150k notional) — no thin 4/5 fallback.
     const selectedBest = pickBestFlowContract(
       eligibleHits.map((x) => x.c),
       S,
@@ -5782,8 +5789,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               .join(",");
       console.warn(`SCAN_QUALIFIED count=${qualifiedTrades.length} syms=${symDirFull}`);
 
-      // Emit in scanner qualification order only (`rank_score` is still computed per trade for gates & persistence).
-      const emitOrder = qualifiedTrades;
+      const emitOrder = [...qualifiedTrades].sort((a, b) => {
+        const sa = computeLiveSignalScore(a, Date.now()).score;
+        const sb = computeLiveSignalScore(b, Date.now()).score;
+        const costA = estimateLiveTradeCapitalUsd(a);
+        const costB = estimateLiveTradeCapitalUsd(b);
+        if (sb !== sa) return sb - sa;
+        return costB - costA;
+      });
       const openBook = await storage.getOpenBacktestPositions();
       const openSymDirKeys = new Set(
         openBook.map((p) => {
@@ -5807,7 +5820,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         let tctx = await getRankThrottleContext(db, etNow, atMs);
 
-        const flowGate = passesLiveAntiHedgeGate({
+        const flowGate = passesLiveQualityEmitGate({
           optionType: trade.optionType,
           stockPrice: parseFloat(String(trade.stockPrice ?? 0)),
           openingHigh: parseFloat(String(trade.openingHigh ?? 0)),
