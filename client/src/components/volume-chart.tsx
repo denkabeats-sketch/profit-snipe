@@ -91,8 +91,20 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     staleTime: 0,
   });
 
-  // Volume Distribution sources from the same live alerts feed only (Schwab-only path).
-  // No secondary providers — empty alerts feed → empty chart with explicit empty state.
+  // Live Schwab chain + OPTIONS_BOOK large-flow tape (all scanner symbols, 10s refresh)
+  const { data: largeFlowRows = [] } = useQuery<any[]>({
+    queryKey: ["/api/options-flow/large-orders"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/options-flow/large-orders");
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
+    },
+    refetchInterval: 10_000,
+    staleTime: 5_000,
+  });
+
+  // Volume Distribution: live flow tape + ranked alerts overlay.
 
   // Real 30-day OHLC from Polygon (fetched when dialog opens)
   const { data: ohlcBars } = useQuery<any[]>({
@@ -240,30 +252,41 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     let putsTotal = 0;
     let parsedCallRows = 0;
     let parsedPutRows = 0;
+    let flowRows = 0;
 
-    // Primary source: live persisted alerts (same rows as Live Order Flow table)
-    for (const row of trades) {
-      const ticker = String((row as any).symbol ?? (row as any).ticker ?? "").toUpperCase().trim();
-      if (!ticker) continue;
+    const ingest = (tickerRaw: string, sideRaw: string, volumeRaw: number) => {
+      const ticker = String(tickerRaw ?? "").toUpperCase().trim();
+      const volume = Number(volumeRaw ?? 0);
+      if (!ticker || !Number.isFinite(volume) || volume <= 0) return;
       if (!byTicker[ticker]) byTicker[ticker] = { calls: 0, puts: 0 };
-
-      const volume = Number((row as any).volume ?? 0);
-      if (!Number.isFinite(volume) || volume <= 0) continue;
-
-      const explicitSide = String((row as any).optionType ?? (row as any).side ?? "").toUpperCase();
-      const contractSymbol = String((row as any).contractSymbol ?? (row as any).contract ?? (row as any).optionSymbol ?? "").toUpperCase();
-      const inferredSide = contractSymbol.includes("C") ? "CALL" : contractSymbol.includes("P") ? "PUT" : "";
-      const side = explicitSide || inferredSide;
-
-      if (side === "CALL") {
+      const side = String(sideRaw ?? "").toUpperCase();
+      if (side === "CALL" || side.startsWith("C")) {
         byTicker[ticker].calls += volume;
         callsTotal += volume;
         parsedCallRows += 1;
-      } else if (side === "PUT") {
+      } else if (side === "PUT" || side.startsWith("P")) {
         byTicker[ticker].puts += volume;
         putsTotal += volume;
         parsedPutRows += 1;
       }
+    };
+
+    // Live Schwab chain + OPTIONS_BOOK depth (all scanner symbols)
+    for (const row of largeFlowRows) {
+      flowRows += 1;
+      const bookVol = Math.max(Number(row.bookBidDepth ?? 0), Number(row.bookAskDepth ?? 0));
+      const chainVol = Number(row.volume ?? 0);
+      ingest(row.symbol, row.optionType, Math.max(chainVol, bookVol));
+    }
+
+    // Ranked alerts (same rows as Live Order Flow table)
+    for (const row of trades) {
+      const ticker = String((row as any).symbol ?? (row as any).ticker ?? "");
+      const explicitSide = String((row as any).optionType ?? (row as any).side ?? "").toUpperCase();
+      const contractSymbol = String((row as any).contractSymbol ?? (row as any).contract ?? (row as any).optionSymbol ?? "").toUpperCase();
+      const inferredSide = contractSymbol.includes("C") ? "CALL" : contractSymbol.includes("P") ? "PUT" : "";
+      const side = explicitSide || inferredSide;
+      ingest(ticker, side, Number((row as any).volume ?? 0));
     }
 
     const chartData = Object.entries(byTicker)
@@ -281,6 +304,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       chartData,
       debug: {
         rows: trades.length,
+        flowRows,
         tickers: Object.keys(byTicker).length,
         callsTotal,
         putsTotal,
@@ -288,7 +312,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         parsedPutRows,
       },
     };
-  }, [trades]);
+  }, [trades, largeFlowRows]);
 
   const gammaTrendData = useMemo(() => {
     if (!highlightedTrade) return [];

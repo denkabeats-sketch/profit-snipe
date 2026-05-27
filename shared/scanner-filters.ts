@@ -33,8 +33,8 @@ export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Quality band for ~86% WR — live losers averaged ~$2.54–$3.45/contract. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 3.0;
+/** Quality band for ~86% WR — blocks $3.45 loser; allows $3.25 live setups. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 3.4;
 
 export function contractNotionalUsd(input: {
   volume: number;

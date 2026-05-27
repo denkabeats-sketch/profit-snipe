@@ -1,5 +1,6 @@
 /** Default minimum gap between live alerts for the same underlying symbol (any strike/expiry). */
-export const DEFAULT_SYMBOL_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
+/** Default gap between same symbol+direction alerts (was 60m — too sparse for $1.5k deploy). */
+export const DEFAULT_SYMBOL_ALERT_COOLDOWN_MS = 20 * 60 * 1000;
 
 const MIN_MS = 60 * 1000;
 const MAX_MS = 24 * 60 * 60 * 1000;

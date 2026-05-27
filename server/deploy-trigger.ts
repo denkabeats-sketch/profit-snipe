@@ -1,1 +1,1 @@
-// deploy trigger 2026-05-27T19:45:00Z — 5/5 + $3 premium quality gate (v3.19)
+// deploy trigger 2026-05-27T20:10:00Z — order book enrich + emit break fix (v3.20)

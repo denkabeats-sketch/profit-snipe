@@ -301,6 +301,9 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
               <tr>
                 <td colSpan={11} className="px-4 py-2 text-[10px] text-muted-foreground/70 border-t border-border/30">
                   rows received: {receivedCount} | rows after filter: {filteredCount} | active tab: {filterType} | first symbol: {firstSymbol}
+                  <span className="block text-[10px] text-muted-foreground/70 mt-0.5">
+                    Ranked alerts only — Volume Distribution uses live Schwab chain + order book across all symbols.
+                  </span>
                 </td>
               </tr>
               </>

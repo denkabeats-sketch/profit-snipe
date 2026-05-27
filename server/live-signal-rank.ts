@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.19-86pct-gate";
+export const ALERT_SYSTEM_VERSION = "v3.20-flow-book-fix";
 
 /** More alerts per tick while under daily deploy target ($1.5k). */
 export function maxEmitsPerScannerTick(dailyCapitalUsedUsd: number): number {

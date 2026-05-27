@@ -1796,6 +1796,43 @@ function schwabOptionVolumeAndOi(row: any, quote: any): { vol: number; oi: numbe
   };
 }
 
+async function enrichContractsWithOptionsBook(contracts: OptionChainContract[]): Promise<void> {
+  if (contracts.length === 0) return;
+  const token = await getAnyValidSchwabAccessToken();
+  if (!token) return;
+  const norm = (t: string) => String(t ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+  const candidates = [...contracts]
+    .filter((c) => {
+      const vol = Number(c.volume ?? 0);
+      const prem = Number(c.premium ?? 0);
+      return vol * prem * 100 >= 25_000 || vol >= 100;
+    })
+    .sort((a, b) => b.volume * b.premium - a.volume * a.premium)
+    .slice(0, 32);
+  if (candidates.length === 0) return;
+  try {
+    const bookMap = await snapshotSchwabOptionsBooks(
+      token,
+      candidates.map((c) => c.ticker),
+      { waitDataMs: 2800, chunkSize: 16 },
+    );
+    for (const c of contracts) {
+      const d = bookMap.get(norm(c.ticker));
+      if (!d) continue;
+      const depth = Math.max(d.maxBidContracts ?? 0, d.maxAskContracts ?? 0);
+      if (depth > (c.volume ?? 0)) c.volume = depth;
+      if (d.bestAskPrice != null && d.bestAskPrice > 0) {
+        const ask = d.bestAskPrice;
+        if (ask <= (c.premium ?? 0) * 1.08 || (c.premium ?? 0) <= 0) c.premium = ask;
+      }
+    }
+  } catch (e) {
+    if (Date.now() % 60_000 < 10_000) {
+      console.warn("SCANNER_OPTIONS_BOOK_ENRICH_FAIL:", String(e));
+    }
+  }
+}
+
 async function fetchSchwabOptionChain(
   symbol: string,
   contractType: "call" | "put",
@@ -1809,7 +1846,7 @@ async function fetchSchwabOptionChain(
     contractType: contractType.toUpperCase(),
     fromDate: expirationDateGte,
     toDate: expirationDateLte,
-    strikeCount: "50",
+    strikeCount: "100",
     includeQuotes: "TRUE",
     strategy: "SINGLE",
   });
@@ -3645,6 +3682,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     let contracts: OptionChainContract[] = [];
     try {
       contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+      await enrichContractsWithOptionsBook(contracts);
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
       b.noContracts++;
@@ -5958,7 +5996,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           if (committed) {
             emittedThisTick += 1;
             openSymDirKeys.add(`${emitSym}_${emitDir}`);
-            break;
+            const freshPace = await getRankThrottleContext(db, etNow, Date.now());
+            if (emittedThisTick >= maxEmitsPerScannerTick(freshPace.dailyCapitalUsed)) break;
           }
         } finally {
           releaseDailyCapitalReservation(etNow, ev.tradeCost);
@@ -7511,7 +7550,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   async function fetchOptionsFlow(): Promise<Record<string, OptionsFlowRow>> {
     const { expGte, expLte } = getSnapshotExpirationRange();
-    const symbolsToFetch = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "META", "TSLA", "AMD", "PLTR", "AMZN", "GOOGL", "COIN"];
+    const symbolsToFetch = SYMBOLS;
     const flow: Record<string, OptionsFlowRow> = {};
     type FlowAcc = {
       symbol: string;
@@ -7521,45 +7560,56 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       largePuts: OptionChainContract[];
     };
     const accs: FlowAcc[] = [];
-
-    for (const symbol of symbolsToFetch) {
-      try {
-        const [calls, puts] = await Promise.all([
-          fetchSchwabOptionChain(symbol, "call", expGte, expLte),
-          fetchSchwabOptionChain(symbol, "put", expGte, expLte),
-        ]);
-        const largeCalls = calls
-          .filter((c) => {
-            const volume = Number(c.volume ?? 0);
-            const oi = Number(c.openInterest ?? 0);
-            const premium = Number(c.premium ?? 0);
-            const notional = volume * premium * 100;
-            const volOi = oi > 0 ? volume / oi : Infinity;
-            return (notional >= LARGE_FLOW_NOTIONAL_MIN || volume >= LARGE_FLOW_BLOCK_MIN) && volOi >= LARGE_FLOW_MIN_VOL_OI;
-          })
-          .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
-          .slice(0, 8);
-        const largePuts = puts
-          .filter((p) => {
-            const volume = Number(p.volume ?? 0);
-            const oi = Number(p.openInterest ?? 0);
-            const premium = Number(p.premium ?? 0);
-            const notional = volume * premium * 100;
-            const volOi = oi > 0 ? volume / oi : Infinity;
-            return (notional >= LARGE_FLOW_NOTIONAL_MIN || volume >= LARGE_FLOW_BLOCK_MIN) && volOi >= LARGE_FLOW_MIN_VOL_OI;
-          })
-          .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
-          .slice(0, 8);
-        accs.push({ symbol, calls, puts, largeCalls, largePuts });
-      } catch {
-        flow[symbol] = {
-          callVol: 0,
-          putVol: 0,
-          largeCallCount: 0,
-          largePutCount: 0,
-          topLargeCalls: [],
-          topLargePuts: [],
-        };
+    const FLOW_BATCH = 6;
+    for (let i = 0; i < symbolsToFetch.length; i += FLOW_BATCH) {
+      const batch = symbolsToFetch.slice(i, i + FLOW_BATCH);
+      const batchResults = await Promise.all(
+        batch.map(async (symbol) => {
+          try {
+            const [calls, puts] = await Promise.all([
+              fetchSchwabOptionChain(symbol, "call", expGte, expLte),
+              fetchSchwabOptionChain(symbol, "put", expGte, expLte),
+            ]);
+            await enrichContractsWithOptionsBook(calls);
+            await enrichContractsWithOptionsBook(puts);
+            const largeCalls = calls
+              .filter((c) => {
+                const volume = Number(c.volume ?? 0);
+                const oi = Number(c.openInterest ?? 0);
+                const premium = Number(c.premium ?? 0);
+                const notional = volume * premium * 100;
+                const volOi = oi > 0 ? volume / oi : Infinity;
+                return (notional >= LARGE_FLOW_NOTIONAL_MIN || volume >= LARGE_FLOW_BLOCK_MIN) && volOi >= LARGE_FLOW_MIN_VOL_OI;
+              })
+              .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
+              .slice(0, 8);
+            const largePuts = puts
+              .filter((p) => {
+                const volume = Number(p.volume ?? 0);
+                const oi = Number(p.openInterest ?? 0);
+                const premium = Number(p.premium ?? 0);
+                const notional = volume * premium * 100;
+                const volOi = oi > 0 ? volume / oi : Infinity;
+                return (notional >= LARGE_FLOW_NOTIONAL_MIN || volume >= LARGE_FLOW_BLOCK_MIN) && volOi >= LARGE_FLOW_MIN_VOL_OI;
+              })
+              .sort((a, b) => (b.volume * b.premium * 100) - (a.volume * a.premium * 100))
+              .slice(0, 8);
+            return { symbol, calls, puts, largeCalls, largePuts };
+          } catch {
+            flow[symbol] = {
+              callVol: 0,
+              putVol: 0,
+              largeCallCount: 0,
+              largePutCount: 0,
+              topLargeCalls: [],
+              topLargePuts: [],
+            };
+            return null;
+          }
+        }),
+      );
+      for (const r of batchResults) {
+        if (r) accs.push(r);
       }
     }
 
