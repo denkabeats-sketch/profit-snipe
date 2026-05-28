@@ -4785,6 +4785,92 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return null;
   }
 
+  type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number };
+
+  /** Batch Schwab option NBBO — single API round-trip so all legs share the same snapshot. */
+  async function fetchSchwabOptionQuotesBatch(
+    occTickers: string[],
+  ): Promise<Map<string, SchwabLegQuote>> {
+    const out = new Map<string, SchwabLegQuote>();
+    const unique = [...new Set(occTickers.map((t) => String(t ?? "").trim()).filter(Boolean))];
+    if (unique.length === 0) return out;
+
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
+    if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
+    if (schwabTokensByUserId.size === 0 && schwabPaperTokensByUserId.size === 0) return out;
+
+    const pairs = unique
+      .map((occ) => ({ occ, schwab: occToSchwabOptionSymbol(occ) }))
+      .filter((p): p is { occ: string; schwab: string } => !!p.schwab);
+
+    const sources: Array<{ app: SchwabAppKind; userId: number; tok: SchwabTokenSet }> = [
+      ...Array.from(schwabTokensByUserId.entries()).map(([userId, tok]) => ({ app: "default" as const, userId, tok })),
+      ...Array.from(schwabPaperTokensByUserId.entries()).map(([userId, tok]) => ({ app: "paper" as const, userId, tok })),
+    ];
+
+    const CHUNK = 24;
+    for (let i = 0; i < pairs.length; i += CHUNK) {
+      const chunk = pairs.slice(i, i + CHUNK);
+      const quotedAtMs = Date.now();
+      let filled = false;
+      for (const source of sources) {
+        const { app, userId, tok } = source;
+        const map = getSchwabTokenMap(app);
+        let tokens = tok;
+        try {
+          const symbols = chunk.map((p) => p.schwab).join(",");
+          const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(symbols)}`;
+          const resp = await safeSchwabFetchWithAuthRetry({
+            userId,
+            appKind: app,
+            url: qUrl,
+            token: tokens,
+            tokenUpdate: async (next) => {
+              tokens = next;
+              map.set(userId, next);
+              await saveSchwabTokensForUser(userId, next, app);
+            },
+          });
+          if (!resp.ok) continue;
+          const json = (await resp.json()) as any;
+          for (const { occ, schwab } of chunk) {
+            const entry = findSchwabQuotesPayloadEntry(json, schwab);
+            const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
+            if (bid == null && ask == null) continue;
+            out.set(occ, { bid, ask, quotedAtMs });
+          }
+          filled = true;
+          break;
+        } catch {
+          continue;
+        }
+      }
+      if (!filled && chunk.length === 1) {
+        const single = await fetchSchwabOptionQuoteAnyUser(chunk[0].occ);
+        if (single) out.set(chunk[0].occ, { ...single, quotedAtMs });
+      }
+    }
+    return out;
+  }
+
+  async function ensureFreshSpotPrice(symbol: string): Promise<number | null> {
+    const sym = String(symbol ?? "").toUpperCase();
+    if (!sym) return null;
+    try {
+      const px = await fetchPriceForSymbol(sym);
+      if (px != null && Number.isFinite(px) && px > 0) {
+        livePrices[sym] = px;
+        livePriceUpdatedAt[sym] = Date.now();
+        return px;
+      }
+    } catch {
+      /* fall through */
+    }
+    const prices = await fetchLivePrices();
+    const cached = prices[sym];
+    return Number.isFinite(cached) && cached > 0 ? cached : null;
+  }
+
   app.get("/api/auth/schwab/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const { clientId, redirectUri } = getSchwabOAuthEnv("default");
@@ -5573,37 +5659,42 @@ async function quoteDebitSpreadForAlert(trade: {
       optionType,
       8,
     );
-    let longPxBase =
-      (await fetchLiveOptionPrice(
-        trade.symbol,
-        buildOccTicker(trade.symbol, strikeNum, expiry, optionType),
-        "entry",
-      )) ?? null;
-    if (longPxBase == null || longPxBase <= 0) {
-      const scannerPrem = parseFloat(String(trade.premium ?? "0"));
-      if (Number.isFinite(scannerPrem) && scannerPrem > 0) longPxBase = scannerPrem;
+    const alertShortK = parseFloat(String((trade as any).shortStrikePrice ?? ""));
+    let orderedShorts = [...shortLegCandidates];
+    if (Number.isFinite(alertShortK) && alertShortK > 0 && Math.abs(alertShortK - strikeNum) > 1e-6) {
+      const alertFirst = orderedShorts.filter((c) => Math.abs(c.strikePrice - alertShortK) < 1e-6);
+      const rest = orderedShorts.filter((c) => Math.abs(c.strikePrice - alertShortK) >= 1e-6);
+      if (alertFirst.length === 0) {
+        orderedShorts = [{ strikePrice: alertShortK } as OptionChainContract, ...rest];
+      } else {
+        orderedShorts = [...alertFirst, ...rest];
+      }
     }
-    if (longPxBase == null || longPxBase < COND_MIN_PREMIUM) {
+
+    const longOcc = buildOccTicker(trade.symbol, strikeNum, expiry, optionType);
+    const shortOccs = orderedShorts
+      .filter((c) => Number.isFinite(c.strikePrice) && Math.abs(c.strikePrice - strikeNum) > 1e-6)
+      .map((c) => buildOccTicker(trade.symbol, c.strikePrice, expiry, optionType));
+    const quoteMap = await fetchSchwabOptionQuotesBatch([longOcc, ...shortOccs]);
+    const longAsk = quoteMap.get(longOcc)?.ask ?? null;
+    if (longAsk == null || longAsk < COND_MIN_PREMIUM) {
       return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
     }
-    for (const shortPick of shortLegCandidates) {
+
+    for (const shortPick of orderedShorts) {
       if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
         continue;
       }
       const shortK = shortPick.strikePrice;
       const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
-      const longPx = longPxBase;
-      const shortQ = shortK > 0 ? await fetchLiveOptionQuote(trade.symbol, occShort) : null;
-      const shortPx = shortQ?.bid ?? null;
+      const shortBid = quoteMap.get(occShort)?.bid ?? null;
       if (
-        longPx != null &&
-        shortPx != null &&
-        Number.isFinite(longPx) &&
-        Number.isFinite(shortPx) &&
-        longPx > 0 &&
-        longPx > shortPx
+        shortBid != null &&
+        Number.isFinite(shortBid) &&
+        shortBid > 0 &&
+        longAsk > shortBid
       ) {
-        const nd = longPx - shortPx;
+        const nd = longAsk - shortBid;
         if (Number.isFinite(nd) && nd > 0) {
           netDebitQuoted = nd;
           usedDebitSpread = true;
@@ -5613,7 +5704,7 @@ async function quoteDebitSpreadForAlert(trade: {
         }
       }
     }
-    if (!usedDebitSpread && shortLegCandidates.length > 0) {
+    if (!usedDebitSpread && orderedShorts.length > 0) {
       console.warn(
         `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} expiry=${expiry} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
       );
@@ -5705,8 +5796,7 @@ async function buildEmitTradeWithExecution(
       optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
     ) as "CALL" | "PUT";
 
-    const preSpread = trade._spreadResolved as Awaited<ReturnType<typeof quoteDebitSpreadForAlert>> | undefined;
-    const spreadQuote = preSpread ?? (await quoteDebitSpreadForAlert(trade));
+    const spreadQuote = await quoteDebitSpreadForAlert(trade);
     const { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry } = spreadQuote;
 
     const contractQty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
@@ -6136,20 +6226,19 @@ async function buildEmitTradeWithExecution(
   }
 
   // Fetch live option quote (bid/ask/last) from Schwab for a specific contract.
-  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null } | null> {
-    const q = await fetchSchwabOptionQuoteAnyUser(optionContract);
+  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null; quotedAtMs: number } | null> {
+    const batch = await fetchSchwabOptionQuotesBatch([optionContract]);
+    const q = batch.get(optionContract);
     if (!q) return null;
     try {
-      const bidN = toQuoteNum(q.bid);
-      const askN = toQuoteNum(q.ask);
-      const lastN = Number.isFinite(bidN) && Number.isFinite(askN) && bidN > 0 && askN > 0
-        ? (bidN + askN) / 2
-        : NaN;
-      const bid = bidN > 0 ? bidN : null;
-      const ask = askN > 0 ? askN : null;
-      const last = lastN > 0 ? lastN : null;
+      const bid = q.bid;
+      const ask = q.ask;
+      const last =
+        bid != null && ask != null && bid > 0 && ask > 0
+          ? (bid + ask) / 2
+          : null;
       if (bid === null && ask === null && last === null) return null;
-      return { bid, ask, last };
+      return { bid, ask, last, quotedAtMs: q.quotedAtMs };
     } catch {
       return null;
     }
@@ -6290,10 +6379,8 @@ async function buildEmitTradeWithExecution(
     ) {
       const occLong = buildOccTicker(symbol, strike, expiry, isCall ? "CALL" : "PUT");
       const occShort = buildOccTicker(symbol, shortK, expiry, isCall ? "CALL" : "PUT");
-      const longQ = await fetchLiveOptionQuote(symbol, occLong);
-      const shortQ = await fetchLiveOptionQuote(symbol, occShort);
-      const netMark =
-        longQ && shortQ ? debitSpreadNaturalMark(longQ, shortQ) : null;
+      const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
+      const netMark = debitSpreadNaturalMark(batch.get(occLong) ?? null, batch.get(occShort) ?? null);
       if (netMark != null && Number.isFinite(netMark) && netMark > 0) {
         const pnlSpreadPct =
           !isNaN(entryPremium) && entryPremium > 0
@@ -6301,6 +6388,8 @@ async function buildEmitTradeWithExecution(
             : 0;
         const fromLive = true;
         if (POSITION_UPDATE_TRACE) {
+          const longQ = batch.get(occLong);
+          const shortQ = batch.get(occShort);
           console.warn(
             `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread net=${Number(netMark).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} longBid=${longQ?.bid ?? "?"} shortAsk=${shortQ?.ask ?? "?"}`,
           );
@@ -7869,6 +7958,8 @@ async function buildEmitTradeWithExecution(
 
   // Options pricing via live Schwab quotes + real spread strikes from Schwab chain cache
   app.get("/api/options-chain", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
     const symbol = sanitizeSymbol(req.query.symbol);
     const strike = String(req.query.strike ?? "").trim();
     const type = String(req.query.type ?? "").trim().toLowerCase();
@@ -7884,8 +7975,7 @@ async function buildEmitTradeWithExecution(
     try {
       await ensureContractCacheForSymbol(symbol);
 
-      const prices = await fetchLivePrices();
-      const S = prices[symbol];
+      const S = await ensureFreshSpotPrice(symbol);
       if (!S) return res.status(404).json({ message: `No live price for ${symbol}` });
 
       const K = Number(strike);
@@ -7952,35 +8042,37 @@ async function buildEmitTradeWithExecution(
       const creditSoldTicker = buildOccTicker(symbol, creditSoldStrike, creditExpiry, creditType);
       const creditBoughtTicker = buildOccTicker(symbol, creditBoughtStrike, creditExpiry, creditType);
 
-      const [singleQ, debitBuyQ, debitSellQ, creditSoldQ, creditBoughtQ] = await Promise.all([
-        fetchLiveOptionQuote(symbol, singleTicker),
-        fetchLiveOptionQuote(symbol, debitBuyTicker),
-        fetchLiveOptionQuote(symbol, debitSellTicker),
-        fetchLiveOptionQuote(symbol, creditSoldTicker),
-        fetchLiveOptionQuote(symbol, creditBoughtTicker),
-      ]);
-
-      const buildLeg = (q: { bid: number | null; ask: number | null; last: number | null } | null) => {
-        if (!q) return null;
-        if (q.bid == null || q.ask == null || q.bid <= 0 || q.ask <= 0) return null;
+      const quoteTickers = [
+        singleTicker,
+        debitBuyTicker,
+        debitSellTicker,
+        creditSoldTicker,
+        creditBoughtTicker,
+      ];
+      const quoteBatch = await fetchSchwabOptionQuotesBatch(quoteTickers);
+      const quoteAtMs = Date.now();
+      const legFromBatch = (occ: string) => {
+        const q = quoteBatch.get(occ);
+        if (!q || q.bid == null || q.ask == null || q.bid <= 0 || q.ask <= 0) return null;
         const mid = legMid(q.bid, q.ask);
         if (mid == null) return null;
         return {
           bid: q.bid,
           ask: q.ask,
-          last: q.last ?? mid,
+          last: mid,
           mid,
           iv,
           delta: 0,
           gamma: 0,
+          quotedAtMs: q.quotedAtMs,
         };
       };
 
-      const mainLeg        = buildLeg(singleQ);
-      const debitBoughtLeg = buildLeg(debitBuyQ);
-      const debitSoldLeg   = buildLeg(debitSellQ);
-      const creditSoldLeg  = buildLeg(creditSoldQ);
-      const creditBoughtLeg= buildLeg(creditBoughtQ);
+      const mainLeg = legFromBatch(singleTicker);
+      const debitBoughtLeg = legFromBatch(debitBuyTicker);
+      const debitSoldLeg = legFromBatch(debitSellTicker);
+      const creditSoldLeg = legFromBatch(creditSoldTicker);
+      const creditBoughtLeg = legFromBatch(creditBoughtTicker);
 
       const creditWidth = spreadWidthUsd(creditSoldStrike, creditBoughtStrike);
       const debitWidth = spreadWidthUsd(debitBoughtStrike, debitSoldStrike);
@@ -8041,8 +8133,10 @@ async function buildEmitTradeWithExecution(
         singleType,
         creditType,
         debitType,
-        pricingModel: "Schwab natural quotes (long ask / short bid)",
-        quotedAt: new Date().toISOString(),
+        pricingModel: "Schwab live natural (long ask / short bid)",
+        quotedAt: new Date(quoteAtMs).toISOString(),
+        quotedAtMs: quoteAtMs,
+        quoteSource: "schwab_batch",
       });
     } catch (err) {
       console.error("Options pricing error:", err);

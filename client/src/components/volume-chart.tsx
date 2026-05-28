@@ -53,6 +53,8 @@ function formatTimeET(value: string | Date): string {
 const PUT_ONLY  = new Set(["CRM","RCL","MU","BA","META","ADBE","NKE","UNH","SHOP","DIS","MA","AMD","CRWD","AMAT","SNOW","JNJ","LMT","NET","CAT","ABNB"]);
 const CALL_ONLY = new Set(["GE","TXN","V","TSLA","AMZN","NVDA","COST","PANW","HD","NFLX","GOOGL","UBER","NOW","ARM","AAPL","MSFT","HON","APP","SPY","QQQ"]);
 
+const LIVE_OPTIONS_CHAIN_MS = 2_000;
+
 export function VolumeChart({ trades }: VolumeChartProps) {
   const [highlightedTrade, setHighlightedTrade] = useState<any>(null);
   const [isDetailsOpen, setIsDetailsOpen] = useState(false);
@@ -68,6 +70,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
   const [logMidPrice, setLogMidPrice] = useState<string | null>(null); // mid price for slippage comparison
   const [logNotes, setLogNotes] = useState("");
   const [logSaved, setLogSaved] = useState(false);
+  const [quoteAgeSec, setQuoteAgeSec] = useState<number | null>(null);
 
   // Compute the next Friday on or after 14 days from now (options always expire on Fridays)
   const twoWeekExpiryDate = useMemo(() => {
@@ -131,7 +134,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
     ],
     enabled: isDetailsOpen && !!highlightedTrade?.symbol,
     staleTime: 0,
-    refetchInterval: isDetailsOpen ? 5_000 : false,
+    refetchInterval: isDetailsOpen ? LIVE_OPTIONS_CHAIN_MS : false,
+    refetchIntervalInBackground: true,
     queryFn: async () => {
       const params = new URLSearchParams({
         symbol: highlightedTrade.symbol,
@@ -144,12 +148,31 @@ export function VolumeChart({ trades }: VolumeChartProps) {
         shortStrike: highlightedTrade.shortStrikePrice
           ? String(Number(highlightedTrade.shortStrikePrice))
           : "",
+        _: String(Date.now()),
       });
-      const res = await fetch(`/api/options-chain?${params}`);
+      const res = await fetch(`/api/options-chain?${params}`, { cache: "no-store" });
       if (!res.ok) return null;
       return res.json();
     },
   });
+
+  useEffect(() => {
+    if (!isDetailsOpen) {
+      setQuoteAgeSec(null);
+      return;
+    }
+    const tick = () => {
+      const ms = optionsChain?.quotedAtMs ?? (optionsChain?.quotedAt ? Date.parse(optionsChain.quotedAt) : NaN);
+      if (!Number.isFinite(ms)) {
+        setQuoteAgeSec(null);
+        return;
+      }
+      setQuoteAgeSec(Math.max(0, Math.round((Date.now() - ms) / 1000)));
+    };
+    tick();
+    const id = setInterval(tick, 500);
+    return () => clearInterval(id);
+  }, [isDetailsOpen, optionsChain?.quotedAtMs, optionsChain?.quotedAt]);
 
   useEffect(() => {
     if (activeAlert) {
@@ -1191,8 +1214,20 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               return (
                 <div className="grid grid-cols-1 gap-2">
                   {quotedAt && (
-                    <p className="text-[9px] text-muted-foreground font-mono text-right">
-                      Schwab · updated {quotedAt} ET
+                    <p className="text-[9px] font-mono text-right flex items-center justify-end gap-1.5">
+                      <span
+                        className={cn(
+                          "inline-block w-1.5 h-1.5 rounded-full",
+                          quoteAgeSec != null && quoteAgeSec <= 3
+                            ? "bg-emerald-400 animate-pulse"
+                            : isFetchingChain
+                              ? "bg-amber-400 animate-pulse"
+                              : "bg-muted-foreground",
+                        )}
+                      />
+                      Schwab live · {quotedAt} ET
+                      {quoteAgeSec != null ? ` · ${quoteAgeSec}s ago` : ""}
+                      {isFetchingChain ? " · updating…" : ""}
                     </p>
                   )}
                   {/* ── Choice 1: Single Option ── */}
