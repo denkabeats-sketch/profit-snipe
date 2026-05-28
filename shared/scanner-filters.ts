@@ -20,15 +20,15 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 5/5 only — 4/5 alerts were ~50% WR in live book. */
-export const LIVE_EMIT_MIN_FILTER_HITS = 5;
+/** Live emit bar: 4/5 including $$$ — chains often omit gamma so 5/5 blocked valid flow. */
+export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
-/** Must be outside ORB (blocks 0% extension prints); winners can be ~0.32%+. */
-export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
+/** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
@@ -153,7 +153,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 5/5 + $150k–$400k sweet spot + ORB extension + anti-hedge. */
+/** Full live emit gate: 4/5 + $150k+ flow + ORB extension + anti-hedge (mega-block cap separate). */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -174,9 +174,6 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
-  }
-  if (notional > LIVE_EMIT_NOTIONAL_SWEET_MAX) {
-    return { ok: false, reason: "notional_above_sweet" };
   }
   if (prem > LIVE_MAX_EMIT_PREMIUM) {
     return { ok: false, reason: "premium_too_high" };
@@ -215,7 +212,8 @@ export function passesLiveFlowQualityGate(input: {
 
 export function contractInEmitSweetSpot(input: { volume: number; premium: number }): boolean {
   const n = contractNotionalUsd(input);
-  return n >= LIVE_EMIT_NOTIONAL_MIN && n <= LIVE_EMIT_NOTIONAL_SWEET_MAX;
+  // Min notional only — mega-block hedges blocked by passesLiveAntiHedgeGate above $450k.
+  return n >= LIVE_EMIT_NOTIONAL_MIN;
 }
 
 /** Prefer contracts that clear the $$$ filter when the chain has any. */

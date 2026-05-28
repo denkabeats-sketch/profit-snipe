@@ -46,9 +46,7 @@ import {
   passesLiveQualityEmitGate,
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
-  LIVE_MIN_ORB_EXTENSION_PCT,
   LIVE_EMIT_QUALITY_MAX_PREMIUM,
-  computeOrbExtensionPct,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -91,12 +89,11 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Live scanner emit gate (Friday behavior): require 3 of 5 conditions.
- * Live emit rank/capital thresholds are in `evaluateLiveAlertEmit` (filter-hit-aware floor + capital throttle).
- * Storage insert enforces ALERT_MIN_FILTER_HITS=3 in sync with LIVE_ALERT_FILTER_HITS_REQUIRED.
- * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off). Opening / first-hour rank gates: LIVE_BLOCK_FIRST_15M / LIVE_FIRST_HOUR_CAPITAL_GUARD in live-signal-rank.ts.
+/** Live scanner: 3/5 enters contract pool; emit requires 4/5 + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
+ * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
+ * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
-/** Scanner + emit require 5/5 in $150k–$400k sweet spot (see LIVE_EMIT_MIN_FILTER_HITS). */
+/** Scanner + emit require 4/5 with $150k+ notional (see LIVE_EMIT_MIN_FILTER_HITS). */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
 type TimedCache<T> = { value: T; expiresAt: number };
@@ -3298,7 +3295,7 @@ const MIN_PREMIUM      = 0.30;
 const MIN_PREMIUM_RELAXED = 0.25;
 const PREFERRED_MAX_PREMIUM = 2.50;
 const MAX_PREMIUM      = 5.00;
-const MIN_CONTRACT_VOLUME = 550;
+const MIN_CONTRACT_VOLUME = 500;
 const MIN_CONTRACT_OI = 120;
 const MIN_ATM_DISTANCE = 0.01;
 const MAX_ATM_DISTANCE = 0.03;
@@ -3655,16 +3652,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (close5m < MIN_STOCK_PRICE) { b.minStock++; return { trade: null, b, sigDelta }; }
 
     const optionType: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
-    const orbExtSpot = computeOrbExtensionPct({
-      optionType,
-      stockPrice: S,
-      openingHigh: orbHigh,
-      openingLow: orbLow,
-    });
-    if (orbExtSpot < LIVE_MIN_ORB_EXTENSION_PCT) {
-      b.insideOrb++;
-      return { trade: null, b, sigDelta };
-    }
     const cooldownKey = `${String(symbol).toUpperCase()}_${optionType}`;
     // Per-symbol+direction cooldown from DB (any strike/expiry) — survives multi-instance and restarts.
     if (symbolsInCooldown.has(cooldownKey)) {
@@ -5953,15 +5940,16 @@ async function buildEmitTradeWithExecution(
         let tctx = await getRankThrottleContext(db, etNow, atMs);
         const execTrade = await buildEmitTradeWithExecution(trade, tctx.dailyCapitalUsed);
 
+        // Flow gate uses scanner contract metrics — spread net debit is execution-only.
         const flowGate = passesLiveQualityEmitGate({
-          optionType: execTrade.optionType,
-          stockPrice: parseFloat(String(execTrade.stockPrice ?? 0)),
-          openingHigh: parseFloat(String(execTrade.openingHigh ?? 0)),
-          openingLow: parseFloat(String(execTrade.openingLow ?? 0)),
-          volume: Number(execTrade.volume ?? 0),
-          openInterest: Number(execTrade.openInterest ?? 0),
-          premium: parseFloat(String(execTrade.premium ?? 0)),
-          filterHits: Number(execTrade.filterHits ?? 0),
+          optionType: trade.optionType,
+          stockPrice: parseFloat(String(trade.stockPrice ?? 0)),
+          openingHigh: parseFloat(String(trade.openingHigh ?? 0)),
+          openingLow: parseFloat(String(trade.openingLow ?? 0)),
+          volume: Number(trade.volume ?? 0),
+          openInterest: Number(trade.openInterest ?? 0),
+          premium: parseFloat(String(trade.premium ?? 0)),
+          filterHits: Number(trade.filterHits ?? 0),
           rankScore: ranked.score,
         });
         if (!flowGate.ok) {
