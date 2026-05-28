@@ -59,6 +59,7 @@ import {
   isClosedBarFreshForLiveEmit,
   liveTicksConfirmOrbBreakout,
 } from "@shared/live-emit-guards";
+import { mapPool } from "./async-pool";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
@@ -1919,6 +1920,33 @@ async function fetchSchwabOptionChain(
   return out;
 }
 
+const scannerChainCache = new Map<string, { at: number; data: OptionChainContract[] }>();
+const SCANNER_CHAIN_CACHE_MS = 25_000;
+
+async function fetchScannerOptionChain(
+  symbol: string,
+  contractType: "call" | "put",
+  expirationDateGte: string,
+  expirationDateLte: string,
+  strikePriceGte?: number,
+  strikePriceLte?: number,
+): Promise<OptionChainContract[]> {
+  const key = `${symbol.toUpperCase()}_${contractType}_${expirationDateGte}_${expirationDateLte}`;
+  const hit = scannerChainCache.get(key);
+  const now = Date.now();
+  if (hit && now - hit.at < SCANNER_CHAIN_CACHE_MS) return hit.data;
+  const data = await fetchSchwabOptionChain(
+    symbol,
+    contractType,
+    expirationDateGte,
+    expirationDateLte,
+    strikePriceGte,
+    strikePriceLte,
+  );
+  scannerChainCache.set(key, { at: now, data });
+  return data;
+}
+
 function chainExpirationMatches(chainExp: string, targetExpiration: string): boolean {
   return chainExp.trim().slice(0, 10) === String(targetExpiration).trim().slice(0, 10);
 }
@@ -2189,7 +2217,7 @@ async function quoteDebitSpreadForAlert(trade: {
   try {
     const spotFallback = parseFloat(String(trade.stockPrice));
     const { expGte, expLte } = getSnapshotExpirationRange();
-    const chain = await fetchSchwabOptionChain(
+    const chain = await fetchScannerOptionChain(
       trade.symbol,
       optionType === "CALL" ? "call" : "put",
       expGte,
@@ -2837,8 +2865,17 @@ function normalizeSchwabCandleTimeMs(raw: number): number {
   return raw;
 }
 
+const closedFiveMinBarCache: Record<string, { bar: FiveMinBar; ts: number }> = {};
+/** Closed 5m bar only changes every 5m — cache to avoid 24h history pulls each scanner tick. */
+const FIVE_MIN_BAR_CACHE_MS = 4 * 60 * 1000;
+
 async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> {
-  const end = Date.now();
+  const sym = symbol.toUpperCase();
+  const now = Date.now();
+  const cached = closedFiveMinBarCache[sym];
+  if (cached && now - cached.ts < FIVE_MIN_BAR_CACHE_MS) return cached.bar;
+
+  const end = now;
   const start = end - 24 * 60 * 60 * 1000;
   const params = new URLSearchParams({
     symbol: symbol.toUpperCase(),
@@ -2874,7 +2911,9 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
     const high = Number(last.high ?? last.h);
     const low = Number(last.low ?? last.l);
     if (!Number.isFinite(close) || !Number.isFinite(high) || !Number.isFinite(low)) return null;
-    return { close, high, low, barEndMs };
+    const bar = { close, high, low, barEndMs };
+    closedFiveMinBarCache[sym] = { bar, ts: now };
+    return bar;
   } catch {
     return null;
   }
@@ -2899,10 +2938,37 @@ type SidewaysSnapshot = {
 
 const sidewaysBySymbolCache = new Map<string, { snapshot: SidewaysSnapshot; expiresAt: number }>();
 
+function pruneLiveEmitMemory(nowMs: number = Date.now()): void {
+  const emitMaxAge = ALERT_COOLDOWN_MS * 2;
+  for (const [k, ts] of lastEmitAtByCooldownKey) {
+    if (nowMs - ts > emitMaxAge) lastEmitAtByCooldownKey.delete(k);
+  }
+  if (lastEmitBarEndByCooldownKey.size > SYMBOLS.length * 2 + 8) {
+    lastEmitBarEndByCooldownKey.clear();
+  }
+  if (sidewaysBySymbolCache.size > 48) {
+    const sorted = [...sidewaysBySymbolCache.entries()].sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+    for (let i = 0; i < sorted.length - 32; i++) sidewaysBySymbolCache.delete(sorted[i]![0]);
+  }
+  for (const [sym, row] of Object.entries(closedFiveMinBarCache)) {
+    if (nowMs - row.ts > FIVE_MIN_BAR_CACHE_MS * 2) delete closedFiveMinBarCache[sym];
+  }
+  for (const [k, row] of scannerChainCache) {
+    if (nowMs - row.at > SCANNER_CHAIN_CACHE_MS * 3) scannerChainCache.delete(k);
+  }
+}
+
+const recentFiveMinBarsCache = new Map<string, { at: number; bars: FiveMinBarExt[] }>();
+const RECENT_FIVE_MIN_BARS_CACHE_MS = 90_000;
+
 async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Promise<FiveMinBarExt[]> {
   const normalizedSymbol = String(symbol ?? "").trim().toUpperCase();
   if (!normalizedSymbol) return [];
   const end = Date.now();
+  const cacheKey = `${normalizedSymbol}_${lookbackMinutes}`;
+  const cached = recentFiveMinBarsCache.get(cacheKey);
+  if (cached && end - cached.at < RECENT_FIVE_MIN_BARS_CACHE_MS) return cached.bars;
+
   const start = end - 24 * 60 * 60 * 1000;
   const params = new URLSearchParams({
     symbol: normalizedSymbol,
@@ -2940,6 +3006,11 @@ async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Pr
     .filter((b) => Number.isFinite(b.t) && b.t >= cutoff && b.t < end - 5 * 60_000)
     .filter((b) => Number.isFinite(b.close) && Number.isFinite(b.high) && Number.isFinite(b.low))
     .sort((a, b) => a.t - b.t);
+  recentFiveMinBarsCache.set(cacheKey, { at: end, bars: out });
+  if (recentFiveMinBarsCache.size > 48) {
+    const oldest = [...recentFiveMinBarsCache.entries()].sort((a, b) => a[1].at - b[1].at);
+    for (let i = 0; i < oldest.length - 32; i++) recentFiveMinBarsCache.delete(oldest[i]![0]);
+  }
   return out;
 }
 
@@ -3626,9 +3697,12 @@ type ScannerQualifiedTrade = {
 };
 
 /** Qualify every active symbol each tick when possible; emits flow fans out from this list. */
+const SCANNER_SYMBOL_CONCURRENCY = 5;
+
 async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   lastScannerCycleAt = Date.now();
   const now = Date.now();
+  pruneLiveEmitMemory(now);
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
   let cooldownLastEmitBySymbol = new Map<string, number>();
@@ -3735,8 +3809,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     });
   };
 
-  const partResults = await Promise.all(
-    symbolScanOrder.map(async (symbol) => {
+  const scanOneSymbol = async (symbol: string) => {
       const b = emptyScannerBlockTally();
       let sigDelta = 0;
 
@@ -3876,7 +3949,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     let contracts: OptionChainContract[] = [];
     try {
-      contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+      contracts = await fetchScannerOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
       await enrichContractsWithOptionsBook(contracts);
     } catch (e) {
       if (Date.now() % 90000 < 5000) console.log(`⚠️ Schwab option chain fetch failed ${symbol}:`, String(e));
@@ -4060,8 +4133,9 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       breakoutBarEndMs,
     };
     return { trade: row, b, sigDelta };
-    }),
-  );
+  };
+
+  const partResults = await mapPool(symbolScanOrder, SCANNER_SYMBOL_CONCURRENCY, scanOneSymbol);
   for (const pr of partResults) {
     if (pr.trade) trades.push(pr.trade);
     mergeScannerBlockTally(blocked, pr.b);
@@ -5372,8 +5446,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const rawPosByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
     const allowLiveOptionMarkForDisplay = isMarketOpen();
     tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
-    const posPairs = await Promise.all(
-      Array.from(rawPosByAlertId.entries()).map(async ([alertId, pos]) => {
+    const posPairs = await mapPool(
+      Array.from(rawPosByAlertId.entries()),
+      4,
+      async ([alertId, pos]) => {
         let out: any = { ...pos };
         if (String(pos.status) === "CLOSED") {
           out = normalizeClosedPositionDisplayPnl(out);
@@ -5408,7 +5484,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           }
         }
         return [alertId, out] as const;
-      }),
+      },
     );
     const posByAlertId = new Map(posPairs);
     const linked = orders.map((o) => {
@@ -6193,6 +6269,7 @@ async function buildEmitTradeWithExecution(
     scannerTickRunning = true;
     let emittedThisTick = 0;
     try {
+      pruneLiveEmitMemory();
       console.warn("SCANNER_TICK");
 
       const connectedSchwab =
@@ -7043,7 +7120,7 @@ async function buildEmitTradeWithExecution(
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
       const allowLiveOptionMarkForDisplay = isMarketOpen();
       tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
-      const enriched = await Promise.all(positions.map(async (p) => {
+      const enriched = await mapPool(positions, 4, async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           if (!allowLiveOptionMarkForDisplay) return p;
@@ -7051,12 +7128,11 @@ async function buildEmitTradeWithExecution(
             const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
             return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
           } catch {
-            // Historical rows should still render even if repricing fails.
             return p;
           }
         }
         return p;
-      }));
+      });
       res.json(enriched);
     } catch (err) {
       res.status(500).json({ message: "Failed to fetch backtest positions" });
@@ -7100,7 +7176,7 @@ async function buildEmitTradeWithExecution(
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
       const allowLiveOptionMarkForDisplay = isMarketOpen();
       tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
-      const enriched = await Promise.all(positions.map(async (p) => {
+      const enriched = await mapPool(positions, 4, async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
         if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
           if (!allowLiveOptionMarkForDisplay) return p;
@@ -7112,7 +7188,7 @@ async function buildEmitTradeWithExecution(
           }
         }
         return p;
-      }));
+      });
 
       res.json(summarizeTodayBacktest(enriched as any[]));
     } catch (_err) {
@@ -7991,7 +8067,7 @@ async function buildEmitTradeWithExecution(
   // Real option flow (call + put volume + large-lot proxies) per symbol.
   const optionsFlowCache: { data: Record<string, OptionsFlowRow>; ts: number } = { data: {}, ts: 0 };
   const largeFlowTapeCache: { data: Array<{ symbol: string } & LargeFlowOrder>; ts: number } = { data: [], ts: 0 };
-  const OPTIONS_FLOW_TTL = 10 * 1000; // 10s (near real-time)
+  const OPTIONS_FLOW_TTL = 30 * 1000; // 30s — fewer full-chain pulls under UI polling
   const LARGE_FLOW_NOTIONAL_MIN = 25_000;
   const LARGE_FLOW_BLOCK_MIN = 100;
   const LARGE_FLOW_MIN_VOL_OI = 1.2;
@@ -8163,9 +8239,10 @@ async function buildEmitTradeWithExecution(
     }
   });
 
-  // Warm options-flow cache on startup so Volume Distribution has data
+  // Warm options-flow cache after startup only when market is open (saves ~70 chain calls off-hours).
   setTimeout(async () => {
     try {
+      if (!isMarketOpen()) return;
       const flow = await fetchOptionsFlow();
       optionsFlowCache.data = flow;
       optionsFlowCache.ts = Date.now();
@@ -8486,7 +8563,7 @@ async function buildEmitTradeWithExecution(
       // Use the same persisted live-trade feed that drives dashboard/backtest so
       // volume distribution cannot drift onto stale/deprecated flow snapshots.
       const today = todayET();
-      const trades = await storage.getLatestTrades(600);
+      const trades = await storage.getLatestTrades(200);
       const bySymbol: Record<string, { callVolume: number; putVolume: number }> = {};
       for (const t of trades) {
         const symbol = String((t as any).symbol ?? "").toUpperCase();
