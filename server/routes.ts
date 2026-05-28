@@ -33,6 +33,7 @@ import {
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
 import {
+  COND_MIN_PREMIUM,
   COND_GAMMA_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
@@ -3313,8 +3314,8 @@ const MIN_DELTA        = 0.40;
 const MIN_DTE          = 3;
 const MAX_DTE          = 7;
 const MAX_IV           = 0.60;
-const MIN_PREMIUM      = 0.30;
-const MIN_PREMIUM_RELAXED = 0.25;
+const MIN_PREMIUM      = COND_MIN_PREMIUM;
+const MIN_PREMIUM_RELAXED = COND_MIN_PREMIUM;
 const PREFERRED_MAX_PREMIUM = 2.50;
 const MAX_PREMIUM      = 5.00;
 const MIN_CONTRACT_VOLUME = COND_VOL_OI_MIN_ABS_VOL;
@@ -3802,6 +3803,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const eligibleHits = withHits.filter(
       (x) =>
         x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
+        x.c.premium >= COND_MIN_PREMIUM &&
         contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
     );
     if (eligibleHits.length === 0) {
@@ -5578,6 +5580,9 @@ async function quoteDebitSpreadForAlert(trade: {
       const scannerPrem = parseFloat(String(trade.premium ?? "0"));
       if (Number.isFinite(scannerPrem) && scannerPrem > 0) longPxBase = scannerPrem;
     }
+    if (longPxBase == null || longPxBase < COND_MIN_PREMIUM) {
+      return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
+    }
     for (const shortPick of shortLegCandidates) {
       if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
         continue;
@@ -5720,22 +5725,25 @@ async function buildEmitTradeWithExecution(
         : trade.premium,
     };
 
-    try {
-      const occAlert = buildOccTicker(
-        trade.symbol,
-        strikeNum,
-        trade.expirationDate,
-        optionType,
-      );
-      const alertQ = await fetchLiveOptionQuote(trade.symbol, occAlert);
-      if (alertQ?.bid != null && alertQ?.ask != null && alertQ.bid > 0 && alertQ.ask > 0) {
-        (tradeForInsert as any).bidPrice = alertQ.bid.toFixed(4);
-        (tradeForInsert as any).askPrice = alertQ.ask.toFixed(4);
-        const mid = legMid(alertQ.bid, alertQ.ask);
-        if (mid != null) (tradeForInsert as any).markPrice = mid.toFixed(4);
+    // Long-leg bid/ask on debit spreads mislead the UI (shows ~$1.18 long ask vs ~$0.59 spread net).
+    if (!usedDebitSpread) {
+      try {
+        const occAlert = buildOccTicker(
+          trade.symbol,
+          strikeNum,
+          trade.expirationDate,
+          optionType,
+        );
+        const alertQ = await fetchLiveOptionQuote(trade.symbol, occAlert);
+        if (alertQ?.bid != null && alertQ?.ask != null && alertQ.bid > 0 && alertQ.ask > 0) {
+          (tradeForInsert as any).bidPrice = alertQ.bid.toFixed(4);
+          (tradeForInsert as any).askPrice = alertQ.ask.toFixed(4);
+          const mid = legMid(alertQ.bid, alertQ.ask);
+          if (mid != null) (tradeForInsert as any).markPrice = mid.toFixed(4);
+        }
+      } catch {
+        /* non-fatal — alert still persists with scanner premium */
       }
-    } catch {
-      /* non-fatal — alert still persists with scanner premium */
     }
 
     const { _spreadResolved: _omitSpread, ...tradeForDb } = tradeForInsert as Record<string, unknown>;

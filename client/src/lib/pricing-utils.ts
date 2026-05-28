@@ -4,6 +4,8 @@
 
 export interface PricingData {
   premium: number;
+  /** Debit-spread net entry — when set, overrides long-leg bid/ask for display. */
+  spreadNetDebit?: number | null;
   bidPrice?: number | null;
   askPrice?: number | null;
   markPrice?: number | null;
@@ -37,6 +39,14 @@ export function getAlertPriceDisplay(pricing: PricingData): AlertPriceDisplay {
  * Gets the realistic fill price based on Schwab bid/ask data
  */
 export function getRealisticFillPrice(pricing: PricingData): number {
+  if (
+    pricing.spreadNetDebit != null &&
+    Number.isFinite(Number(pricing.spreadNetDebit)) &&
+    Number(pricing.spreadNetDebit) > 0
+  ) {
+    return normalizeAlertPrice(Number(pricing.spreadNetDebit));
+  }
+
   // If we have actual fill data, use it
   if (pricing.fillPrice && Number.isFinite(pricing.fillPrice)) {
     return normalizeAlertPrice(Number(pricing.fillPrice));
@@ -156,6 +166,14 @@ export function hasCompletePricingData(pricing: PricingData): boolean {
  * Gets the best available price for display priority
  */
 export function getBestDisplayPrice(pricing: PricingData): number {
+  if (
+    pricing.spreadNetDebit != null &&
+    Number.isFinite(Number(pricing.spreadNetDebit)) &&
+    Number(pricing.spreadNetDebit) > 0
+  ) {
+    return normalizeAlertPrice(Number(pricing.spreadNetDebit));
+  }
+
   // Priority: fillPrice > bid/ask based on tradeType > markPrice > premium
   if (pricing.fillPrice && Number.isFinite(pricing.fillPrice)) {
     return normalizeAlertPrice(Number(pricing.fillPrice));

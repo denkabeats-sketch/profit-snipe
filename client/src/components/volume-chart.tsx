@@ -722,6 +722,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 <p className="text-lg font-mono font-bold leading-none text-foreground">
                   ${highlightedTrade ? getBestDisplayPrice({
                     premium: Number(highlightedTrade.premium),
+                    spreadNetDebit: highlightedTrade.spreadNetDebit != null ? Number(highlightedTrade.spreadNetDebit) : null,
                     bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
                     askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
                     markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,
@@ -734,6 +735,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               <p className="text-[10px] text-muted-foreground font-medium italic">
                 ${highlightedTrade ? (getBestDisplayPrice({
                   premium: Number(highlightedTrade.premium),
+                  spreadNetDebit: highlightedTrade.spreadNetDebit != null ? Number(highlightedTrade.spreadNetDebit) : null,
                   bidPrice: highlightedTrade.bidPrice ? Number(highlightedTrade.bidPrice) : null,
                   askPrice: highlightedTrade.askPrice ? Number(highlightedTrade.askPrice) : null,
                   markPrice: highlightedTrade.markPrice ? Number(highlightedTrade.markPrice) : null,

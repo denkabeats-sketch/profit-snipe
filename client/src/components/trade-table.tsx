@@ -259,6 +259,10 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                         <div>
                           ${getBestDisplayPrice({
                           premium: displayPrem,
+                          spreadNetDebit:
+                            strategy === "DEBIT_SPREAD" && Number.isFinite(spreadDebit) && spreadDebit > 0
+                              ? spreadDebit
+                              : null,
                           bidPrice: trade.bidPrice ? Number(trade.bidPrice) : null,
                           askPrice: trade.askPrice ? Number(trade.askPrice) : null,
                           markPrice: trade.markPrice ? Number(trade.markPrice) : null,

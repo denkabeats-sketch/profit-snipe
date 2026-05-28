@@ -1,5 +1,8 @@
 /** Single source for live scanner filter thresholds (server + client badges). */
 
+/** Minimum long-leg premium — blocks penny OTM lottery tickets. */
+export const COND_MIN_PREMIUM = 1.0;
+
 export const COND_GAMMA_MIN = 0.02;
 /** V/OI: volume must exceed OI (not just a ratio), with minimum liquidity. */
 export const COND_VOL_OI_MIN_MULTIPLE = 1.0;
@@ -95,7 +98,8 @@ export type LiveFlowQualityReject =
   | "insufficient_filters"
   | "thin_notional"
   | "notional_above_sweet"
-  | "premium_too_high";
+  | "premium_too_high"
+  | "premium_too_low";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -175,6 +179,9 @@ export function passesLiveQualityEmitGate(input: {
   if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
   }
+  if (prem < COND_MIN_PREMIUM) {
+    return { ok: false, reason: "premium_too_low" };
+  }
   if (prem > LIVE_MAX_EMIT_PREMIUM) {
     return { ok: false, reason: "premium_too_high" };
   }
@@ -219,6 +226,7 @@ export function pickBestFlowContract<T extends {
   const pool = withHits.filter(
     (x) =>
       x.hits >= LIVE_EMIT_MIN_FILTER_HITS &&
+      x.c.premium >= COND_MIN_PREMIUM &&
       contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
   );
   if (pool.length === 0) return null;
