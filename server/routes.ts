@@ -53,6 +53,12 @@ import {
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
 } from "@shared/scanner-filters";
+import {
+  SCANNER_MAX_CLOSED_BAR_AGE_MS,
+  LIVE_BREAKOUT_MIN_LIVE_TICKS,
+  isClosedBarFreshForLiveEmit,
+  liveTicksConfirmOrbBreakout,
+} from "@shared/live-emit-guards";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
@@ -1370,6 +1376,13 @@ const ticksBelowOrb: Record<string, number> = {};
 // Process memory mirror of last live insert (direction lock). Symbol cooldown is enforced in DB too
 // so multiple Render instances cannot bypass the per-ticker cooldown.
 const lastAlertTime: Record<string, number> = {};
+
+/** Synchronous emit lock — survives DB lag / multi-tab races (key = SYMBOL_CALL|PUT). */
+const lastEmitAtByCooldownKey = new Map<string, number>();
+/** One alert per ORB breakout bar per symbol+direction (barEndMs). */
+const lastEmitBarEndByCooldownKey = new Map<string, number>();
+/** In-flight commit guard (symbol_direction_strike_expiry). */
+const liveEmitInFlight = new Set<string>();
 
 /** Per-symbol min gap between alerts — DB-backed so all tabs / Render instances share the same lock. */
 const ALERT_COOLDOWN_MS = getSymbolAlertCooldownMs();
@@ -3168,6 +3181,9 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
 
       Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
       Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
+      lastEmitAtByCooldownKey.clear();
+      lastEmitBarEndByCooldownKey.clear();
+      liveEmitInFlight.clear();
       Object.keys(ticksAboveOrb).forEach((k) => delete ticksAboveOrb[k]);
       Object.keys(ticksBelowOrb).forEach((k) => delete ticksBelowOrb[k]);
       Object.keys(lockedOrbHigh).forEach((k) => delete lockedOrbHigh[k]);
@@ -3481,8 +3497,6 @@ let lastScannerCycleAt = 0;
 let scannerSymbolOrderRotation = 0;
 /** When admin archives alerts via /api/trades/clear — used to block stale/synthetic bar replay. */
 let lastLiveAlertsClearAtMs = 0;
-/** If Schwab's last *closed* 5m candle ended longer ago than this, do not qualify (avoids hours-old bars). */
-const SCANNER_MAX_CLOSED_BAR_AGE_MS = 25 * 60 * 1000;
 /** After clear, do not use spot-only synthetic "bar" for this long (stops immediate duplicate junk emits). */
 const POST_CLEAR_SYNTHETIC_BAR_BLOCK_MS = 15 * 60 * 1000;
 
@@ -3607,6 +3621,8 @@ type ScannerQualifiedTrade = {
   openingHigh: string;
   openingLow: string;
   filterHits: number;
+  /** Closed 5m bar end (ms) that triggered this signal — dedupe + freshness. */
+  breakoutBarEndMs: number;
 };
 
 /** Qualify every active symbol each tick when possible; emits flow fans out from this list. */
@@ -3635,6 +3651,9 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     symbolsInCooldown = new Set(cooldownRows.map((r) =>
       `${String(r.symbol).toUpperCase()}_${String(r.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL"}`,
     ));
+    for (const [k, ts] of lastEmitAtByCooldownKey) {
+      if (now - ts < ALERT_COOLDOWN_MS) symbolsInCooldown.add(k);
+    }
   } catch (e) {
     console.error("Alert cooldown DB query failed:", e);
     for (const s of SYMBOLS) {
@@ -3741,27 +3760,16 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         S = fetched;
       }
     }
-    if (!lastClosedBar && Number.isFinite(S) && S != null && S > 0) {
-      // Spot-only "bar" after admin clear caused instant duplicate emits; block briefly so the next emit needs real candles or a fresh cycle.
-      if (
-        lastLiveAlertsClearAtMs > 0 &&
-        Date.now() - lastLiveAlertsClearAtMs < POST_CLEAR_SYNTHETIC_BAR_BLOCK_MS
-      ) {
-        b.noBar++;
-        return { trade: null, b, sigDelta };
-      }
-      lastClosedBar = { close: S, high: S, low: S, barEndMs: Date.now() };
-    }
-    if (!lastClosedBar) { b.noBar++; return { trade: null, b, sigDelta }; }
-    const beMs = lastClosedBar.barEndMs;
-    if (
-      typeof beMs === "number" &&
-      Number.isFinite(beMs) &&
-      Date.now() - beMs > SCANNER_MAX_CLOSED_BAR_AGE_MS
-    ) {
+    if (!lastClosedBar) {
       b.noBar++;
       return { trade: null, b, sigDelta };
     }
+    const beMsRaw = lastClosedBar.barEndMs;
+    if (!Number.isFinite(beMsRaw) || (beMsRaw as number) <= 0 || !isClosedBarFreshForLiveEmit(beMsRaw as number, now)) {
+      b.noBar++;
+      return { trade: null, b, sigDelta };
+    }
+    const breakoutBarEndMs = beMsRaw as number;
     if (!Number.isFinite(S) || S == null || S <= 0) {
       b.noBar++;
       return { trade: null, b, sigDelta };
@@ -3818,6 +3826,30 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }
 
     if (!Number.isFinite(breakPct)) return { trade: null, b, sigDelta };
+
+    const optionTypePre: "CALL" | "PUT" = isCall ? "CALL" : "PUT";
+    const cooldownKeyPre = `${String(symbol).toUpperCase()}_${optionTypePre}`;
+    const lastBarForKey = lastEmitBarEndByCooldownKey.get(cooldownKeyPre);
+    if (lastBarForKey != null && lastBarForKey === breakoutBarEndMs) {
+      b.cooldown++;
+      return { trade: null, b, sigDelta };
+    }
+
+    if (
+      !liveTicksConfirmOrbBreakout({
+        isCall,
+        ticksAboveOrb: ticksAboveOrb[symbol] ?? 0,
+        ticksBelowOrb: ticksBelowOrb[symbol] ?? 0,
+        spot: S,
+        orbHigh,
+        orbLow,
+        minTicks: LIVE_BREAKOUT_MIN_LIVE_TICKS,
+        eps: SCANNER_ORB_LIVE_EPS,
+      })
+    ) {
+      b.momentum++;
+      return { trade: null, b, sigDelta };
+    }
 
     // Regime filter: BULL→CALL only, BEAR→PUT only, NEUTRAL→both (optional bypass via env).
     const regime = SCANNER_IGNORE_MARKET_REGIME ? ("NEUTRAL" as const) : getMarketRegime();
@@ -4025,6 +4057,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       openingHigh:       orbHigh.toFixed(2),
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
+      breakoutBarEndMs,
     };
     return { trade: row, b, sigDelta };
     }),
@@ -5787,6 +5820,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   function clearPostResetEntryMemory(): void {
     liveDebitSpreadShortKByPositionId.clear();
     spreadPnlBasisMidByPositionId.clear();
+    lastEmitAtByCooldownKey.clear();
+    lastEmitBarEndByCooldownKey.clear();
+    liveEmitInFlight.clear();
     for (const k of Object.keys(peakPnlByPosId)) delete peakPnlByPosId[Number(k)];
     Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
     Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
@@ -5841,6 +5877,11 @@ async function buildEmitTradeWithExecution(
     rankLabel: string,
     _isFallback: boolean = false,
   ): Promise<boolean> {
+    if (!isMarketOpen()) {
+      console.warn(`ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=market_closed`);
+      return false;
+    }
+
     const strictHits = Number(trade?.filterHits ?? 0);
     if (!Number.isFinite(strictHits) || strictHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
       console.warn(
@@ -5849,36 +5890,68 @@ async function buildEmitTradeWithExecution(
       return false;
     }
 
-    try {
-      const optNorm = String(trade?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-      const dup = await db
-        .select({ id: optionTrades.id })
-        .from(optionTrades)
-        .where(
-          and(
-            eq(optionTrades.symbol, trade.symbol),
-            eq(optionTrades.optionType, optNorm),
-            gt(optionTrades.timestamp, new Date(Date.now() - ALERT_COOLDOWN_MS)),
-            optionTradeIsVisible(),
-          ),
-        )
-        .limit(1);
-      if (dup.length > 0) {
+    const optNorm = String(trade?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    const symU = String(trade?.symbol ?? "").toUpperCase();
+    const cooldownKey = `${symU}_${optNorm}`;
+    const barEndMs = Number(trade?.breakoutBarEndMs ?? 0);
+    if (Number.isFinite(barEndMs) && barEndMs > 0) {
+      if (!isClosedBarFreshForLiveEmit(barEndMs)) {
         console.warn(
-          `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=dedupe symbol+direction within cooldown`,
+          `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=stale_breakout_bar barEndMs=${barEndMs}`,
         );
         return false;
       }
-    } catch (e) {
-      console.warn(`ALERT_COMMIT_DEDUPE_QUERY_FAIL ${(e as Error).message}`);
+      if (lastEmitBarEndByCooldownKey.get(cooldownKey) === barEndMs) {
+        console.warn(
+          `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=duplicate_breakout_bar`,
+        );
+        return false;
+      }
+    }
+    const memLast = lastEmitAtByCooldownKey.get(cooldownKey);
+    if (memLast != null && Date.now() - memLast < ALERT_COOLDOWN_MS) {
+      console.warn(
+        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=memory_cooldown`,
+      );
+      return false;
     }
 
+    const strikeLock = String(trade?.strikePrice ?? "");
+    const expiryLock = String(trade?.expirationDate ?? "").trim();
+    const inFlightKey = `${cooldownKey}_${strikeLock}_${expiryLock}`;
+    if (liveEmitInFlight.has(inFlightKey)) {
+      console.warn(`ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=emit_in_flight`);
+      return false;
+    }
+    liveEmitInFlight.add(inFlightKey);
+
+    try {
+      try {
+        const dup = await db
+          .select({ id: optionTrades.id })
+          .from(optionTrades)
+          .where(
+            and(
+              eq(optionTrades.symbol, trade.symbol),
+              eq(optionTrades.optionType, optNorm),
+              gt(optionTrades.timestamp, new Date(Date.now() - ALERT_COOLDOWN_MS)),
+              optionTradeIsVisible(),
+            ),
+          )
+          .limit(1);
+        if (dup.length > 0) {
+          console.warn(
+            `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=dedupe symbol+direction within cooldown`,
+          );
+          return false;
+        }
+      } catch (e) {
+        console.warn(`ALERT_COMMIT_DEDUPE_QUERY_FAIL ${(e as Error).message}`);
+      }
+
     const strikeNum = parseFloat(String(trade.strikePrice));
-    const expiry = String(trade.expirationDate ?? "").trim();
-    const optionTypeRaw = trade.optionType as string;
-    const optionType = (
-      optionTypeRaw.toUpperCase().startsWith("C") ? "CALL" : "PUT"
-    ) as "CALL" | "PUT";
+    const expiry = expiryLock || String(trade.expirationDate ?? "").trim();
+    const optionType = optNorm as "CALL" | "PUT";
 
     const spreadQuote = await quoteDebitSpreadForAlert(trade);
     const { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry } =
@@ -5951,18 +6024,25 @@ async function buildEmitTradeWithExecution(
 
     const { _spreadResolved: _omitSpread, ...tradeForDb } = tradeForInsert as Record<string, unknown>;
 
+    const liveEmittedAt = new Date();
     const inserted = await storage.insertTrade({
       ...(tradeForDb as typeof tradeForInsert),
       rankScore,
       rankLabel,
+      timestamp: liveEmittedAt,
     });
     console.warn(
       usedDebitSpread && spreadCommitShortK != null
-        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK}`
-        : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore}`,
+        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK} at=${liveEmittedAt.toISOString()}`
+        : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
-    lastAlertTime[trade.symbol] = Date.now();
+    const emitMs = liveEmittedAt.getTime();
+    lastAlertTime[trade.symbol] = emitMs;
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
+    lastEmitAtByCooldownKey.set(cooldownKey, emitMs);
+    if (Number.isFinite(barEndMs) && barEndMs > 0) {
+      lastEmitBarEndByCooldownKey.set(cooldownKey, barEndMs);
+    }
 
     const direction = "LONG";
     const livePrices = await fetchLivePrices();
@@ -6083,6 +6163,9 @@ async function buildEmitTradeWithExecution(
     }
     }
     return true;
+    } finally {
+      liveEmitInFlight.delete(inFlightKey);
+    }
   }
 
   // Production: only mandated trace strings (plus POSITION_PNL_UPDATE on warn path).
@@ -6103,7 +6186,7 @@ async function buildEmitTradeWithExecution(
     };
   }
 
-  // Scan every 10s — each symbol evaluated; ranked alerts emit immediately when gates pass.
+  // Scan every 5s — live Schwab quotes + fresh closed 5m bar only.
   setInterval(async () => {
     if (!isMarketOpen()) return;
     if (scannerTickRunning) return;
@@ -6323,7 +6406,7 @@ async function buildEmitTradeWithExecution(
     } finally {
       scannerTickRunning = false;
     }
-  }, 10_000);
+  }, 5_000);
 
   async function fetchSchwabOptionSnapshotRow(optionContract: string): Promise<any | null> {
     const q = await fetchSchwabOptionQuoteAnyUser(optionContract);
@@ -8554,6 +8637,16 @@ async function buildEmitTradeWithExecution(
   // Backfill today's alerts — replay 5-min bars from last trading day, insert qualifying breakouts
   app.post("/api/backfill-todays-alerts", async (_req, res) => {
     try {
+      if (
+        isMarketOpen() &&
+        process.env.BACKFILL_ALLOW_DURING_SESSION !== "1" &&
+        process.env.BACKFILL_ALLOW_DURING_SESSION !== "true"
+      ) {
+        return res.status(400).json({
+          message:
+            "Backfill is disabled during live market hours — it inserts past bar timestamps and duplicates signals. Use live scanner only, or set BACKFILL_ALLOW_DURING_SESSION=1.",
+        });
+      }
       const etDate = selectedBacktestDate((_req as any)?.query?.date);
       console.log(`📥 Backfill starting — fetching 5-min bars for ${etDate} (last trading day)`);
       const result = await backfillTodaysAlerts(etDate);
