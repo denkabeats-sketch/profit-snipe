@@ -16,6 +16,54 @@ export function legMid(
   return (b + a) / 2;
 }
 
+type SpreadLegQuote = { bid?: number | null; ask?: number | null } | null | undefined;
+
+/** Long leg of a debit spread — pay the ask (Schwab/TOS natural buy). */
+export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
+  if (!leg) return null;
+  const ask = leg.ask != null ? Number(leg.ask) : NaN;
+  if (Number.isFinite(ask) && ask > 0) return ask;
+  return legMid(leg.bid, leg.ask);
+}
+
+/** Short leg of a debit spread — receive the bid (Schwab/TOS natural sell). */
+export function spreadLegSellPrice(leg: SpreadLegQuote): number | null {
+  if (!leg) return null;
+  const bid = leg.bid != null ? Number(leg.bid) : NaN;
+  if (Number.isFinite(bid) && bid > 0) return bid;
+  return legMid(leg.bid, leg.ask);
+}
+
+/** Vertical debit limit: long ask − short bid (matches broker order entry). */
+export function debitSpreadNaturalNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  const buy = spreadLegBuyPrice(longLeg);
+  const sell = spreadLegSellPrice(shortLeg);
+  if (buy == null || sell == null) return null;
+  const net = buy - sell;
+  return net > 0 ? net : null;
+}
+
+/** Vertical credit limit: short bid − long ask. */
+export function creditSpreadNaturalNet(soldLeg: SpreadLegQuote, boughtLeg: SpreadLegQuote): number | null {
+  const sell = spreadLegSellPrice(soldLeg);
+  const buy = spreadLegBuyPrice(boughtLeg);
+  if (sell == null || buy == null) return null;
+  const net = sell - buy;
+  return net > 0 ? net : null;
+}
+
+/** Mark-to-market for an open debit spread: long bid − short ask (natural exit). */
+export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  if (!longLeg || !shortLeg) return null;
+  const longBid = longLeg.bid != null ? Number(longLeg.bid) : NaN;
+  const shortAsk = shortLeg.ask != null ? Number(shortLeg.ask) : NaN;
+  if (!Number.isFinite(longBid) || !Number.isFinite(shortAsk) || longBid <= 0 || shortAsk <= 0) {
+    return null;
+  }
+  const mark = longBid - shortAsk;
+  return mark > 0 ? mark : 0.01;
+}
+
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */
 export function creditSpreadMetrics(spreadWidth: number, netCreditMid: number) {
   const width = Math.max(0, spreadWidth);

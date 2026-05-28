@@ -29,6 +29,9 @@ import {
   debitSpreadMetrics,
   legMid,
   spreadWidthUsd,
+  debitSpreadNaturalNet,
+  creditSpreadNaturalNet,
+  debitSpreadNaturalMark,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
@@ -5590,7 +5593,8 @@ async function quoteDebitSpreadForAlert(trade: {
       const shortK = shortPick.strikePrice;
       const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
       const longPx = longPxBase;
-      const shortPx = shortK > 0 ? await fetchLiveOptionPrice(trade.symbol, occShort, "exit") : null;
+      const shortQ = shortK > 0 ? await fetchLiveOptionQuote(trade.symbol, occShort) : null;
+      const shortPx = shortQ?.bid ?? null;
       if (
         longPx != null &&
         shortPx != null &&
@@ -6108,15 +6112,24 @@ async function buildEmitTradeWithExecution(
   async function fetchLiveOptionPrice(
     underlying: string,
     optionContract: string,
-    mode: "entry" | "exit" = "exit",
+    mode: "entry" | "exit" | "spread_sell" = "exit",
   ): Promise<number | null> {
-    const r = await fetchSchwabOptionSnapshotRow(optionContract);
-    if (!r) return null;
+    const q = await fetchLiveOptionQuote(underlying, optionContract);
+    if (!q) return null;
     try {
-      const price =
-        mode === "entry"
-          ? pickEntryPremium(r)
-          : pickOptionSnapshotMark(r);
+      if (mode === "entry") {
+        if (q.ask != null && q.ask > 0) return q.ask;
+        if (q.last != null && q.last > 0) return q.last;
+        return null;
+      }
+      if (mode === "spread_sell") {
+        if (q.bid != null && q.bid > 0) return q.bid;
+        if (q.last != null && q.last > 0) return q.last;
+        return null;
+      }
+      const r = await fetchSchwabOptionSnapshotRow(optionContract);
+      if (!r) return null;
+      const price = pickOptionSnapshotMark(r);
       return price > 0 ? price : null;
     } catch { /* ignore */ }
     return null;
@@ -6181,7 +6194,7 @@ async function buildEmitTradeWithExecution(
       const occL = buildOccTicker(symbol, strike, expiry, dir);
       const occS = buildOccTicker(symbol, shortK, expiry, dir);
       const longPx = await fetchLiveOptionPrice(symbol, occL, "entry");
-      const shortPx = await fetchLiveOptionPrice(symbol, occS, "exit");
+      const shortPx = await fetchLiveOptionPrice(symbol, occS, "spread_sell");
       if (longPx == null || shortPx == null || !(longPx > shortPx)) return null;
       const net = longPx - shortPx;
       const entry = parseFloat(String(pos.entryPrice ?? ""));
@@ -6277,27 +6290,22 @@ async function buildEmitTradeWithExecution(
     ) {
       const occLong = buildOccTicker(symbol, strike, expiry, isCall ? "CALL" : "PUT");
       const occShort = buildOccTicker(symbol, shortK, expiry, isCall ? "CALL" : "PUT");
-      const longPx = await fetchLiveOptionPrice(symbol, occLong);
-      const shortPx = await fetchLiveOptionPrice(symbol, occShort);
-      if (
-        longPx != null &&
-        shortPx != null &&
-        Number.isFinite(longPx) &&
-        Number.isFinite(shortPx) &&
-        longPx > 0
-      ) {
-        const netMid = Math.max(0.01, longPx - shortPx);
+      const longQ = await fetchLiveOptionQuote(symbol, occLong);
+      const shortQ = await fetchLiveOptionQuote(symbol, occShort);
+      const netMark =
+        longQ && shortQ ? debitSpreadNaturalMark(longQ, shortQ) : null;
+      if (netMark != null && Number.isFinite(netMark) && netMark > 0) {
         const pnlSpreadPct =
           !isNaN(entryPremium) && entryPremium > 0
-            ? ((netMid - entryPremium) / entryPremium) * 100
+            ? ((netMark - entryPremium) / entryPremium) * 100
             : 0;
         const fromLive = true;
         if (POSITION_UPDATE_TRACE) {
           console.warn(
-            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread net=${Number(netMid).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} long=${longPx.toFixed(4)} short=${shortPx.toFixed(4)}`,
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread net=${Number(netMark).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} longBid=${longQ?.bid ?? "?"} shortAsk=${shortQ?.ask ?? "?"}`,
           );
         }
-        return { currentPremium: netMid, pnlPct: pnlSpreadPct, fromLive };
+        return { currentPremium: netMark, pnlPct: pnlSpreadPct, fromLive };
       }
       if (POSITION_UPDATE_TRACE) {
         console.warn(`POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortK}`);
@@ -7977,40 +7985,36 @@ async function buildEmitTradeWithExecution(
       const creditWidth = spreadWidthUsd(creditSoldStrike, creditBoughtStrike);
       const debitWidth = spreadWidthUsd(debitBoughtStrike, debitSoldStrike);
 
-      const creditNetMid =
-        creditSoldLeg && creditBoughtLeg
-          ? Math.max(0, (creditSoldLeg.mid ?? 0) - (creditBoughtLeg.mid ?? 0))
-          : null;
-      const debitNetMid =
-        debitBoughtLeg && debitSoldLeg
-          ? Math.max(0, (debitBoughtLeg.mid ?? 0) - (debitSoldLeg.mid ?? 0))
-          : null;
+      const creditNetNatural = creditSpreadNaturalNet(creditSoldLeg, creditBoughtLeg);
+      const debitNetNatural = debitSpreadNaturalNet(debitBoughtLeg, debitSoldLeg);
 
       const creditQuotesValid =
-        creditNetMid != null &&
+        creditNetNatural != null &&
         creditWidth > 0 &&
-        creditNetMid <= creditWidth * 1.05 + 0.01;
+        creditNetNatural <= creditWidth * 1.05 + 0.01;
       const debitQuotesValid =
-        debitNetMid != null &&
+        debitNetNatural != null &&
         debitWidth > 0 &&
-        debitNetMid <= debitWidth * 1.05 + 0.01;
+        debitNetNatural <= debitWidth * 1.05 + 0.01;
 
       const creditSpread =
         creditQuotesValid
-          ? { ...creditSpreadMetrics(creditWidth, creditNetMid!), legsComplete: true }
+          ? { ...creditSpreadMetrics(creditWidth, creditNetNatural!), legsComplete: true }
           : { spreadWidth: creditWidth, netCredit: 0, maxProfitUsd: 0, maxRiskUsd: 0, legsComplete: false };
 
       const debitSpread =
         debitQuotesValid
-          ? { ...debitSpreadMetrics(debitWidth, debitNetMid!), legsComplete: true }
+          ? { ...debitSpreadMetrics(debitWidth, debitNetNatural!), legsComplete: true }
           : { spreadWidth: debitWidth, netDebit: 0, maxRiskUsd: 0, maxProfitUsd: 0, legsComplete: false };
 
       const singleMid = mainLeg?.mid ?? null;
+      const singleAsk = mainLeg?.ask ?? null;
       const singleMetrics = {
         mid: singleMid,
-        totalUsd: singleMid != null ? singleMid * 100 : null,
-        maxRiskUsd: singleMid != null ? singleMid * 100 : null,
-        quoteAvailable: singleMid != null,
+        ask: singleAsk,
+        totalUsd: singleAsk != null ? singleAsk * 100 : singleMid != null ? singleMid * 100 : null,
+        maxRiskUsd: singleAsk != null ? singleAsk * 100 : singleMid != null ? singleMid * 100 : null,
+        quoteAvailable: singleAsk != null || singleMid != null,
       };
 
       res.json({
@@ -8037,7 +8041,7 @@ async function buildEmitTradeWithExecution(
         singleType,
         creditType,
         debitType,
-        pricingModel: "Schwab live quotes",
+        pricingModel: "Schwab natural quotes (long ask / short bid)",
         quotedAt: new Date().toISOString(),
       });
     } catch (err) {

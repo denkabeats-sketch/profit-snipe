@@ -12,7 +12,7 @@ import {
   contractPassesVolOiFilter,
   alertFilterHitCount,
 } from "@shared/scanner-filters";
-import { creditSpreadMetrics, debitSpreadMetrics, spreadWidthUsd } from "@shared/spread-math";
+import { creditSpreadMetrics, debitSpreadMetrics, spreadWidthUsd, legMid, spreadLegBuyPrice, spreadLegSellPrice, debitSpreadNaturalNet, creditSpreadNaturalNet } from "@shared/spread-math";
 import { 
   BarChart, 
   Bar, 
@@ -1100,16 +1100,18 @@ export function VolumeChart({ trades }: VolumeChartProps) {
 
               const singleMetrics = optionsChain?.singleMetrics;
               const singleCost =
-                chainLive && singleMetrics?.mid != null
-                  ? singleMetrics.mid
-                  : chainReady && optionsChain.single
-                    ? legMid(optionsChain.single)
-                    : null;
+                chainLive && singleMetrics?.ask != null
+                  ? singleMetrics.ask
+                  : chainLive && singleMetrics?.mid != null
+                    ? singleMetrics.mid
+                    : chainReady && optionsChain.single
+                      ? spreadLegBuyPrice(optionsChain.single)
+                      : null;
               const singleTotal = singleCost != null ? singleCost * 100 : null;
 
               const creditSpread = optionsChain?.creditSpread;
-              const soldLeg = chainReady ? legMid(optionsChain.creditSoldLeg) : null;
-              const boughtLeg = chainReady ? legMid(optionsChain.creditBoughtLeg) : null;
+              const soldLeg = chainReady ? spreadLegSellPrice(optionsChain.creditSoldLeg) : null;
+              const boughtLeg = chainReady ? spreadLegBuyPrice(optionsChain.creditBoughtLeg) : null;
               const creditWidthFromStrikes =
                 optionsChain?.creditSoldStrike != null && optionsChain?.creditBoughtStrike != null
                   ? spreadWidthUsd(
@@ -1122,18 +1124,22 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                   ? creditSpreadMetrics(creditWidthFromStrikes, Math.max(0, soldLeg - boughtLeg))
                   : null;
               const netCredit =
-                creditFromLegs?.netCredit ??
-                (creditSpread?.legsComplete ? creditSpread.netCredit : null);
+                chainReady && optionsChain.creditSoldLeg && optionsChain.creditBoughtLeg
+                  ? creditSpreadNaturalNet(optionsChain.creditSoldLeg, optionsChain.creditBoughtLeg)
+                  : creditFromLegs?.netCredit ??
+                    (creditSpread?.legsComplete ? creditSpread.netCredit : null);
               const creditMaxProfit =
-                creditFromLegs?.maxProfitUsd ??
-                (creditSpread?.legsComplete ? creditSpread.maxProfitUsd : null);
+                creditSpread?.legsComplete
+                  ? creditSpread.maxProfitUsd
+                  : creditFromLegs?.maxProfitUsd ?? null;
               const creditMaxLoss =
-                creditFromLegs?.maxRiskUsd ??
-                (creditSpread?.legsComplete ? creditSpread.maxRiskUsd : null);
+                creditSpread?.legsComplete
+                  ? creditSpread.maxRiskUsd
+                  : creditFromLegs?.maxRiskUsd ?? null;
 
               const debitSpread = optionsChain?.debitSpread;
-              const debitBuyLeg = chainReady ? legMid(optionsChain.debitBoughtLeg) : null;
-              const debitSellLeg = chainReady ? legMid(optionsChain.debitSoldLeg) : null;
+              const debitBuyLeg = chainReady ? spreadLegBuyPrice(optionsChain.debitBoughtLeg) : null;
+              const debitSellLeg = chainReady ? spreadLegSellPrice(optionsChain.debitSoldLeg) : null;
               const debitWidthFromStrikes =
                 optionsChain?.debitBoughtStrike != null && optionsChain?.debitSoldStrike != null
                   ? spreadWidthUsd(
@@ -1146,16 +1152,20 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                   ? debitSpreadMetrics(debitWidthFromStrikes, Math.max(0, debitBuyLeg - debitSellLeg))
                   : null;
               const netDebit =
-                debitFromLegs?.netDebit ??
-                (debitSpread?.legsComplete ? debitSpread.netDebit : null);
+                chainReady && optionsChain.debitBoughtLeg && optionsChain.debitSoldLeg
+                  ? debitSpreadNaturalNet(optionsChain.debitBoughtLeg, optionsChain.debitSoldLeg)
+                  : debitFromLegs?.netDebit ??
+                    (debitSpread?.legsComplete ? debitSpread.netDebit : null);
               const debitMaxRisk =
-                debitFromLegs?.maxRiskUsd ??
-                (debitSpread?.legsComplete ? debitSpread.maxRiskUsd : null);
+                debitSpread?.legsComplete
+                  ? debitSpread.maxRiskUsd
+                  : debitFromLegs?.maxRiskUsd ?? null;
               const debitMaxProfit =
-                debitFromLegs?.maxProfitUsd ??
-                (debitSpread?.legsComplete ? debitSpread.maxProfitUsd : null);
+                debitSpread?.legsComplete
+                  ? debitSpread.maxProfitUsd
+                  : debitFromLegs?.maxProfitUsd ?? null;
 
-              const priceLabel = chainLive ? "Mid" : "—";
+              const priceLabel = chainLive ? "Natural" : "—";
               const quotedAt = optionsChain?.quotedAt
                 ? format(new Date(optionsChain.quotedAt), "HH:mm:ss")
                 : null;
@@ -1305,7 +1315,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       ) : (
                         <>
                           <div>
-                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">{priceLabel} Net Debit</p>
+                            <p className="text-[9px] text-muted-foreground uppercase tracking-widest font-bold">Natural Net Debit</p>
                             <p className="text-base font-mono font-bold text-rose-400">${netDebit.toFixed(2)} <span className="text-[10px] text-muted-foreground font-normal">(${debitMaxRisk.toFixed(0)} max risk)</span></p>
                           </div>
                           <div>
