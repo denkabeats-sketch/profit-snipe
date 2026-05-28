@@ -52,6 +52,15 @@ export function creditSpreadNaturalNet(soldLeg: SpreadLegQuote, boughtLeg: Sprea
   return net > 0 ? net : null;
 }
 
+/** Fair mark for P&L: long mid − short mid (same basis at entry and each reprice tick). */
+export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  const buy = legMid(longLeg?.bid, longLeg?.ask);
+  const sell = legMid(shortLeg?.bid, shortLeg?.ask);
+  if (buy == null || sell == null) return null;
+  const net = buy - sell;
+  return net > 0 ? net : null;
+}
+
 /** Mark-to-market for an open debit spread: long bid − short ask (natural exit). */
 export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   if (!longLeg || !shortLeg) return null;

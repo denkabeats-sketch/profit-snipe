@@ -32,6 +32,7 @@ import {
   debitSpreadNaturalNet,
   creditSpreadNaturalNet,
   debitSpreadNaturalMark,
+  debitSpreadMidNet,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
@@ -2151,6 +2152,8 @@ async function quoteDebitSpreadForAlert(trade: {
 }): Promise<{
   usedDebitSpread: boolean;
   netDebitQuoted: number | null;
+  /** Mid−mid spread at quote time — P&L % baseline (avoids bid/ask phantom loss). */
+  netDebitMid: number | null;
   spreadCommitShortK: number | null;
   spreadCommitExpiry: string | null;
 }> {
@@ -2163,9 +2166,10 @@ async function quoteDebitSpreadForAlert(trade: {
   let spreadCommitShortK: number | null = null;
   let spreadCommitExpiry: string | null = null;
   let netDebitQuoted: number | null = null;
+  let netDebitMid: number | null = null;
 
   if (!liveDebitSpreadExecutionEnabled() || !Number.isFinite(strikeNum) || strikeNum <= 0 || !expiry) {
-    return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
+    return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
   }
 
   try {
@@ -2203,10 +2207,7 @@ async function quoteDebitSpreadForAlert(trade: {
       .filter((c) => Number.isFinite(c.strikePrice) && Math.abs(c.strikePrice - strikeNum) > 1e-6)
       .map((c) => buildOccTicker(trade.symbol, c.strikePrice, expiry, optionType));
     const quoteMap = await fetchSchwabOptionQuotesBatch([longOcc, ...shortOccs]);
-    const longAsk = quoteMap.get(longOcc)?.ask ?? null;
-    if (longAsk == null || longAsk < COND_MIN_PREMIUM) {
-      return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
-    }
+    const longLegQ = quoteMap.get(longOcc) ?? null;
 
     for (const shortPick of orderedShorts) {
       if (!Number.isFinite(shortPick.strikePrice) || Math.abs(shortPick.strikePrice - strikeNum) <= 1e-6) {
@@ -2214,21 +2215,16 @@ async function quoteDebitSpreadForAlert(trade: {
       }
       const shortK = shortPick.strikePrice;
       const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
-      const shortBid = quoteMap.get(occShort)?.bid ?? null;
-      if (
-        shortBid != null &&
-        Number.isFinite(shortBid) &&
-        shortBid > 0 &&
-        longAsk > shortBid
-      ) {
-        const nd = longAsk - shortBid;
-        if (Number.isFinite(nd) && nd > 0) {
-          netDebitQuoted = nd;
-          usedDebitSpread = true;
-          spreadCommitShortK = shortK;
-          spreadCommitExpiry = expiry;
-          break;
-        }
+      const shortLegQ = quoteMap.get(occShort) ?? null;
+      const nd = debitSpreadNaturalNet(longLegQ, shortLegQ);
+      const mid = debitSpreadMidNet(longLegQ, shortLegQ);
+      if (nd != null && nd >= COND_MIN_PREMIUM) {
+        netDebitQuoted = nd;
+        netDebitMid = mid;
+        usedDebitSpread = true;
+        spreadCommitShortK = shortK;
+        spreadCommitExpiry = expiry;
+        break;
       }
     }
     if (!usedDebitSpread && orderedShorts.length > 0) {
@@ -2240,7 +2236,7 @@ async function quoteDebitSpreadForAlert(trade: {
     console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
   }
 
-  return { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry };
+  return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
 }
 
 function extractGammaFromSchwabQuoteNode(node: any): number | null {
@@ -5771,10 +5767,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   let backtestMonitorRunning = false;
   /** Process memory only: position id → short strike for internal spread marks (no DB column). */
   const liveDebitSpreadShortKByPositionId = new Map<number, number>();
+  /** Mid−mid net at entry (or first live tick) — P&L % denominator for debit spreads. */
+  const spreadPnlBasisMidByPositionId = new Map<number, number>();
   const peakPnlByPosId: Record<number, number> = {};
 
   function clearPostResetEntryMemory(): void {
     liveDebitSpreadShortKByPositionId.clear();
+    spreadPnlBasisMidByPositionId.clear();
     for (const k of Object.keys(peakPnlByPosId)) delete peakPnlByPosId[Number(k)];
     Object.keys(lastAlertTime).forEach((k) => delete lastAlertTime[k]);
     Object.keys(lastAlertDirection).forEach((k) => delete lastAlertDirection[k]);
@@ -5867,7 +5866,8 @@ async function buildEmitTradeWithExecution(
     ) as "CALL" | "PUT";
 
     const spreadQuote = await quoteDebitSpreadForAlert(trade);
-    const { usedDebitSpread, netDebitQuoted, spreadCommitShortK, spreadCommitExpiry } = spreadQuote;
+    const { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry } =
+      spreadQuote;
 
     const contractQty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
     const displayPremium =
@@ -6028,6 +6028,9 @@ async function buildEmitTradeWithExecution(
       });
       if (usedDebitSpread && spreadCommitShortK != null && bp?.id != null) {
         liveDebitSpreadShortKByPositionId.set(Number(bp.id), spreadCommitShortK);
+        if (netDebitMid != null && Number.isFinite(netDebitMid) && netDebitMid > 0) {
+          spreadPnlBasisMidByPositionId.set(Number(bp.id), netDebitMid);
+        }
       }
       console.log(
         usedDebitSpread && spreadCommitShortK != null
@@ -6472,21 +6475,24 @@ async function buildEmitTradeWithExecution(
       const occLong = buildOccTicker(symbol, strike, expiry, isCall ? "CALL" : "PUT");
       const occShort = buildOccTicker(symbol, shortK, expiry, isCall ? "CALL" : "PUT");
       const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
-      const netMark = debitSpreadNaturalMark(batch.get(occLong) ?? null, batch.get(occShort) ?? null);
-      if (netMark != null && Number.isFinite(netMark) && netMark > 0) {
-        const pnlSpreadPct =
-          !isNaN(entryPremium) && entryPremium > 0
-            ? ((netMark - entryPremium) / entryPremium) * 100
-            : 0;
+      const longLeg = batch.get(occLong) ?? null;
+      const shortLeg = batch.get(occShort) ?? null;
+      const midMark = debitSpreadMidNet(longLeg, shortLeg);
+      if (midMark != null && Number.isFinite(midMark) && midMark > 0) {
+        let midBasis =
+          pos.id != null ? spreadPnlBasisMidByPositionId.get(Number(pos.id)) : undefined;
+        if (midBasis == null || !(midBasis > 0)) {
+          midBasis = midMark;
+          if (pos.id != null) spreadPnlBasisMidByPositionId.set(Number(pos.id), midBasis);
+        }
+        const pnlSpreadPct = ((midMark - midBasis) / midBasis) * 100;
         const fromLive = true;
         if (POSITION_UPDATE_TRACE) {
-          const longQ = batch.get(occLong);
-          const shortQ = batch.get(occShort);
           console.warn(
-            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread net=${Number(netMark).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} longBid=${longQ?.bid ?? "?"} shortAsk=${shortQ?.ask ?? "?"}`,
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid mark=${Number(midMark).toFixed(4)} basis=${Number(midBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} entryNatural=${entryPremium.toFixed(4)}`,
           );
         }
-        return { currentPremium: netMark, pnlPct: pnlSpreadPct, fromLive };
+        return { currentPremium: midMark, pnlPct: pnlSpreadPct, fromLive };
       }
       if (POSITION_UPDATE_TRACE) {
         console.warn(`POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortK}`);
@@ -6503,8 +6509,10 @@ async function buildEmitTradeWithExecution(
     }
 
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
-    const livePrice = await fetchLiveOptionPrice(symbol, ticker);
-    if (livePrice != null) {
+    const qSingle = await fetchLiveOptionQuote(symbol, ticker);
+    const livePrice =
+      qSingle != null ? legMid(qSingle.bid, qSingle.ask) : await fetchLiveOptionPrice(symbol, ticker);
+    if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
       if (POSITION_UPDATE_TRACE) {
@@ -6586,6 +6594,7 @@ async function buildEmitTradeWithExecution(
         if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
+          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: "0.00",
             exitPrice: "0.00",
@@ -6628,6 +6637,7 @@ async function buildEmitTradeWithExecution(
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
+          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           // Align live bookkeeping with simulateIntradayExit: clamp booked stop to POSITION_STOP_LOSS_PCT so
           // transient marks / stale quotes cannot record worse than configured risk (-50 default).
           const entryPremStop = parseFloat(String(pos.entryPrice ?? ""));
@@ -6674,6 +6684,7 @@ async function buildEmitTradeWithExecution(
         } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
+          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const minTp = minTpPct;
           const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
@@ -6717,6 +6728,7 @@ async function buildEmitTradeWithExecution(
         ) {
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
+          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const tgtPct = preTrailBankPct;
           const bankPx =
@@ -6759,6 +6771,7 @@ async function buildEmitTradeWithExecution(
         ) {
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
+          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const tgtPct = Math.max(minTpPct, exitCfg.fixedTakeProfitPct);
           const bankPx =

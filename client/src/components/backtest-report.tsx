@@ -758,7 +758,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                   {isFlatFromEntry && (
                                     <span
                                       className="ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[9px] font-mono bg-muted/40 text-muted-foreground"
-                                      title="P&L is pinned at entry; live option quote may not be available yet."
+                                      title="Waiting for live Schwab spread quote; entry shows natural debit, P&amp;L uses mid−mid mark."
                                     >
                                       FLAT
                                     </span>
