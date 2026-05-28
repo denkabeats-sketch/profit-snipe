@@ -85,6 +85,51 @@ export function creditSpreadMetrics(spreadWidth: number, netCreditMid: number) {
   };
 }
 
+/** Max % natural debit may exceed mid before we reject entry (illiquid / stale quotes). */
+export const SPREAD_MAX_NATURAL_MID_SKEW_PCT = 35;
+
+export function spreadNaturalMidSkewPct(naturalNet: number, midNet: number): number | null {
+  const n = Number(naturalNet);
+  const m = Number(midNet);
+  if (!Number.isFinite(n) || !Number.isFinite(m) || m <= 0) return null;
+  return ((n - m) / m) * 100;
+}
+
+export type SpreadOpenQuoteValidation =
+  | { ok: true; naturalNet: number; midNet: number }
+  | { ok: false; reason: string };
+
+/** Gate live book opens — both legs quoted, mid ≥ minPremium, natural not wildly above mid. */
+export function validateSpreadOpenQuote(input: {
+  naturalNet: number | null;
+  midNet: number | null;
+  minPremium: number;
+  maxNaturalMidSkewPct?: number;
+}): SpreadOpenQuoteValidation {
+  const minPrem = Number(input.minPremium);
+  const maxSkew = input.maxNaturalMidSkewPct ?? SPREAD_MAX_NATURAL_MID_SKEW_PCT;
+  const natural = input.naturalNet != null ? Number(input.naturalNet) : NaN;
+  const mid = input.midNet != null ? Number(input.midNet) : NaN;
+
+  if (!Number.isFinite(mid) || mid <= 0) {
+    return { ok: false, reason: "spread_mid_missing" };
+  }
+  if (mid < minPrem) {
+    return { ok: false, reason: "spread_mid_below_min" };
+  }
+  if (!Number.isFinite(natural) || natural <= 0) {
+    return { ok: false, reason: "spread_natural_missing" };
+  }
+  if (natural < minPrem) {
+    return { ok: false, reason: "spread_natural_below_min" };
+  }
+  const skew = spreadNaturalMidSkewPct(natural, mid);
+  if (skew != null && skew > maxSkew) {
+    return { ok: false, reason: "spread_natural_mid_skew" };
+  }
+  return { ok: true, naturalNet: natural, midNet: mid };
+}
+
 /** Debit spread: max risk = net debit × 100; max profit = (width − debit) × 100. */
 export function debitSpreadMetrics(spreadWidth: number, netDebitMid: number) {
   const width = Math.max(0, spreadWidth);

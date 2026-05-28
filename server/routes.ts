@@ -33,6 +33,7 @@ import {
   creditSpreadNaturalNet,
   debitSpreadNaturalMark,
   debitSpreadMidNet,
+  validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
@@ -2218,9 +2219,14 @@ async function quoteDebitSpreadForAlert(trade: {
       const shortLegQ = quoteMap.get(occShort) ?? null;
       const nd = debitSpreadNaturalNet(longLegQ, shortLegQ);
       const mid = debitSpreadMidNet(longLegQ, shortLegQ);
-      if (nd != null && nd >= COND_MIN_PREMIUM) {
-        netDebitQuoted = nd;
-        netDebitMid = mid;
+      const openOk = validateSpreadOpenQuote({
+        naturalNet: nd,
+        midNet: mid,
+        minPremium: COND_MIN_PREMIUM,
+      });
+      if (openOk.ok) {
+        netDebitQuoted = openOk.naturalNet;
+        netDebitMid = openOk.midNet;
         usedDebitSpread = true;
         spreadCommitShortK = shortK;
         spreadCommitExpiry = expiry;
@@ -4409,14 +4415,21 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           stockPrice: S,
           premium: best.premium,
         });
-        if (!spreadQ.usedDebitSpread || spreadQ.netDebitQuoted == null || spreadQ.netDebitQuoted <= 0) {
+        const spreadBackfillOk = spreadQ.usedDebitSpread
+          ? validateSpreadOpenQuote({
+              naturalNet: spreadQ.netDebitQuoted,
+              midNet: spreadQ.netDebitMid,
+              minPremium: COND_MIN_PREMIUM,
+            })
+          : null;
+        if (!spreadBackfillOk || !spreadBackfillOk.ok) {
           console.warn(
-            `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=spread_quote_required`,
+            `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=spread_quote_invalid`,
           );
           continue;
         }
-        const spreadEntry = spreadQ.netDebitQuoted.toFixed(4);
-        const spreadCost = spreadQ.netDebitQuoted * 100;
+        const spreadEntry = spreadBackfillOk.midNet.toFixed(4);
+        const spreadCost = spreadBackfillOk.midNet * 100;
         const alreadyUsed = dailyCapitalUsed.get(tradeDate) ?? 0;
         if (alreadyUsed + spreadCost > 2_000) {
           skippedByCapitalCap++;
@@ -4450,7 +4463,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           premium: spreadEntry,
           tradeType: isCall ? "BUY" : "SELL",
           strategy: "DEBIT_SPREAD",
-          spreadNetDebit: spreadEntry,
+          spreadNetDebit: spreadBackfillOk.naturalNet.toFixed(4),
           shortStrikePrice:
             spreadQ.spreadCommitShortK != null ? String(spreadQ.spreadCommitShortK.toFixed(2)) : undefined,
           stockPrice: String(S.toFixed(2)),
@@ -5799,9 +5812,11 @@ async function buildEmitTradeWithExecution(
         : 0;
   const contractQty = computeAlertContractQty(perContractUsd, dailyCapitalUsed);
   const displayPrem =
-    spread.usedDebitSpread && spread.netDebitQuoted != null
-      ? spread.netDebitQuoted
-      : scannerPrem;
+    spread.usedDebitSpread && spread.netDebitMid != null
+      ? spread.netDebitMid
+      : spread.usedDebitSpread && spread.netDebitQuoted != null
+        ? spread.netDebitQuoted
+        : scannerPrem;
 
   return {
     ...trade,
@@ -5869,11 +5884,35 @@ async function buildEmitTradeWithExecution(
     const { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry } =
       spreadQuote;
 
+    if (liveOpenDebitSpreadOnly() && !usedDebitSpread) {
+      console.warn(
+        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=spread_quote_required debit_only=1`,
+      );
+      return false;
+    }
+
+    const spreadOpen =
+      usedDebitSpread
+        ? validateSpreadOpenQuote({
+            naturalNet: netDebitQuoted,
+            midNet: netDebitMid,
+            minPremium: COND_MIN_PREMIUM,
+          })
+        : null;
+    if (usedDebitSpread && (!spreadOpen || !spreadOpen.ok)) {
+      console.warn(
+        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=spread_quote_invalid detail=${spreadOpen && !spreadOpen.ok ? spreadOpen.reason : "missing"}`,
+      );
+      return false;
+    }
+
     const contractQty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
     const displayPremium =
-      usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
-        ? netDebitQuoted
-        : parseFloat(String(trade.premium ?? "0"));
+      spreadOpen?.ok
+        ? spreadOpen.midNet
+        : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
+          ? netDebitQuoted
+          : parseFloat(String(trade.premium ?? "0"));
 
     const tradeForInsert = {
       ...trade,
@@ -5944,16 +5983,18 @@ async function buildEmitTradeWithExecution(
     const scannerPremium = parseFloat(String(trade.premium ?? "0"));
 
     const rawEntryDebit =
-      usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
-        ? netDebitQuoted
-        : Number.isFinite(scannerPremium) && scannerPremium > 0
-          ? scannerPremium
-          : NaN;
+      spreadOpen?.ok
+        ? spreadOpen.midNet
+        : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
+          ? netDebitQuoted
+          : Number.isFinite(scannerPremium) && scannerPremium > 0
+            ? scannerPremium
+            : NaN;
 
     const entryPremiumNumber = Number.isFinite(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : NaN;
     const skipBookPricing = !Number.isFinite(entryPremiumNumber) || entryPremiumNumber <= 0;
     const skipBookStock = !Number.isFinite(realStockNow) || !(realStockNow > 0);
-    const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(2) : "0.00";
+    const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(4) : "0.0000";
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
@@ -6028,8 +6069,10 @@ async function buildEmitTradeWithExecution(
       });
       if (usedDebitSpread && spreadCommitShortK != null && bp?.id != null) {
         liveDebitSpreadShortKByPositionId.set(Number(bp.id), spreadCommitShortK);
-        if (netDebitMid != null && Number.isFinite(netDebitMid) && netDebitMid > 0) {
-          spreadPnlBasisMidByPositionId.set(Number(bp.id), netDebitMid);
+        const basisMid =
+          spreadOpen?.ok ? spreadOpen.midNet : netDebitMid != null && netDebitMid > 0 ? netDebitMid : entryPremiumNumber;
+        if (Number.isFinite(basisMid) && basisMid > 0) {
+          spreadPnlBasisMidByPositionId.set(Number(bp.id), basisMid);
         }
       }
       console.log(
@@ -6130,16 +6173,16 @@ async function buildEmitTradeWithExecution(
         let tctx = await getRankThrottleContext(db, etNow, atMs);
         const execTrade = await buildEmitTradeWithExecution(trade, tctx.dailyCapitalUsed);
 
-        // Flow gate uses scanner contract metrics — spread net debit is execution-only.
+        // Flow gate uses live spread mid (from buildEmitTradeWithExecution), not long-leg scanner ask.
         const flowGate = passesLiveQualityEmitGate({
-          optionType: trade.optionType,
-          stockPrice: parseFloat(String(trade.stockPrice ?? 0)),
-          openingHigh: parseFloat(String(trade.openingHigh ?? 0)),
-          openingLow: parseFloat(String(trade.openingLow ?? 0)),
-          volume: Number(trade.volume ?? 0),
-          openInterest: Number(trade.openInterest ?? 0),
-          premium: parseFloat(String(trade.premium ?? 0)),
-          filterHits: Number(trade.filterHits ?? 0),
+          optionType: execTrade.optionType ?? trade.optionType,
+          stockPrice: parseFloat(String(execTrade.stockPrice ?? trade.stockPrice ?? 0)),
+          openingHigh: parseFloat(String(execTrade.openingHigh ?? trade.openingHigh ?? 0)),
+          openingLow: parseFloat(String(execTrade.openingLow ?? trade.openingLow ?? 0)),
+          volume: Number(execTrade.volume ?? trade.volume ?? 0),
+          openInterest: Number(execTrade.openInterest ?? trade.openInterest ?? 0),
+          premium: parseFloat(String(execTrade.premium ?? trade.premium ?? 0)),
+          filterHits: Number(execTrade.filterHits ?? trade.filterHits ?? 0),
           rankScore: ranked.score,
         });
         if (!flowGate.ok) {
@@ -6464,6 +6507,26 @@ async function buildEmitTradeWithExecution(
       shortK = liveDebitSpreadShortKByPositionId.get(pos.id)!;
     }
 
+    const isSpreadBook =
+      strat === "DEBIT_SPREAD" ||
+      (shortFromDb != null && String(shortFromDb).trim() !== "") ||
+      (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
+
+    if (isSpreadBook && (shortK == null || !(shortK > 0)) && pos.id != null) {
+      const resolved = await resolveDebitSpreadShortKForOpenPosition({
+        id: Number(pos.id),
+        symbol: String(pos.symbol ?? ""),
+        strikePrice: pos.strikePrice,
+        expirationDate: pos.expirationDate,
+        optionType: pos.optionType,
+        stockEntryPrice: pos.stockEntryPrice,
+        entryPrice: pos.entryPrice,
+      });
+      if (resolved != null && Number.isFinite(resolved) && resolved > 0) {
+        shortK = resolved;
+      }
+    }
+
     if (
       shortK != null &&
       Number.isFinite(shortK) &&
@@ -6482,7 +6545,11 @@ async function buildEmitTradeWithExecution(
         let midBasis =
           pos.id != null ? spreadPnlBasisMidByPositionId.get(Number(pos.id)) : undefined;
         if (midBasis == null || !(midBasis > 0)) {
-          midBasis = midMark;
+          if (Number.isFinite(entryPremium) && entryPremium > 0) {
+            midBasis = entryPremium;
+          } else {
+            midBasis = midMark;
+          }
           if (pos.id != null) spreadPnlBasisMidByPositionId.set(Number(pos.id), midBasis);
         }
         const pnlSpreadPct = ((midMark - midBasis) / midBasis) * 100;
@@ -6500,7 +6567,7 @@ async function buildEmitTradeWithExecution(
       return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
     }
 
-    if (strat === "DEBIT_SPREAD") {
+    if (isSpreadBook) {
       return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
     }
 
@@ -6588,6 +6655,8 @@ async function buildEmitTradeWithExecution(
       const SPREAD_TRAIL_ARM_RAW = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
       const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
       const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
+      const SPREAD_STOP_HOLD_RAW = Number(process.env.POSITION_SPREAD_STOP_MIN_HOLD_MS ?? "120000");
+      const spreadStopMinHoldMs = Number.isFinite(SPREAD_STOP_HOLD_RAW) ? Math.max(0, SPREAD_STOP_HOLD_RAW) : 120_000;
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
@@ -6633,6 +6702,21 @@ async function buildEmitTradeWithExecution(
 
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
+
+        const entryMs = pos.entryTime ? new Date(pos.entryTime as Date).getTime() : 0;
+        const spreadStopOnHold =
+          isDebitSpreadOpen &&
+          Number.isFinite(entryMs) &&
+          entryMs > 0 &&
+          Date.now() - entryMs < spreadStopMinHoldMs;
+
+        if (pnlPct <= STOP_LOSS_PCT + EPS && spreadStopOnHold) {
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(4),
+            pnlPct: pnlPct.toFixed(2),
+          });
+          continue;
+        }
 
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
