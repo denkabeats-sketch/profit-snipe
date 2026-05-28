@@ -46,7 +46,6 @@ import {
   passesLiveQualityEmitGate,
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
-  LIVE_EMIT_QUALITY_MAX_PREMIUM,
 } from "@shared/scanner-filters";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -89,11 +88,10 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Live scanner: 3/5 enters contract pool; emit requires 4/5 + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
+/** Live scanner + emit: 3/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
-/** Scanner + emit require 4/5 with $150k+ notional (see LIVE_EMIT_MIN_FILTER_HITS). */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
 type TimedCache<T> = { value: T; expiresAt: number };
@@ -2110,6 +2108,30 @@ function extractGammaFromSchwabQuoteNode(node: any): number | null {
 }
 
 /** Schwab chains often omit greeks; quotes payload usually includes gamma for the same contract. */
+async function enrichContractGammaFromQuotes(
+  symbol: string,
+  optionType: "CALL" | "PUT",
+  contracts: OptionChainContract[],
+  limit = 12,
+): Promise<void> {
+  const needGamma = contracts
+    .filter((c) => !Number.isFinite(c.gamma) || c.gamma < COND_GAMMA_MIN)
+    .sort((a, b) => b.volume * b.premium - a.volume * a.premium)
+    .slice(0, limit);
+  if (needGamma.length === 0) return;
+  await Promise.all(
+    needGamma.map(async (c) => {
+      try {
+        const occ = buildOccTicker(symbol, c.strikePrice, c.expirationDate, optionType);
+        const gQ = await fetchSchwabOptionGammaFromQuotes(occ);
+        if (gQ != null && Number.isFinite(gQ) && gQ > 0) c.gamma = gQ;
+      } catch {
+        /* non-fatal */
+      }
+    }),
+  );
+}
+
 async function fetchSchwabOptionGammaFromQuotes(occTicker: string): Promise<number | null> {
   const schwabSymbol = occToSchwabOptionSymbol(occTicker);
   if (!schwabSymbol) return null;
@@ -3295,8 +3317,8 @@ const MIN_PREMIUM      = 0.30;
 const MIN_PREMIUM_RELAXED = 0.25;
 const PREFERRED_MAX_PREMIUM = 2.50;
 const MAX_PREMIUM      = 5.00;
-const MIN_CONTRACT_VOLUME = 500;
-const MIN_CONTRACT_OI = 120;
+const MIN_CONTRACT_VOLUME = COND_VOL_OI_MIN_ABS_VOL;
+const MIN_CONTRACT_OI = COND_VOL_OI_MIN_ABS_OI;
 const MIN_ATM_DISTANCE = 0.01;
 const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
@@ -3764,7 +3786,9 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
-    // Rank emit floor scales with hit count (3/5→45, 4/5→52, 5/5→60); see effectiveEmitFloor.
+    await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
+
+    // Rank emit floor scales with hit count (3/5→45, 4/5→46, 5/5→55); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({
@@ -3778,8 +3802,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const eligibleHits = withHits.filter(
       (x) =>
         x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
-        contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }) &&
-        x.c.premium <= LIVE_EMIT_QUALITY_MAX_PREMIUM,
+        contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
     );
     if (eligibleHits.length === 0) {
       b.finalGate++;
@@ -3818,15 +3841,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     // Cooldown + direction are applied after a successful DB insert (live scanner).
 
-    // Chains often omit greeks; quotes usually have gamma — persist for UI honesty (4/5 can skip γ).
-    let gammaPersist = selectedBest.gamma;
-    if (!Number.isFinite(gammaPersist) || gammaPersist <= 0) {
-      try {
-        const occ = buildOccTicker(symbol, selectedBest.strikePrice, selectedBest.expirationDate, optionType);
-        const gQ = await fetchSchwabOptionGammaFromQuotes(occ);
-        if (gQ != null && Number.isFinite(gQ) && gQ > 0) gammaPersist = gQ;
-      } catch { /* ignore */ }
-    }
+    const gammaPersist = selectedBest.gamma;
 
     console.log(`✅ SELECTED CONTRACT ${symbol} ${optionType}`, {
       originalContract: originalCandidate?.ticker ?? null,

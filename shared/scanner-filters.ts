@@ -20,8 +20,8 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 4/5 including $$$ — chains often omit gamma so 5/5 blocked valid flow. */
-export const LIVE_EMIT_MIN_FILTER_HITS = 4;
+/** Live emit bar: 3/5 — matches conditionsMet() and Signal Conditions UI. */
+export const LIVE_EMIT_MIN_FILTER_HITS = 3;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
@@ -153,7 +153,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k+ flow + ORB extension + anti-hedge (mega-block cap separate). */
+/** Full live emit gate: 3/5 + $150k+ flow + anti-hedge. ORB/premium caps handled by scanner. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -177,19 +177,6 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (prem > LIVE_MAX_EMIT_PREMIUM) {
     return { ok: false, reason: "premium_too_high" };
-  }
-  if (prem > LIVE_EMIT_QUALITY_MAX_PREMIUM) {
-    return { ok: false, reason: "premium_too_high" };
-  }
-
-  const orbExt = computeOrbExtensionPct({
-    optionType: input.optionType,
-    stockPrice: input.stockPrice,
-    openingHigh: input.openingHigh,
-    openingLow: input.openingLow,
-  });
-  if (orbExt < LIVE_MIN_ORB_EXTENSION_PCT) {
-    return { ok: false, reason: "weak_orb_extension" };
   }
 
   return passesLiveAntiHedgeGate(input);
@@ -232,8 +219,7 @@ export function pickBestFlowContract<T extends {
   const pool = withHits.filter(
     (x) =>
       x.hits >= LIVE_EMIT_MIN_FILTER_HITS &&
-      contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }) &&
-      x.c.premium <= LIVE_EMIT_QUALITY_MAX_PREMIUM,
+      contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
   );
   if (pool.length === 0) return null;
   const sorted = [...pool].sort((a, b) => {
