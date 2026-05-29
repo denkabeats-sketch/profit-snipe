@@ -103,8 +103,8 @@ export function VolumeChart({ trades }: VolumeChartProps) {
       const data = await res.json();
       return Array.isArray(data) ? data : [];
     },
-    refetchInterval: 10_000,
-    staleTime: 5_000,
+    refetchInterval: 30_000,
+    staleTime: 25_000,
   });
 
   // Volume Distribution: live flow tape + ranked alerts overlay.
