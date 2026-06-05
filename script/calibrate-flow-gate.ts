@@ -7,8 +7,13 @@ import { eq, and, isNotNull } from "drizzle-orm";
 import { db } from "../server/db";
 import * as schema from "@shared/schema";
 import { passesLiveQualityEmitGate } from "../shared/scanner-filters";
+import { minutesSinceMarketOpenEt } from "../server/live-signal-rank";
 
 const { backtestPositions, optionTrades } = schema;
+
+function minutesSinceOpenEt(ms: number): number {
+  return minutesSinceMarketOpenEt(ms);
+}
 
 async function main() {
   const rows = await db
@@ -26,12 +31,14 @@ async function main() {
   const enriched = rows.map(({ bp, ot }) => {
     const pnl = parseFloat(String(bp.pnlPct));
     const vol = Number(ot.volume ?? 0);
-    const prem = parseFloat(String(ot.premium ?? "0"));
+    const spreadDebit = ot.spreadNetDebit != null ? parseFloat(String(ot.spreadNetDebit)) : NaN;
+    const prem = Number.isFinite(spreadDebit) ? spreadDebit : parseFloat(String(ot.premium ?? "0"));
     const oi = Number(ot.openInterest ?? 0);
     const sp = parseFloat(String(ot.stockPrice ?? "0"));
     const oh = parseFloat(String(ot.openingHigh ?? "0"));
     const ol = parseFloat(String(ot.openingLow ?? "0"));
     const fh = Number(ot.filterHits ?? 0);
+    const ts = ot.timestamp ? new Date(ot.timestamp).getTime() : Date.now();
     const gate = passesLiveQualityEmitGate({
       optionType: String(ot.optionType ?? "CALL"),
       stockPrice: sp,
@@ -42,6 +49,7 @@ async function main() {
       premium: prem,
       filterHits: fh,
       rankScore: ot.rankScore != null ? Number(ot.rankScore) : null,
+      minsSinceOpenEt: minutesSinceOpenEt(ts),
     });
     return { pnl, win: pnl > 0, gateOk: gate.ok, gateReason: gate.ok ? null : gate.reason, sym: ot.symbol };
   });

@@ -23,8 +23,8 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 3/5 — matches conditionsMet() and Signal Conditions UI. */
-export const LIVE_EMIT_MIN_FILTER_HITS = 3;
+/** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
+export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
@@ -32,12 +32,23 @@ export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
 /** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
 export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
+/** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
+export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Quality band for ~86% WR — blocks $3.45 loser; allows $3.25 live setups. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 3.4;
+/** Quality band for ~86% WR — spread net debit cap from live book sweep. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
+
+/** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
+
+/** Rank above this with marginal ORB lost at -50% in live book. */
+export const LIVE_MAX_EMIT_RANK_SCORE = 82;
+
+/** Avoid late-session chop — losers avg ~181 min vs winners ~127 min since open. */
+export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
 
 export function contractNotionalUsd(input: {
   volume: number;
@@ -99,7 +110,11 @@ export type LiveFlowQualityReject =
   | "thin_notional"
   | "notional_above_sweet"
   | "premium_too_high"
-  | "premium_too_low";
+  | "premium_too_low"
+  | "orb_extension_high"
+  | "vol_oi_too_high_emit"
+  | "rank_too_high_emit"
+  | "session_too_late";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -157,7 +172,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 3/5 + $150k+ flow + anti-hedge. ORB/premium caps handled by scanner. */
+/** Full live emit gate: 4/5 + $150k+ flow + calibrated WR filters + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -168,10 +183,22 @@ export function passesLiveQualityEmitGate(input: {
   premium: number;
   filterHits: number;
   rankScore?: number | null;
+  /** Minutes since 9:30 ET at alert time; omit to skip session-time check. */
+  minsSinceOpenEt?: number | null;
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
   const hits = input.filterHits ?? 0;
   const prem = input.premium ?? 0;
-  const notional = contractNotionalUsd({ volume: input.volume, premium: prem });
+  const v = input.volume ?? 0;
+  const oi = Math.max(1, input.openInterest ?? 0);
+  const notional = contractNotionalUsd({ volume: v, premium: prem });
+  const rankScore = input.rankScore != null ? Number(input.rankScore) : NaN;
+  const orbExt = computeOrbExtensionPct({
+    optionType: input.optionType,
+    stockPrice: input.stockPrice,
+    openingHigh: input.openingHigh,
+    openingLow: input.openingLow,
+  });
+  const volOi = v / oi;
 
   if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
     return { ok: false, reason: "insufficient_filters" };
@@ -184,6 +211,25 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (prem > LIVE_MAX_EMIT_PREMIUM) {
     return { ok: false, reason: "premium_too_high" };
+  }
+  if (prem > LIVE_EMIT_QUALITY_MAX_PREMIUM) {
+    return { ok: false, reason: "premium_too_high" };
+  }
+  if (orbExt < LIVE_MIN_ORB_EXTENSION_PCT) {
+    return { ok: false, reason: "weak_orb_extension" };
+  }
+  if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
+    return { ok: false, reason: "orb_extension_high" };
+  }
+  if (volOi > LIVE_MAX_VOL_OI_EMIT_RATIO) {
+    return { ok: false, reason: "vol_oi_too_high_emit" };
+  }
+  if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
+    return { ok: false, reason: "rank_too_high_emit" };
+  }
+  const mins = input.minsSinceOpenEt;
+  if (mins != null && Number.isFinite(mins) && mins > LIVE_MAX_MINS_SINCE_OPEN_ET) {
+    return { ok: false, reason: "session_too_late" };
   }
 
   return passesLiveAntiHedgeGate(input);

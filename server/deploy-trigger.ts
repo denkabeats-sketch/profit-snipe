@@ -1,1 +1,1 @@
-// deploy trigger 2026-05-27T20:45:00Z — spread premium sync + contract sizing (v3.21)
+// deploy trigger 2026-05-27T22:30:00Z — 86% calibrated emit gate (v3.30)

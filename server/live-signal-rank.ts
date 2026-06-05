@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.29-live-realtime-emit-only";
+export const ALERT_SYSTEM_VERSION = "v3.30-86pct-emit-gate";
 
 /** One live alert per scanner tick — prevents burst duplicates on the same cycle. */
 export function maxEmitsPerScannerTick(_dailyCapitalUsedUsd: number): number {
@@ -30,7 +30,7 @@ function toNum(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function minutesSinceMarketOpenEt(nowMs: number): number {
+export function minutesSinceMarketOpenEt(nowMs: number): number {
   const fmt = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
     hour: "2-digit",

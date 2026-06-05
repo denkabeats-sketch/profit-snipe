@@ -23,6 +23,7 @@ import {
   isRankedAlertSpacingBlocked,
   minMsBetweenRankedAlerts,
   MIN_CAPITAL_TARGET_USD,
+  minutesSinceMarketOpenEt,
 } from "./live-signal-rank";
 import {
   creditSpreadMetrics,
@@ -101,7 +102,7 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Live scanner + emit: 3/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
+/** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
  * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
@@ -6351,6 +6352,7 @@ async function buildEmitTradeWithExecution(
           premium: parseFloat(String(execTrade.premium ?? trade.premium ?? 0)),
           filterHits: Number(execTrade.filterHits ?? trade.filterHits ?? 0),
           rankScore: ranked.score,
+          minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
         });
         if (!flowGate.ok) {
           console.warn(
