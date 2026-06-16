@@ -255,14 +255,14 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
 function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   const hits = filterHits != null ? Number(filterHits) : NaN;
   if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
-  if (hits >= 5) return 54;
+  if (hits >= 5) return 55;
   if (hits >= 4) return 46;
   if (hits >= 3) return 45;
   return STATIC_RANK_FLOOR;
 }
 
 /**
- * Hit-based emit floor (3/5→45, 4/5→46, 5/5→54). Never regress to the static 68 tier floor
+ * Hit-based emit floor (3/5→45, 4/5→52, 5/5→60). Never regress to the static 68 tier floor
  * after the daily capital target — that was blocking qualified alerts mid-session.
  * Late-day bumps only tighten after many sends.
  */

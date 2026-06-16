@@ -1237,11 +1237,10 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
   if (!Number.isFinite(fill) || fill <= 0) return;
   const tradeType = String(meta?.tradeType ?? "").toUpperCase();
   const optionType = String(meta?.optionType ?? "").toUpperCase();
-  const optionTypeNorm: "CALL" | "PUT" = optionType.startsWith("P") ? "PUT" : "CALL";
   const side: "BUY" | "SELL" =
     tradeType === "SELL" ? "SELL"
     : tradeType === "BUY" ? "BUY"
-    : optionTypeNorm === "PUT" ? "SELL"
+    : optionType === "PUT" ? "SELL"
     : "BUY";
 
   const syntheticBid = fill * 0.97;
@@ -2154,27 +2153,21 @@ function findSchwabQuotesPayloadEntry(json: any, schwabSymbol: string): any {
   return null;
 }
 
-function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask: number | null; last: number | null; mark: number | null } {
-  if (!node || typeof node !== "object") return { bid: null, ask: null, last: null, mark: null };
+function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask: number | null } {
+  if (!node || typeof node !== "object") return { bid: null, ask: null };
   const q = node.quote ?? node.regular ?? node.extended ?? node;
   const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bid_price ?? q.bestBidPrice);
   const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.ask_price ?? q.bestAskPrice);
-  const last = toQuoteNum(q.lastPrice ?? q.last ?? q.regularMarketLastPrice ?? q.regularMarketTradePrice);
-  const mark = toQuoteNum(q.mark ?? q.markPrice);
+  const last = toQuoteNum(q.lastPrice ?? q.last ?? q.mark ?? q.markPrice);
   let outBid = Number.isFinite(bid) && bid > 0 ? bid : null;
   let outAsk = Number.isFinite(ask) && ask > 0 ? ask : null;
-  const outLast = Number.isFinite(last) && last > 0 ? last : null;
-  const outMark = Number.isFinite(mark) && mark > 0 ? mark : null;
-  if (outBid == null && outAsk == null && outMark != null) {
-    return { bid: outMark, ask: outMark, last: outLast, mark: outMark };
+  if (outBid == null && outAsk == null && Number.isFinite(last) && last > 0) {
+    return { bid: last, ask: last };
   }
-  if (outBid == null && outAsk == null && outLast != null) {
-    return { bid: outLast, ask: outLast, last: outLast, mark: outMark };
-  }
-  return { bid: outBid, ask: outAsk, last: outLast, mark: outMark };
+  return { bid: outBid, ask: outAsk };
 }
 
-type SchwabLegQuote = { bid: number | null; ask: number | null; last: number | null; mark: number | null; quotedAtMs: number };
+type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number };
 
 /** Batch Schwab option NBBO — single snapshot for all legs (module scope: backfill + live). */
 async function fetchSchwabOptionQuotesBatch(
@@ -2199,9 +2192,9 @@ async function fetchSchwabOptionQuotesBatch(
     if (!json) continue;
     for (const { occ, schwab } of chunk) {
       const entry = findSchwabQuotesPayloadEntry(json, schwab);
-      const q = extractBidAskFromSchwabQuoteNode(entry);
-      if (q.bid == null && q.ask == null && q.last == null && q.mark == null) continue;
-      out.set(occ, { ...q, quotedAtMs });
+      const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
+      if (bid == null && ask == null) continue;
+      out.set(occ, { bid, ask, quotedAtMs });
     }
   }
   return out;
@@ -3544,20 +3537,16 @@ async function updateRealPriceState(): Promise<void> {
     }
   }
 
-  // Update consecutive-tick breakout counters from real prices. Use whichever
-  // ORB bounds are currently available (locked or live-accumulating) so we do
-  // not stall signal confirmation waiting for a formal lock.
+  // Update consecutive-tick breakout counters from real prices
   for (const symbol of SYMBOLS) {
-    const ob = getOrbBoundsForScanner(symbol);
+    const orbH = lockedOrbHigh[symbol];
+    const orbL = lockedOrbLow[symbol];
     const p = prices[symbol];
-    if (!p || !ob) continue;
-    const orbHigh = ob.high;
-    const orbLow = ob.low;
-    if (!Number.isFinite(orbHigh) || !Number.isFinite(orbLow) || orbHigh <= 0 || orbLow <= 0) continue;
-    if (p > orbHigh) {
+    if (!isOrbLockedSymbol(symbol) || !p) continue;
+    if (p > orbH) {
       ticksAboveOrb[symbol] = (ticksAboveOrb[symbol] ?? 0) + 1;
       ticksBelowOrb[symbol] = 0;
-    } else if (p < orbLow) {
+    } else if (p < orbL) {
       ticksBelowOrb[symbol] = (ticksBelowOrb[symbol] ?? 0) + 1;
       ticksAboveOrb[symbol] = 0;
     } else {
@@ -5046,27 +5035,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return null;
   }
 
-  function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask: number | null; last: number | null; mark: number | null } {
-    if (!node || typeof node !== "object") return { bid: null, ask: null, last: null, mark: null };
+  function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask: number | null } {
+    if (!node || typeof node !== "object") return { bid: null, ask: null };
     const q = node.quote ?? node.regular ?? node.extended ?? node;
     const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bid_price ?? q.bestBidPrice);
     const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.ask_price ?? q.bestAskPrice);
-    const last = toQuoteNum(q.lastPrice ?? q.last ?? q.regularMarketLastPrice ?? q.regularMarketTradePrice);
-    const mark = toQuoteNum(q.mark ?? q.markPrice);
+    const last = toQuoteNum(q.lastPrice ?? q.last ?? q.mark ?? q.markPrice);
     let outBid = Number.isFinite(bid) && bid > 0 ? bid : null;
     let outAsk = Number.isFinite(ask) && ask > 0 ? ask : null;
-    const outLast = Number.isFinite(last) && last > 0 ? last : null;
-    const outMark = Number.isFinite(mark) && mark > 0 ? mark : null;
-    if (outBid == null && outAsk == null && outMark != null) {
-      return { bid: outMark, ask: outMark, last: outLast, mark: outMark };
+    if (outBid == null && outAsk == null && Number.isFinite(last) && last > 0) {
+      return { bid: last, ask: last };
     }
-    if (outBid == null && outAsk == null && outLast != null) {
-      return { bid: outLast, ask: outLast, last: outLast, mark: outMark };
-    }
-    return { bid: outBid, ask: outAsk, last: outLast, mark: outMark };
+    return { bid: outBid, ask: outAsk };
   }
 
-  async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null; last: number | null; mark: number | null } | null> {
+  async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null } | null> {
     if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
     if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
     if (schwabTokensByUserId.size === 0 && schwabPaperTokensByUserId.size === 0) return null;
@@ -5099,9 +5082,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
         const json = await resp.json() as any;
         const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
-        const parsed = extractBidAskFromSchwabQuoteNode(entry);
-        if (parsed.bid == null && parsed.ask == null && parsed.last == null && parsed.mark == null) continue;
-        return parsed;
+        const { bid: outBid, ask: outAsk } = extractBidAskFromSchwabQuoteNode(entry);
+        if (outBid == null && outAsk == null) continue;
+        return { bid: outBid, ask: outAsk };
       } catch {
         continue;
       }
@@ -5109,7 +5092,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return null;
   }
 
-  type SchwabLegQuote = { bid: number | null; ask: number | null; last: number | null; mark: number | null; quotedAtMs: number };
+  type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number };
 
   /** Batch Schwab option NBBO — single API round-trip so all legs share the same snapshot. */
   async function fetchSchwabOptionQuotesBatch(
@@ -5159,9 +5142,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           const json = (await resp.json()) as any;
           for (const { occ, schwab } of chunk) {
             const entry = findSchwabQuotesPayloadEntry(json, schwab);
-            const q = extractBidAskFromSchwabQuoteNode(entry);
-            if (q.bid == null && q.ask == null && q.last == null && q.mark == null) continue;
-            out.set(occ, { ...q, quotedAtMs });
+            const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
+            if (bid == null && ask == null) continue;
+            out.set(occ, { bid, ask, quotedAtMs });
           }
           filled = true;
           break;
@@ -5479,7 +5462,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       : [];
     const alertById = new Map(alerts.map((a) => [a.id, a]));
     const rawPosByAlertId = new Map(linkedPositions.map((p) => [Number(p.alertId), p]));
-    const allowLiveOptionMarkForDisplay = isWithinBacktestPnlTrackingWindow();
+    const allowLiveOptionMarkForDisplay = isMarketOpen();
     tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
     const posPairs = await mapPool(
       Array.from(rawPosByAlertId.entries()),
@@ -5742,18 +5725,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Refresh VIX hourly
   setInterval(fetchVix, 60 * 60_000);
 
-  const BACKTEST_PNL_CUTOFF_ET_HOUR = (() => {
-    const raw = Number(process.env.BACKTEST_PNL_CUTOFF_ET_HOUR ?? "15");
-    if (!Number.isFinite(raw)) return 15;
-    return Math.max(0, Math.min(23, Math.floor(raw)));
-  })();
-  const BACKTEST_MONITOR_INTERVAL_MS = (() => {
-    const raw = Number(process.env.BACKTEST_MONITOR_INTERVAL_MS ?? "5000");
-    if (!Number.isFinite(raw)) return 5_000;
-    return Math.max(1_000, Math.min(60_000, Math.floor(raw)));
-  })();
-
-  function getEtClockParts(): { weekday: string; hour: number; minute: number } {
+  // Returns true during regular US market hours (9:30–16:00 ET, Mon–Fri)
+  // Uses Intl.DateTimeFormat to reliably extract ET time parts regardless of server timezone.
+  function isMarketOpen(): boolean {
+    if (FORCE_MARKET_OPEN) return true;
     const now = new Date();
     const fmt = new Intl.DateTimeFormat("en-US", {
       timeZone: "America/New_York",
@@ -5767,28 +5742,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const weekday = get("weekday");
     const hour = parseInt(get("hour"), 10);
     const minute = parseInt(get("minute"), 10);
-    return { weekday, hour, minute };
-  }
-
-  // Returns true during regular US market hours (9:30–16:00 ET, Mon–Fri)
-  // Uses Intl.DateTimeFormat to reliably extract ET time parts regardless of server timezone.
-  function isMarketOpen(): boolean {
-    if (FORCE_MARKET_OPEN) return true;
-    const { weekday, hour, minute } = getEtClockParts();
     if (["Sat", "Sun"].includes(weekday)) return false;
     const totalMins = hour * 60 + minute;
     return totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
-  }
-
-  // Reprice from the opening bell but stop updating open-position PnL after cutoff (default 15:00 ET).
-  function isWithinBacktestPnlTrackingWindow(): boolean {
-    if (FORCE_MARKET_OPEN) return true;
-    const { weekday, hour, minute } = getEtClockParts();
-    if (["Sat", "Sun"].includes(weekday)) return false;
-    const totalMins = hour * 60 + minute;
-    const openMins = 9 * 60 + 30;
-    const cutoffMins = BACKTEST_PNL_CUTOFF_ET_HOUR * 60;
-    return totalMins >= openMins && totalMins < cutoffMins;
   }
 
   let lastPnlDisplayTraceEtOpen: boolean | null = null;
@@ -6087,8 +6043,9 @@ async function buildEmitTradeWithExecution(
 
     if (liveOpenDebitSpreadOnly() && !usedDebitSpread) {
       console.warn(
-        `ALERT_COMMIT_FALLBACK_SINGLE symbol=${trade?.symbol ?? "?"} reason=spread_quote_missing debit_only=1`,
+        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=spread_quote_required debit_only=1`,
       );
+      return false;
     }
 
     const spreadOpen =
@@ -6204,7 +6161,12 @@ async function buildEmitTradeWithExecution(
     const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(4) : "0.0000";
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
-    if (skipBookPricing || skipBookStock) {
+    const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
+    if (!openBookRow) {
+      console.warn(
+        `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_DEBIT_SPREAD_ONLY=0 to allow single-leg fallback`,
+      );
+    } else if (skipBookPricing || skipBookStock) {
       console.warn(
         `OPEN_BOOK_SKIP_BAD_MARK symbol=${trade.symbol} alertId=${inserted.id} bad_premium=${skipBookPricing} bad_stock=${skipBookStock} rawDebit=${String(rawEntryDebit)} stock=${String(realStockNow)}`,
       );
@@ -6482,11 +6444,21 @@ async function buildEmitTradeWithExecution(
           (execTrade as any)._spreadResolved ??
           (await quoteDebitSpreadForAlert(execTrade as any));
         if (liveOpenDebitSpreadOnly() && !spreadResolved.usedDebitSpread) {
-          // Keep alert delivery alive even when spread quote fails; debit-only policy
-          // still applies at book-open time inside commitLiveRankedAlert.
           console.warn(
-            `SPREAD_QUOTE_MISS_CONTINUE symbol=${trade.symbol} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+            `REJECT_REASON symbol=${trade.symbol} reason=spread_quote_required hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: ev.tradeCost,
+            dailyCapitalUsed: tctx.dailyCapitalUsed,
+            alertsSentToday: tctx.sentToday,
+            decision: "BLOCKED",
+            reason: "spread_quote_required",
+          });
+          releaseDailyCapitalReservation(etNow, ev.tradeCost);
+          continue;
         }
 
         try {
@@ -6533,8 +6505,6 @@ async function buildEmitTradeWithExecution(
         bid: q.bid,
         ask: q.ask,
       },
-      mark: q.mark,
-      last_trade: q.last != null ? { price: q.last } : undefined,
     };
   }
 
@@ -6573,7 +6543,10 @@ async function buildEmitTradeWithExecution(
     try {
       const bid = q.bid;
       const ask = q.ask;
-      const last = q.last ?? q.mark ?? null;
+      const last =
+        bid != null && ask != null && bid > 0 && ask > 0
+          ? (bid + ask) / 2
+          : null;
       if (bid === null && ask === null && last === null) return null;
       return { bid, ask, last, quotedAtMs: q.quotedAtMs };
     } catch {
@@ -6816,7 +6789,6 @@ async function buildEmitTradeWithExecution(
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (!isMarketOpen()) return;
-    if (!isWithinBacktestPnlTrackingWindow()) return;
     if (backtestMonitorRunning) return;
     backtestMonitorRunning = true;
     try {
@@ -6861,35 +6833,22 @@ async function buildEmitTradeWithExecution(
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
         if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
-          const symbol = String(pos.symbol ?? "").toUpperCase();
-          const strikeNum = toQuoteNum(pos.strikePrice);
-          const spot = livePrices[symbol] ?? null;
-          const isCall = String(pos.optionType ?? "").toUpperCase().startsWith("C");
-          const intrinsic =
-            Number.isFinite(strikeNum) && strikeNum > 0 && spot != null
-              ? Math.max(isCall ? spot - strikeNum : strikeNum - spot, 0)
-              : 0;
-          const entryNum = toQuoteNum(pos.entryPrice);
-          const pnlPctExpired =
-            Number.isFinite(entryNum) && entryNum > 0
-              ? ((intrinsic - entryNum) / entryNum) * 100
-              : 0;
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
           spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           await storage.updateBacktestPosition(pos.id, {
-            currentPrice: intrinsic.toFixed(2),
-            exitPrice: intrinsic.toFixed(2),
+            currentPrice: "0.00",
+            exitPrice: "0.00",
             exitTime: now,
             exitReason: "EXPIRED",
-            pnlPct: pnlPctExpired.toFixed(2),
+            pnlPct: "0.00",
             status: "CLOSED",
           });
           await recordPaperCloseFromPosition({
             sourceAlertId: Number(pos.alertId ?? 0),
             symbol: String(pos.symbol),
             // close leg marker for expired contracts
-            exitPremium: Number.isFinite(intrinsic) && intrinsic > 0 ? intrinsic : 0.01,
+            exitPremium: 0.01,
           });
           continue;
         }
@@ -7120,7 +7079,7 @@ async function buildEmitTradeWithExecution(
     } finally {
       backtestMonitorRunning = false;
     }
-  }, BACKTEST_MONITOR_INTERVAL_MS);
+  }, 30_000);
 
   // EOD auto-close intentionally disabled:
   // positions remain OPEN until strategy exits or manual clear.
@@ -7171,7 +7130,7 @@ async function buildEmitTradeWithExecution(
 
       // Reprice open rows for display when isMarketOpen() (includes FORCE_MARKET_OPEN); otherwise use DB marks.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const allowLiveOptionMarkForDisplay = isWithinBacktestPnlTrackingWindow();
+      const allowLiveOptionMarkForDisplay = isMarketOpen();
       tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
       const enriched = await mapPool(positions, 4, async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
@@ -7227,7 +7186,7 @@ async function buildEmitTradeWithExecution(
 
       // Same display repricing rule as /api/backtest/today (isMarketOpen aligns with monitor + FORCE_MARKET_OPEN).
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const allowLiveOptionMarkForDisplay = isWithinBacktestPnlTrackingWindow();
+      const allowLiveOptionMarkForDisplay = isMarketOpen();
       tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
       const enriched = await mapPool(positions, 4, async (p) => {
         if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
