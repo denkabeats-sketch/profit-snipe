@@ -38,8 +38,8 @@ export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Quality band for ~86% WR — spread net debit cap from live book sweep. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
+/** Quality band cap aligned with scanner premium target upper bound. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 2.5;
 
 /** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
