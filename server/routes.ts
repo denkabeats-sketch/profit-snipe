@@ -2167,7 +2167,54 @@ function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask:
   return { bid: outBid, ask: outAsk };
 }
 
-type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number };
+/**
+ * Real exchange/broker update time for a Schwab quote node (epoch ms), or null when absent.
+ * Used to detect lagging/frozen option data so the position monitor never closes a trade on a
+ * stale quote (e.g., the prior session's values replayed during the first minutes of a new day
+ * before the ORB range is set and fresh option quotes resume).
+ */
+function extractQuoteTimeMsFromSchwabQuoteNode(node: any): number | null {
+  if (!node || typeof node !== "object") return null;
+  const buckets = [node.quote, node.regular, node.extended, node];
+  let best = 0;
+  for (const q of buckets) {
+    if (!q || typeof q !== "object") continue;
+    const candidates = [
+      (q as any).quoteTimeInLong,
+      (q as any).tradeTimeInLong,
+      (q as any).quoteTime,
+      (q as any).tradeTime,
+    ];
+    for (const c of candidates) {
+      const n = Number(c);
+      if (Number.isFinite(n) && n > best) best = n;
+    }
+  }
+  return best > 0 ? best : null;
+}
+
+/**
+ * Max age (vs the quote's own broker timestamp) before an option quote is treated as stale/frozen.
+ * Stale quotes must not drive close decisions. Override with OPTION_QUOTE_MAX_AGE_MS.
+ */
+const OPTION_QUOTE_MAX_AGE_MS = Math.max(
+  30_000,
+  parseInt(process.env.OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 180_000,
+);
+
+/**
+ * Fresh when the broker quote timestamp is within OPTION_QUOTE_MAX_AGE_MS of now.
+ * When the broker timestamp is missing we cannot prove staleness, so we do not block (return true)
+ * to avoid stranding positions that would otherwise never reprice; a present-but-old timestamp is stale.
+ */
+function isOptionQuoteFresh(brokerQuoteTimeMs: number | null | undefined, nowMs: number = Date.now()): boolean {
+  if (brokerQuoteTimeMs == null || !Number.isFinite(brokerQuoteTimeMs) || brokerQuoteTimeMs <= 0) {
+    return true;
+  }
+  return nowMs - brokerQuoteTimeMs <= OPTION_QUOTE_MAX_AGE_MS;
+}
+
+type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
 
 /** Batch Schwab option NBBO — single snapshot for all legs (module scope: backfill + live). */
 async function fetchSchwabOptionQuotesBatch(
@@ -2194,7 +2241,8 @@ async function fetchSchwabOptionQuotesBatch(
       const entry = findSchwabQuotesPayloadEntry(json, schwab);
       const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
       if (bid == null && ask == null) continue;
-      out.set(occ, { bid, ask, quotedAtMs });
+      const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
+      out.set(occ, { bid, ask, quotedAtMs, brokerQuoteTimeMs });
     }
   }
   return out;
@@ -5092,7 +5140,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return null;
   }
 
-  type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number };
+  type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
 
   /** Batch Schwab option NBBO — single API round-trip so all legs share the same snapshot. */
   async function fetchSchwabOptionQuotesBatch(
@@ -5144,7 +5192,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             const entry = findSchwabQuotesPayloadEntry(json, schwab);
             const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
             if (bid == null && ask == null) continue;
-            out.set(occ, { bid, ask, quotedAtMs });
+            const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
+            out.set(occ, { bid, ask, quotedAtMs, brokerQuoteTimeMs });
           }
           filled = true;
           break;
@@ -5154,7 +5203,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       if (!filled && chunk.length === 1) {
         const single = await fetchSchwabOptionQuoteAnyUser(chunk[0].occ);
-        if (single) out.set(chunk[0].occ, { ...single, quotedAtMs });
+        if (single) out.set(chunk[0].occ, { ...single, quotedAtMs, brokerQuoteTimeMs: null });
       }
     }
     return out;
@@ -6536,7 +6585,7 @@ async function buildEmitTradeWithExecution(
   }
 
   // Fetch live option quote (bid/ask/last) from Schwab for a specific contract.
-  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null; quotedAtMs: number } | null> {
+  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null } | null> {
     const batch = await fetchSchwabOptionQuotesBatch([optionContract]);
     const q = batch.get(optionContract);
     if (!q) return null;
@@ -6548,7 +6597,7 @@ async function buildEmitTradeWithExecution(
           ? (bid + ask) / 2
           : null;
       if (bid === null && ask === null && last === null) return null;
-      return { bid, ask, last, quotedAtMs: q.quotedAtMs };
+      return { bid, ask, last, quotedAtMs: q.quotedAtMs, brokerQuoteTimeMs: q.brokerQuoteTimeMs };
     } catch {
       return null;
     }
@@ -6713,6 +6762,17 @@ async function buildEmitTradeWithExecution(
       const longLeg = batch.get(occLong) ?? null;
       const shortLeg = batch.get(occShort) ?? null;
       const midMark = debitSpreadMidNet(longLeg, shortLeg);
+      // Lagging/frozen option data must not drive closes: require both legs to carry a fresh broker timestamp.
+      const spreadQuotesFresh =
+        isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) && isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
+      if (!spreadQuotesFresh) {
+        if (POSITION_UPDATE_TRACE) {
+          console.warn(
+            `POSITION_QUOTE_FROZEN_SPREAD symbol=${symbol} leg=${strike}/${shortK} longTs=${longLeg?.brokerQuoteTimeMs ?? "na"} shortTs=${shortLeg?.brokerQuoteTimeMs ?? "na"}`,
+          );
+        }
+        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+      }
       if (midMark != null && Number.isFinite(midMark) && midMark > 0) {
         let midBasis =
           pos.id != null ? spreadPnlBasisMidByPositionId.get(Number(pos.id)) : undefined;
@@ -6749,6 +6809,13 @@ async function buildEmitTradeWithExecution(
 
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
     const qSingle = await fetchLiveOptionQuote(symbol, ticker);
+    // Lagging/frozen option data must not drive closes: reject a quote whose broker timestamp is stale.
+    if (qSingle != null && !isOptionQuoteFresh(qSingle.brokerQuoteTimeMs)) {
+      if (POSITION_UPDATE_TRACE) {
+        console.warn(`POSITION_QUOTE_FROZEN symbol=${symbol} ts=${qSingle.brokerQuoteTimeMs ?? "na"}`);
+      }
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+    }
     const livePrice =
       qSingle != null ? legMid(qSingle.bid, qSingle.ask) : await fetchLiveOptionPrice(symbol, ticker);
     if (livePrice != null && livePrice > 0) {
