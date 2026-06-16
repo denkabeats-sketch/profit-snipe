@@ -130,11 +130,21 @@ export function passesLiveAntiHedgeGate(input: {
   premium: number;
   filterHits: number;
   rankScore?: number | null;
+  /**
+   * Single-leg premium for notional/flow sizing. When the trade executes as a debit spread,
+   * `premium` is the small net debit; notional must still be measured on the underlying option
+   * flow (single-leg volume × single-leg premium), so pass the long-leg premium here.
+   */
+  notionalPremium?: number | null;
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
   const v = input.volume ?? 0;
   const oi = Math.max(1, input.openInterest ?? 0);
   const prem = input.premium ?? 0;
-  const notional = contractNotionalUsd({ volume: v, premium: prem });
+  const notionalPrem =
+    input.notionalPremium != null && Number.isFinite(Number(input.notionalPremium)) && Number(input.notionalPremium) > 0
+      ? Number(input.notionalPremium)
+      : prem;
+  const notional = contractNotionalUsd({ volume: v, premium: notionalPrem });
   const volOi = v / oi;
   const hits = input.filterHits ?? 0;
   const isCall = String(input.optionType ?? "").toUpperCase().startsWith("C");
@@ -185,12 +195,22 @@ export function passesLiveQualityEmitGate(input: {
   rankScore?: number | null;
   /** Minutes since 9:30 ET at alert time; omit to skip session-time check. */
   minsSinceOpenEt?: number | null;
+  /**
+   * Single-leg premium for notional/flow sizing. For debit-spread execution, `premium` carries
+   * the net debit; notional/flow gates must still use the single-leg flow. Premium-band caps
+   * continue to apply to `premium` (the net debit) — only notional uses this value.
+   */
+  notionalPremium?: number | null;
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
   const hits = input.filterHits ?? 0;
   const prem = input.premium ?? 0;
   const v = input.volume ?? 0;
   const oi = Math.max(1, input.openInterest ?? 0);
-  const notional = contractNotionalUsd({ volume: v, premium: prem });
+  const notionalPrem =
+    input.notionalPremium != null && Number.isFinite(Number(input.notionalPremium)) && Number(input.notionalPremium) > 0
+      ? Number(input.notionalPremium)
+      : prem;
+  const notional = contractNotionalUsd({ volume: v, premium: notionalPrem });
   const rankScore = input.rankScore != null ? Number(input.rankScore) : NaN;
   const orbExt = computeOrbExtensionPct({
     optionType: input.optionType,

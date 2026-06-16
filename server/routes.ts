@@ -1844,6 +1844,14 @@ const SCHWAB_SCANNER_STRIKE_COUNT = Math.max(
   Math.min(60, Number(process.env.SCHWAB_SCANNER_STRIKE_COUNT ?? 28) || 28),
 );
 
+/**
+ * Wider strike window used only when quoting debit spreads. The scanner picks an OTM long
+ * strike that can sit near the edge of the spot-centered scanner window (e.g. QQQ long 724 vs
+ * spot 736), leaving no strikes beyond it to form the short leg. A larger count guarantees
+ * strikes past the long strike so a real >= COND_MIN_PREMIUM net-debit spread can be built.
+ */
+const SPREAD_QUOTE_STRIKE_COUNT = 60;
+
 function slimChainContract(c: OptionChainContract): OptionChainContract {
   return {
     ticker: c.ticker,
@@ -1942,8 +1950,9 @@ async function fetchScannerOptionChain(
   expirationDateLte: string,
   strikePriceGte?: number,
   strikePriceLte?: number,
+  strikeCount: number = SCHWAB_SCANNER_STRIKE_COUNT,
 ): Promise<OptionChainContract[]> {
-  const key = `${symbol.toUpperCase()}_${contractType}_${expirationDateGte}_${expirationDateLte}`;
+  const key = `${symbol.toUpperCase()}_${contractType}_${expirationDateGte}_${expirationDateLte}_${strikeCount}`;
   const hit = scannerChainCache.get(key);
   const now = Date.now();
   if (hit && now - hit.at < SCANNER_CHAIN_CACHE_MS) return hit.data;
@@ -1954,6 +1963,7 @@ async function fetchScannerOptionChain(
     expirationDateLte,
     strikePriceGte,
     strikePriceLte,
+    strikeCount,
   );
   const data = raw.map(slimChainContract);
   scannerChainCache.set(key, { at: now, data });
@@ -2292,6 +2302,9 @@ async function quoteDebitSpreadForAlert(trade: {
       optionType === "CALL" ? "call" : "put",
       expGte,
       expLte,
+      undefined,
+      undefined,
+      SPREAD_QUOTE_STRIKE_COUNT,
     );
     const spot = Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
     const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
@@ -6403,6 +6416,8 @@ async function buildEmitTradeWithExecution(
           volume: Number(execTrade.volume ?? trade.volume ?? 0),
           openInterest: Number(execTrade.openInterest ?? trade.openInterest ?? 0),
           premium: parseFloat(String(execTrade.premium ?? trade.premium ?? 0)),
+          // Notional/flow gates measure the underlying single-leg flow, not the spread net debit.
+          notionalPremium: parseFloat(String(trade.premium ?? execTrade.premium ?? 0)),
           filterHits: Number(execTrade.filterHits ?? trade.filterHits ?? 0),
           rankScore: ranked.score,
           minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
