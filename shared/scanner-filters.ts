@@ -43,6 +43,8 @@ export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 2.5;
 
 /** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
+/** 5/5 setups are allowed a wider vol/OI band before being treated as noisy flow. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO_HITS5 = 8;
 
 /** Rank above this with marginal ORB lost at -50% in live book. */
 export const LIVE_MAX_EMIT_RANK_SCORE = 82;
@@ -199,6 +201,7 @@ export function passesLiveQualityEmitGate(input: {
     openingLow: input.openingLow,
   });
   const volOi = v / oi;
+  const maxVolOiEmitRatio = hits >= 5 ? LIVE_MAX_VOL_OI_EMIT_RATIO_HITS5 : LIVE_MAX_VOL_OI_EMIT_RATIO;
 
   if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
     return { ok: false, reason: "insufficient_filters" };
@@ -221,7 +224,7 @@ export function passesLiveQualityEmitGate(input: {
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
   }
-  if (volOi > LIVE_MAX_VOL_OI_EMIT_RATIO) {
+  if (volOi > maxVolOiEmitRatio) {
     return { ok: false, reason: "vol_oi_too_high_emit" };
   }
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
