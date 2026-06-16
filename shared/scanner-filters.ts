@@ -3,6 +3,13 @@
 /** Minimum long-leg premium — blocks penny OTM lottery tickets. */
 export const COND_MIN_PREMIUM = 1.0;
 
+/**
+ * Minimum net debit for a debit spread to open/emit. Lower than COND_MIN_PREMIUM because a
+ * defined-risk vertical legitimately costs less than a single long leg (e.g. a $0.50 spread is
+ * not a penny lottery ticket). Used for spread-open validation and the spread premium floor.
+ */
+export const LIVE_SPREAD_MIN_NET_DEBIT = 0.5;
+
 export const COND_GAMMA_MIN = 0.02;
 /** V/OI: volume must exceed OI (not just a ratio), with minimum liquidity. */
 export const COND_VOL_OI_MIN_MULTIPLE = 1.0;
@@ -201,11 +208,20 @@ export function passesLiveQualityEmitGate(input: {
    * continue to apply to `premium` (the net debit) — only notional uses this value.
    */
   notionalPremium?: number | null;
+  /**
+   * Minimum acceptable `premium`. Debit spreads pass their (lower) net-debit floor here so a
+   * defined-risk vertical isn't rejected as premium_too_low. Defaults to COND_MIN_PREMIUM.
+   */
+  premiumFloor?: number | null;
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
   const hits = input.filterHits ?? 0;
   const prem = input.premium ?? 0;
   const v = input.volume ?? 0;
   const oi = Math.max(1, input.openInterest ?? 0);
+  const premFloor =
+    input.premiumFloor != null && Number.isFinite(Number(input.premiumFloor)) && Number(input.premiumFloor) > 0
+      ? Number(input.premiumFloor)
+      : COND_MIN_PREMIUM;
   const notionalPrem =
     input.notionalPremium != null && Number.isFinite(Number(input.notionalPremium)) && Number(input.notionalPremium) > 0
       ? Number(input.notionalPremium)
@@ -226,7 +242,7 @@ export function passesLiveQualityEmitGate(input: {
   if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
   }
-  if (prem < COND_MIN_PREMIUM) {
+  if (prem < premFloor) {
     return { ok: false, reason: "premium_too_low" };
   }
   if (prem > LIVE_MAX_EMIT_PREMIUM) {

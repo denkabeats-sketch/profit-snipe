@@ -40,6 +40,7 @@ import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
 import {
   COND_MIN_PREMIUM,
+  LIVE_SPREAD_MIN_NET_DEBIT,
   COND_GAMMA_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
@@ -2346,7 +2347,7 @@ async function quoteDebitSpreadForAlert(trade: {
       const openOk = validateSpreadOpenQuote({
         naturalNet: nd,
         midNet: mid,
-        minPremium: COND_MIN_PREMIUM,
+        minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
       });
       if (openOk.ok) {
         netDebitQuoted = openOk.naturalNet;
@@ -4609,7 +4610,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           ? validateSpreadOpenQuote({
               naturalNet: spreadQ.netDebitQuoted,
               midNet: spreadQ.netDebitMid,
-              minPremium: COND_MIN_PREMIUM,
+              minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
             })
           : null;
         if (!spreadBackfillOk || !spreadBackfillOk.ok) {
@@ -6119,7 +6120,7 @@ async function buildEmitTradeWithExecution(
         ? validateSpreadOpenQuote({
             naturalNet: netDebitQuoted,
             midNet: netDebitMid,
-            minPremium: COND_MIN_PREMIUM,
+            minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
           })
         : null;
     if (usedDebitSpread && (!spreadOpen || !spreadOpen.ok)) {
@@ -6418,6 +6419,11 @@ async function buildEmitTradeWithExecution(
           premium: parseFloat(String(execTrade.premium ?? trade.premium ?? 0)),
           // Notional/flow gates measure the underlying single-leg flow, not the spread net debit.
           notionalPremium: parseFloat(String(trade.premium ?? execTrade.premium ?? 0)),
+          // Debit spreads clear a lower net-debit floor than a single long leg.
+          premiumFloor:
+            String(execTrade.strategy ?? "").toUpperCase() === "DEBIT_SPREAD"
+              ? LIVE_SPREAD_MIN_NET_DEBIT
+              : COND_MIN_PREMIUM,
           filterHits: Number(execTrade.filterHits ?? trade.filterHits ?? 0),
           rankScore: ranked.score,
           minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
