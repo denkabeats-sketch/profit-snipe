@@ -3544,16 +3544,20 @@ async function updateRealPriceState(): Promise<void> {
     }
   }
 
-  // Update consecutive-tick breakout counters from real prices
+  // Update consecutive-tick breakout counters from real prices. Use whichever
+  // ORB bounds are currently available (locked or live-accumulating) so we do
+  // not stall signal confirmation waiting for a formal lock.
   for (const symbol of SYMBOLS) {
-    const orbH = lockedOrbHigh[symbol];
-    const orbL = lockedOrbLow[symbol];
+    const ob = getOrbBoundsForScanner(symbol);
     const p = prices[symbol];
-    if (!isOrbLockedSymbol(symbol) || !p) continue;
-    if (p > orbH) {
+    if (!p || !ob) continue;
+    const orbHigh = ob.high;
+    const orbLow = ob.low;
+    if (!Number.isFinite(orbHigh) || !Number.isFinite(orbLow) || orbHigh <= 0 || orbLow <= 0) continue;
+    if (p > orbHigh) {
       ticksAboveOrb[symbol] = (ticksAboveOrb[symbol] ?? 0) + 1;
       ticksBelowOrb[symbol] = 0;
-    } else if (p < orbL) {
+    } else if (p < orbLow) {
       ticksBelowOrb[symbol] = (ticksBelowOrb[symbol] ?? 0) + 1;
       ticksAboveOrb[symbol] = 0;
     } else {
@@ -6200,12 +6204,7 @@ async function buildEmitTradeWithExecution(
     const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(4) : "0.0000";
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
-    const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
-    if (!openBookRow) {
-      console.warn(
-        `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_DEBIT_SPREAD_ONLY=0 to allow single-leg fallback`,
-      );
-    } else if (skipBookPricing || skipBookStock) {
+    if (skipBookPricing || skipBookStock) {
       console.warn(
         `OPEN_BOOK_SKIP_BAD_MARK symbol=${trade.symbol} alertId=${inserted.id} bad_premium=${skipBookPricing} bad_stock=${skipBookStock} rawDebit=${String(rawEntryDebit)} stock=${String(realStockNow)}`,
       );
