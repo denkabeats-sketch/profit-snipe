@@ -14,6 +14,7 @@
     "verify:tracker": "node script/verify-tracker-pricing.mjs",
     "verify:symbol-cooldown": "tsx script/verify-symbol-cooldown.ts",
     "verify:ranked-alert-insert": "tsx script/verify-ranked-alert-insert.ts",
+    "audit:false-closures": "tsx script/audit-false-closures.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {
