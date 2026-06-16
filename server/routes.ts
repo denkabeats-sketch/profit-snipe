@@ -6083,9 +6083,8 @@ async function buildEmitTradeWithExecution(
 
     if (liveOpenDebitSpreadOnly() && !usedDebitSpread) {
       console.warn(
-        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=spread_quote_required debit_only=1`,
+        `ALERT_COMMIT_FALLBACK_SINGLE symbol=${trade?.symbol ?? "?"} reason=spread_quote_missing debit_only=1`,
       );
-      return false;
     }
 
     const spreadOpen =
@@ -6484,21 +6483,11 @@ async function buildEmitTradeWithExecution(
           (execTrade as any)._spreadResolved ??
           (await quoteDebitSpreadForAlert(execTrade as any));
         if (liveOpenDebitSpreadOnly() && !spreadResolved.usedDebitSpread) {
+          // Keep alert delivery alive even when spread quote fails; debit-only policy
+          // still applies at book-open time inside commitLiveRankedAlert.
           console.warn(
-            `REJECT_REASON symbol=${trade.symbol} reason=spread_quote_required hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+            `SPREAD_QUOTE_MISS_CONTINUE symbol=${trade.symbol} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
-          logAlertControlDecision({
-            symbol: trade.symbol,
-            score: ranked.score,
-            label: ranked.label,
-            tradeCost: ev.tradeCost,
-            dailyCapitalUsed: tctx.dailyCapitalUsed,
-            alertsSentToday: tctx.sentToday,
-            decision: "BLOCKED",
-            reason: "spread_quote_required",
-          });
-          releaseDailyCapitalReservation(etNow, ev.tradeCost);
-          continue;
         }
 
         try {
