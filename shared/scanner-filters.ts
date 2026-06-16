@@ -247,10 +247,7 @@ export function passesLiveQualityEmitGate(input: {
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };
   }
-  const mins = input.minsSinceOpenEt;
-  if (mins != null && Number.isFinite(mins) && mins > LIVE_MAX_MINS_SINCE_OPEN_ET) {
-    return { ok: false, reason: "session_too_late" };
-  }
+  // Session-time wall removed: alerts may emit at any time of the trading day.
 
   return passesLiveAntiHedgeGate(input);
 }
