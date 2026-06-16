@@ -1237,10 +1237,11 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
   if (!Number.isFinite(fill) || fill <= 0) return;
   const tradeType = String(meta?.tradeType ?? "").toUpperCase();
   const optionType = String(meta?.optionType ?? "").toUpperCase();
+  const optionTypeNorm: "CALL" | "PUT" = optionType.startsWith("P") ? "PUT" : "CALL";
   const side: "BUY" | "SELL" =
     tradeType === "SELL" ? "SELL"
     : tradeType === "BUY" ? "BUY"
-    : optionType === "PUT" ? "SELL"
+    : optionTypeNorm === "PUT" ? "SELL"
     : "BUY";
 
   const syntheticBid = fill * 0.97;

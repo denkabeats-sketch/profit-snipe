@@ -21,7 +21,9 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
   const stockPrice = toNum(trade.stockPrice);
   const openingHigh = toNum(trade.openingHigh);
   const openingLow = toNum(trade.openingLow);
-  const optionType = String(trade.optionType ?? "").toUpperCase();
+  const optionTypeRaw = String(trade.optionType ?? "").toUpperCase();
+  const isCall = optionTypeRaw.startsWith("C");
+  const isPut = optionTypeRaw.startsWith("P");
   const gamma = toNum(trade.gamma);
   const volume = toNum(trade.volume);
   const openInterest = toNum(trade.openInterest);
@@ -30,9 +32,9 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
   const hasOrbBounds = stockPrice > 0 && openingHigh > 0 && openingLow > 0;
   const orbBreakout =
     hasOrbBounds &&
-    (optionType === "CALL"
+    (isCall
       ? stockPrice + ORB_ROUNDING_EPS > openingHigh
-      : optionType === "PUT"
+      : isPut
         ? stockPrice - ORB_ROUNDING_EPS < openingLow
         : false);
 
