@@ -7174,7 +7174,9 @@ async function buildEmitTradeWithExecution(
     } finally {
       backtestMonitorRunning = false;
     }
-  }, 30_000);
+    // 5s reprice cadence for near-realtime PnL. The backtestMonitorRunning guard skips overlapping
+    // ticks if a cycle runs long, so this never stacks Schwab option-quote fetches.
+  }, 5_000);
 
   // EOD auto-close intentionally disabled:
   // positions remain OPEN until strategy exits or manual clear.

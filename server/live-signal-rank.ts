@@ -18,9 +18,14 @@ const { optionTrades, brokerPaperOrders } = schema;
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
 export const ALERT_SYSTEM_VERSION = "v3.30-86pct-emit-gate";
 
-/** One live alert per scanner tick — prevents burst duplicates on the same cycle. */
+/**
+ * Live alerts allowed per scanner tick. Raised from 1 so multiple distinct symbols that qualify
+ * on the same cycle can all open concurrent positions instead of waiting in line.
+ * Override with LIVE_MAX_EMITS_PER_TICK.
+ */
 export function maxEmitsPerScannerTick(_dailyCapitalUsedUsd: number): number {
-  return 1;
+  const raw = parseInt(process.env.LIVE_MAX_EMITS_PER_TICK ?? "5", 10);
+  return Math.max(1, Math.min(20, Number.isFinite(raw) ? raw : 5));
 }
 
 type Db = NodePgDatabase<typeof schema>;
@@ -201,11 +206,11 @@ const MAX_PER_DAY = 18;
 export const MAX_EMITS_PER_SCANNER_TICK = 1;
 
 /** Minimum gap between ranked alerts — faster fill toward $1.5k deploy target. */
-export function minMsBetweenRankedAlerts(dailyCapitalUsedUsd: number): number {
-  if (dailyCapitalUsedUsd < 1_000) return 60_000;
-  if (dailyCapitalUsedUsd < MIN_CAPITAL_TARGET_USD) return 90_000;
-  const raw = parseInt(process.env.LIVE_MIN_MS_BETWEEN_ALERTS ?? String(5 * 60_000), 10);
-  return Math.max(60_000, Math.min(15 * 60_000, Number.isFinite(raw) ? raw : 5 * 60_000));
+export function minMsBetweenRankedAlerts(_dailyCapitalUsedUsd: number): number {
+  // Spacing loosened so qualified setups can open in quick succession (more concurrent positions).
+  // Override with LIVE_MIN_MS_BETWEEN_ALERTS.
+  const raw = parseInt(process.env.LIVE_MIN_MS_BETWEEN_ALERTS ?? "5000", 10);
+  return Math.max(0, Math.min(15 * 60_000, Number.isFinite(raw) ? raw : 5000));
 }
 
 export function isRankedAlertSpacingBlocked(
