@@ -2186,8 +2186,12 @@ function extractQuoteTimeMsFromSchwabQuoteNode(node: any): number | null {
       (q as any).tradeTime,
     ];
     for (const c of candidates) {
-      const n = Number(c);
-      if (Number.isFinite(n) && n > best) best = n;
+      let n = Number(c);
+      if (!Number.isFinite(n) || n <= 0) continue;
+      // Normalize epoch seconds → ms so a seconds-valued timestamp never looks "ancient"
+      // (which would otherwise mark every quote stale and silently stop all exits).
+      if (n < 1e12) n *= 1000;
+      if (n > best) best = n;
     }
   }
   return best > 0 ? best : null;
@@ -6707,7 +6711,7 @@ async function buildEmitTradeWithExecution(
     stockEntryPrice?: string | null;
     shortStrikePrice?: string | null;
     strategy?: string | null;
-  }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean }> {
+  }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> {
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
     const expiry = pos.expirationDate as string;
@@ -6762,17 +6766,10 @@ async function buildEmitTradeWithExecution(
       const longLeg = batch.get(occLong) ?? null;
       const shortLeg = batch.get(occShort) ?? null;
       const midMark = debitSpreadMidNet(longLeg, shortLeg);
-      // Lagging/frozen option data must not drive closes: require both legs to carry a fresh broker timestamp.
+      // Freshness is reported separately (quoteFresh) so the UI keeps updating the live mark,
+      // while lagging/frozen quotes are still barred from driving CLOSE decisions in the monitor.
       const spreadQuotesFresh =
         isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) && isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
-      if (!spreadQuotesFresh) {
-        if (POSITION_UPDATE_TRACE) {
-          console.warn(
-            `POSITION_QUOTE_FROZEN_SPREAD symbol=${symbol} leg=${strike}/${shortK} longTs=${longLeg?.brokerQuoteTimeMs ?? "na"} shortTs=${shortLeg?.brokerQuoteTimeMs ?? "na"}`,
-          );
-        }
-        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
-      }
       if (midMark != null && Number.isFinite(midMark) && midMark > 0) {
         let midBasis =
           pos.id != null ? spreadPnlBasisMidByPositionId.get(Number(pos.id)) : undefined;
@@ -6788,34 +6785,30 @@ async function buildEmitTradeWithExecution(
         const fromLive = true;
         if (POSITION_UPDATE_TRACE) {
           console.warn(
-            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid mark=${Number(midMark).toFixed(4)} basis=${Number(midBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} entryNatural=${entryPremium.toFixed(4)}`,
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid mark=${Number(midMark).toFixed(4)} basis=${Number(midBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh} entryNatural=${entryPremium.toFixed(4)}`,
           );
         }
-        return { currentPremium: midMark, pnlPct: pnlSpreadPct, fromLive };
+        return { currentPremium: midMark, pnlPct: pnlSpreadPct, fromLive, quoteFresh: spreadQuotesFresh };
       }
       if (POSITION_UPDATE_TRACE) {
         console.warn(`POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortK}`);
       }
-      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
     }
 
     if (isSpreadBook) {
-      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
     }
 
     if (!strike || !expiry || isNaN(entryPremium) || !symbol) {
-      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
     }
 
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
     const qSingle = await fetchLiveOptionQuote(symbol, ticker);
-    // Lagging/frozen option data must not drive closes: reject a quote whose broker timestamp is stale.
-    if (qSingle != null && !isOptionQuoteFresh(qSingle.brokerQuoteTimeMs)) {
-      if (POSITION_UPDATE_TRACE) {
-        console.warn(`POSITION_QUOTE_FROZEN symbol=${symbol} ts=${qSingle.brokerQuoteTimeMs ?? "na"}`);
-      }
-      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
-    }
+    // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
+    // broker timestamp prevents the monitor from closing on lagging/frozen data.
+    const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
     const livePrice =
       qSingle != null ? legMid(qSingle.bid, qSingle.ask) : await fetchLiveOptionPrice(symbol, ticker);
     if (livePrice != null && livePrice > 0) {
@@ -6823,14 +6816,14 @@ async function buildEmitTradeWithExecution(
       const pnlPct = pnlLongPct;
       if (POSITION_UPDATE_TRACE) {
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} premium=${Number(livePrice).toFixed(4)} pnlPct=${pnlPct.toFixed(2)}`,
+          `POSITION_PRICE_UPDATE symbol=${symbol} premium=${Number(livePrice).toFixed(4)} pnlPct=${pnlPct.toFixed(2)} fresh=${singleQuoteFresh}`,
         );
       }
-      return { currentPremium: livePrice, pnlPct, fromLive: true };
+      return { currentPremium: livePrice, pnlPct, fromLive: true, quoteFresh: singleQuoteFresh };
     }
 
     if (POSITION_UPDATE_TRACE) console.warn(`POSITION_QUOTE_STALE symbol=${symbol}`);
-    return { currentPremium: entryPremium, pnlPct: 0, fromLive: false };
+    return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
   }
 
   // Sync version for callers that already have stock price (no model fallback)
@@ -6919,8 +6912,22 @@ async function buildEmitTradeWithExecution(
           });
           continue;
         }
-        const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync(pos as any);
+        const { currentPremium, pnlPct, fromLive, quoteFresh } = await repriceOptionPositionAsync(pos as any);
         if (!fromLive) {
+          continue;
+        }
+        // Realtime UI update always runs on a live mark. But lagging/frozen option data must not
+        // drive exits or pollute peak tracking — refresh the displayed price/PnL only, then skip.
+        if (!quoteFresh) {
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            pnlPct: pnlPct.toFixed(2),
+          });
+          if (POSITION_UPDATE_TRACE) {
+            console.warn(
+              `POSITION_DISPLAY_ONLY_STALE id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} (close gating skipped)`,
+            );
+          }
           continue;
         }
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
