@@ -2179,6 +2179,19 @@ function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask:
 }
 
 /**
+ * Schwab's own published mark for a quote node — this is the exact value the brokerage account uses
+ * for position valuation and unrealized P/L. Marking off this (instead of our own (bid+ask)/2 mid)
+ * keeps the backtest in lock-step with the live Schwab account. Returns null when Schwab omits it,
+ * in which case callers fall back to the NBBO mid.
+ */
+function extractMarkFromSchwabQuoteNode(node: any): number | null {
+  if (!node || typeof node !== "object") return null;
+  const q = node.quote ?? node.regular ?? node.extended ?? node;
+  const mark = toQuoteNum(q.mark ?? q.markPrice ?? q.mark_price);
+  return Number.isFinite(mark) && mark > 0 ? mark : null;
+}
+
+/**
  * Real exchange/broker update time for a Schwab quote node (epoch ms), or null when absent.
  * Used to detect lagging/frozen option data so the position monitor never closes a trade on a
  * stale quote (e.g., the prior session's values replayed during the first minutes of a new day
@@ -2214,7 +2227,7 @@ function extractQuoteTimeMsFromSchwabQuoteNode(node: any): number | null {
  */
 const OPTION_QUOTE_MAX_AGE_MS = Math.max(
   30_000,
-  parseInt(process.env.OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 180_000,
+  parseInt(process.env.OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 600_000,
 );
 
 /**
@@ -2229,7 +2242,7 @@ function isOptionQuoteFresh(brokerQuoteTimeMs: number | null | undefined, nowMs:
   return nowMs - brokerQuoteTimeMs <= OPTION_QUOTE_MAX_AGE_MS;
 }
 
-type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
+type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
 
 /** Batch Schwab option NBBO — single snapshot for all legs (module scope: backfill + live). */
 async function fetchSchwabOptionQuotesBatch(
@@ -2257,7 +2270,7 @@ async function fetchSchwabOptionQuotesBatch(
       const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
       if (bid == null && ask == null) continue;
       const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-      out.set(occ, { bid, ask, quotedAtMs, brokerQuoteTimeMs });
+      out.set(occ, { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry), quotedAtMs, brokerQuoteTimeMs });
     }
   }
   return out;
@@ -2661,6 +2674,17 @@ function resolveDisplayDebitSpreadLegs(
 function midFromOptionQuote(q: { bid: number | null; ask: number | null } | null): number | null {
   if (!q || q.bid == null || q.ask == null || q.bid <= 0 || q.ask <= 0) return null;
   return (q.bid + q.ask) / 2;
+}
+
+/**
+ * Per-leg value that matches the Schwab brokerage account: prefer Schwab's published `mark`
+ * (what the account uses for valuation/P&L) and fall back to the NBBO mid only when Schwab omits it.
+ * This is what eliminates the few-cent mismatch between the backtest and the live account.
+ */
+function legValueFromQuote(q: { bid: number | null; ask: number | null; mark?: number | null } | null): number | null {
+  if (!q) return null;
+  if (q.mark != null && Number.isFinite(q.mark) && q.mark > 0) return q.mark;
+  return midFromOptionQuote(q);
 }
 
 // Pick a real near-ATM strike for trade generation
@@ -5115,7 +5139,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return { bid: outBid, ask: outAsk };
   }
 
-  async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null } | null> {
+  async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null; mark: number | null } | null> {
     if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
     if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
     if (schwabTokensByUserId.size === 0 && schwabPaperTokensByUserId.size === 0) return null;
@@ -5150,7 +5174,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
         const { bid: outBid, ask: outAsk } = extractBidAskFromSchwabQuoteNode(entry);
         if (outBid == null && outAsk == null) continue;
-        return { bid: outBid, ask: outAsk };
+        return { bid: outBid, ask: outAsk, mark: extractMarkFromSchwabQuoteNode(entry) };
       } catch {
         continue;
       }
@@ -5158,7 +5182,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return null;
   }
 
-  type SchwabLegQuote = { bid: number | null; ask: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
+  type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
 
   /** Batch Schwab option NBBO — single API round-trip so all legs share the same snapshot. */
   async function fetchSchwabOptionQuotesBatch(
@@ -5211,7 +5235,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
             if (bid == null && ask == null) continue;
             const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-            out.set(occ, { bid, ask, quotedAtMs, brokerQuoteTimeMs });
+            out.set(occ, { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry), quotedAtMs, brokerQuoteTimeMs });
           }
           filled = true;
           break;
@@ -5221,7 +5245,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       if (!filled && chunk.length === 1) {
         const single = await fetchSchwabOptionQuoteAnyUser(chunk[0].occ);
-        if (single) out.set(chunk[0].occ, { ...single, quotedAtMs, brokerQuoteTimeMs: null });
+        if (single) out.set(chunk[0].occ, { ...single, mark: single.mark ?? null, quotedAtMs, brokerQuoteTimeMs: null });
       }
     }
     return out;
@@ -6617,7 +6641,7 @@ async function buildEmitTradeWithExecution(
   }
 
   // Fetch live option quote (bid/ask/last) from Schwab for a specific contract.
-  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; last: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null } | null> {
+  async function fetchLiveOptionQuote(underlying: string, optionContract: string): Promise<{ bid: number | null; ask: number | null; mark: number | null; last: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null } | null> {
     const batch = await fetchSchwabOptionQuotesBatch([optionContract]);
     const q = batch.get(optionContract);
     if (!q) return null;
@@ -6628,8 +6652,8 @@ async function buildEmitTradeWithExecution(
         bid != null && ask != null && bid > 0 && ask > 0
           ? (bid + ask) / 2
           : null;
-      if (bid === null && ask === null && last === null) return null;
-      return { bid, ask, last, quotedAtMs: q.quotedAtMs, brokerQuoteTimeMs: q.brokerQuoteTimeMs };
+      if (bid === null && ask === null && last === null && q.mark == null) return null;
+      return { bid, ask, mark: q.mark, last, quotedAtMs: q.quotedAtMs, brokerQuoteTimeMs: q.brokerQuoteTimeMs };
     } catch {
       return null;
     }
@@ -6802,12 +6826,12 @@ async function buildEmitTradeWithExecution(
       const longLeg = batch.get(occLong) ?? null;
       const shortLeg = batch.get(occShort) ?? null;
 
-      // Real per-leg mids from live NBBO. When one leg momentarily lacks a quote (thin OTM leg at the
-      // open), reuse that leg's last real mid so the spread keeps re-marking off real data instead of
-      // freezing. Nothing here is modeled — every value is a real Schwab quote, just possibly the
-      // most recent one for a leg that blinked out this tick.
-      const liveLongMid = midFromOptionQuote(longLeg);
-      const liveShortMid = midFromOptionQuote(shortLeg);
+      // Real per-leg values matching the Schwab account (mark, else NBBO mid). When one leg momentarily
+      // lacks a quote (thin OTM leg at the open), reuse that leg's last real value so the spread keeps
+      // re-marking off real data instead of freezing. Nothing here is modeled — every value is a real
+      // Schwab quote, just possibly the most recent one for a leg that blinked out this tick.
+      const liveLongMid = legValueFromQuote(longLeg);
+      const liveShortMid = legValueFromQuote(shortLeg);
       const cachedLegs = pos.id != null ? spreadLegMidByPositionId.get(Number(pos.id)) : undefined;
       const longMid = liveLongMid != null && liveLongMid > 0 ? liveLongMid : (cachedLegs?.longMid ?? null);
       const shortMid = liveShortMid != null && liveShortMid > 0 ? liveShortMid : (cachedLegs?.shortMid ?? null);
@@ -6861,7 +6885,9 @@ async function buildEmitTradeWithExecution(
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
     const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
     const livePrice =
-      qSingle != null ? legMid(qSingle.bid, qSingle.ask) : await fetchLiveOptionPrice(symbol, ticker);
+      qSingle != null
+        ? legValueFromQuote(qSingle)
+        : await fetchLiveOptionPrice(symbol, ticker);
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
