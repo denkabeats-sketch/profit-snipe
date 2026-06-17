@@ -172,20 +172,17 @@ export function validateSpreadLiveNaturalNet(input: {
   return { ok: true, naturalNet: natural, longAsk, shortBid };
 }
 
-/** True when persisted entry should be resynced to live natural net (all spreads). */
-export function spreadEntryNeedsRepair(
+/** True when position entry drifts from the alert's booked spreadNetDebit (never vs live market). */
+export function spreadEntryDiffersFromBookedFill(
   entryStored: number,
-  naturalNet: number,
+  bookedFill: number,
   spreadWidth: number,
-  minPremium: number,
-  maxDriftPct = 0.2,
+  maxDriftPct = 0.05,
 ): boolean {
+  if (!Number.isFinite(bookedFill) || bookedFill <= 0) return false;
   if (!Number.isFinite(entryStored) || entryStored <= 0) return true;
   if (spreadWidth > 0 && entryStored > spreadWidth + 0.05) return true;
-  if (!Number.isFinite(naturalNet) || naturalNet <= 0) return false;
-  if (entryStored < minPremium && naturalNet >= minPremium) return true;
-  if (Math.abs(entryStored - naturalNet) / naturalNet > maxDriftPct) return true;
-  return false;
+  return Math.abs(entryStored - bookedFill) / bookedFill > maxDriftPct;
 }
 
 /** Debit spread: max risk = net debit × 100; max profit = (width − debit) × 100. */
