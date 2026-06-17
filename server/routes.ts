@@ -2664,7 +2664,7 @@ function resolveDisplayDebitSpreadLegs(
   optionType: "CALL" | "PUT",
 ): { longStrike: number; shortStrike: number; expiry: string } {
   const isBullish = optionType === "CALL";
-  const debitExpiry = getExpiryNearDays(symbol, 14);
+  const debitExpiry = getExpiryNearDays(symbol, 21);
   const shortStrike = isBullish
     ? getStrikeAbove(symbol, longStrike, debitExpiry)
     : getStrikeBelow(symbol, longStrike, debitExpiry);
@@ -3642,8 +3642,9 @@ async function updateRealPriceState(): Promise<void> {
 // Quality thresholds — compromise between strict backtest settings and the
 // more active behavior you liked this morning.
 const MIN_DELTA        = 0.40;
-const MIN_DTE          = 3;
-const MAX_DTE          = 7;
+/** Wider DTE window (7–28) so spread net debits can clear the $1.00 floor on real verticals. */
+const MIN_DTE          = 7;
+const MAX_DTE          = 28;
 const MAX_IV           = 0.60;
 const MIN_PREMIUM      = COND_MIN_PREMIUM;
 const MIN_PREMIUM_RELAXED = COND_MIN_PREMIUM;
@@ -4053,7 +4054,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Schwab chain)`);
     }
 
-    // Contract selection guardrails (signal logic unchanged): 3-7 DTE, no 0DTE, budget-friendly premium.
+    // Contract selection guardrails (signal logic unchanged): 7–28 DTE, no 0DTE, $1+ premium/spread floor.
     const basicOk = (c: OptionChainContract) =>
       c.premium >= dynamicMinPremium && c.premium <= MAX_PREMIUM &&
       contractDte(c) >= MIN_DTE && contractDte(c) <= MAX_DTE &&
@@ -6449,7 +6450,6 @@ async function buildEmitTradeWithExecution(
           premium: parseFloat(String(execTrade.premium ?? trade.premium ?? 0)),
           // Notional/flow gates measure the underlying single-leg flow, not the spread net debit.
           notionalPremium: parseFloat(String(trade.premium ?? execTrade.premium ?? 0)),
-          // Debit spreads clear a lower net-debit floor than a single long leg.
           premiumFloor:
             String(execTrade.strategy ?? "").toUpperCase() === "DEBIT_SPREAD"
               ? LIVE_SPREAD_MIN_NET_DEBIT
@@ -8803,14 +8803,14 @@ async function buildEmitTradeWithExecution(
 
       const { date: creditExpiry, dte: creditDTE } = getNextExpiry(symbol);
 
-      const tradeExpiry = expiry ?? getExpiryNearDays(symbol, 14);
+      const tradeExpiry = expiry ?? getExpiryNearDays(symbol, 21);
       const tradeDTE = Math.max(1, Math.round(
         (new Date(tradeExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));
 
       const shortFromAlert = Number(shortStrikeParam);
       const hasAlertShort = Number.isFinite(shortFromAlert) && shortFromAlert > 0;
-      const debitExpiry = expiry ?? getExpiryNearDays(symbol, 14);
+      const debitExpiry = expiry ?? getExpiryNearDays(symbol, 21);
       const debitDTE = Math.max(1, Math.round(
         (new Date(debitExpiry + "T12:00:00").getTime() - Date.now()) / 86400000
       ));

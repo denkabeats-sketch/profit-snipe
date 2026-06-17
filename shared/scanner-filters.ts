@@ -4,11 +4,10 @@
 export const COND_MIN_PREMIUM = 1.0;
 
 /**
- * Minimum net debit for a debit spread to open/emit. Lower than COND_MIN_PREMIUM because a
- * defined-risk vertical legitimately costs less than a single long leg (e.g. a $0.50 spread is
- * not a penny lottery ticket). Used for spread-open validation and the spread premium floor.
+ * Minimum natural net debit for a debit spread to open/emit — same as COND_MIN_PREMIUM ($1.00).
+ * Sub-$1 spreads are excluded (too thin for live book quality).
  */
-export const LIVE_SPREAD_MIN_NET_DEBIT = 0.5;
+export const LIVE_SPREAD_MIN_NET_DEBIT = 1.0;
 
 export const COND_GAMMA_MIN = 0.02;
 /** V/OI: volume must exceed OI (not just a ratio), with minimum liquidity. */
