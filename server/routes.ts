@@ -6969,10 +6969,8 @@ async function buildEmitTradeWithExecution(
       const MIN_TP_PCT_SINGLE = minTakeProfitExitPct(exitCfg);
       const SPREAD_PRE_TRAIL_RAW = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
       const SPREAD_TRAIL_ARM_RAW = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
-      const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
-      const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
-      const SPREAD_STOP_HOLD_RAW = Number(process.env.POSITION_SPREAD_STOP_MIN_HOLD_MS ?? "120000");
-      const spreadStopMinHoldMs = Number.isFinite(SPREAD_STOP_HOLD_RAW) ? Math.max(0, SPREAD_STOP_HOLD_RAW) : 120_000;
+        const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
+        const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
@@ -7000,19 +6998,13 @@ async function buildEmitTradeWithExecution(
         if (!fromLive) {
           continue;
         }
-        // Realtime UI update always runs on a live mark. But lagging/frozen option data must not
-        // drive exits or pollute peak tracking — refresh the displayed price/PnL only, then skip.
-        if (!quoteFresh) {
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            pnlPct: pnlPct.toFixed(2),
-          });
-          if (POSITION_UPDATE_TRACE) {
-            console.warn(
-              `POSITION_DISPLAY_ONLY_STALE id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} (close gating skipped)`,
-            );
-          }
-          continue;
+        // LIVE TRADING SYSTEM: risk management must act on the live mark in real time. We never
+        // suppress exits based on quote age — a hard stop (−50%) and the trailing stop MUST always
+        // fire on the freshest real Schwab mark. quoteFresh is retained for diagnostics only.
+        if (POSITION_UPDATE_TRACE && !quoteFresh) {
+          console.warn(
+            `POSITION_QUOTE_AGED id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} (still enforcing stops on live mark)`,
+          );
         }
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
@@ -7033,21 +7025,9 @@ async function buildEmitTradeWithExecution(
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
 
-        const entryMs = pos.entryTime ? new Date(pos.entryTime as Date).getTime() : 0;
-        const spreadStopOnHold =
-          isDebitSpreadOpen &&
-          Number.isFinite(entryMs) &&
-          entryMs > 0 &&
-          Date.now() - entryMs < spreadStopMinHoldMs;
-
-        if (pnlPct <= STOP_LOSS_PCT + EPS && spreadStopOnHold) {
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(4),
-            pnlPct: pnlPct.toFixed(2),
-          });
-          continue;
-        }
-
+        // Hard stop is enforced immediately on the live mark — no min-hold grace. A trade must never
+        // ride past the configured stop (−50% default). The booked P&L is still clamped to the stop
+        // below so a single transient mark cannot record worse than the intended risk.
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
