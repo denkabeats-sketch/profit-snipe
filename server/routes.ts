@@ -6006,13 +6006,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   /** alertId → spreadNetDebit from option_trades (hot-path cache; avoids DB on every 1s tick). */
   const alertSpreadBasisByAlertId = new Map<number, number>();
   /**
-   * Last real per-leg mid for spread marks. When one leg momentarily lacks NBBO, reuse cached mid
-   * so the spread keeps re-marking at TOS MARK (long mid − short mid).
+   * Last real per-leg bid/ask for natural spread marks. When one leg momentarily lacks NBBO, reuse
+   * cached bid/ask so the spread keeps re-marking (long bid − short ask).
    */
-  const spreadLegMidByPositionId = new Map<number, { longMid: number | null; shortMid: number | null }>();
+  const spreadLegMidByPositionId = new Map<number, { longBid: number | null; shortAsk: number | null }>();
   /** Throttle for the always-on missing-leg warning (position id → last warn epoch ms). */
   const spreadLegGapWarnMsByPositionId = new Map<number, number>();
-  /** Last good spread mid mark per position — keeps UI moving when Schwab rate-limits between ticks. */
+  /** Last good natural spread mark per position — keeps UI moving when Schwab rate-limits between ticks. */
   const spreadLastGoodMarkByPositionId = new Map<number, { mark: number; pnlPct: number }>();
   const peakPnlByPosId: Record<number, number> = {};
 
@@ -7083,43 +7083,52 @@ async function buildEmitTradeWithExecution(
         }
       }
 
-      // Spread MARK = mid−mid net — matches TOS/Schwab position display (not long leg alone).
-      const liveLongMid = legMid(longLeg?.bid ?? null, longLeg?.ask ?? null);
-      const liveShortMid = legMid(shortLeg?.bid ?? null, shortLeg?.ask ?? null);
+      // Bid/ask natural spread mark: long bid − short ask (not mid−mid).
+      const liveLongBid = longLeg?.bid != null && longLeg.bid > 0 ? longLeg.bid : null;
+      const liveShortAsk = shortLeg?.ask != null && shortLeg.ask > 0 ? shortLeg.ask : null;
       const cachedLegs = pos.id != null ? spreadLegMidByPositionId.get(Number(pos.id)) : undefined;
-      const longMid = liveLongMid != null && liveLongMid > 0 ? liveLongMid : (cachedLegs?.longMid ?? null);
-      const shortMid = liveShortMid != null && liveShortMid > 0 ? liveShortMid : (cachedLegs?.shortMid ?? null);
-      if (pos.id != null && (liveLongMid != null || liveShortMid != null)) {
-        spreadLegMidByPositionId.set(Number(pos.id), { longMid, shortMid });
+      const longBid = liveLongBid ?? cachedLegs?.longBid ?? null;
+      const shortAsk = liveShortAsk ?? cachedLegs?.shortAsk ?? null;
+      if (pos.id != null && (liveLongBid != null || liveShortAsk != null)) {
+        spreadLegMidByPositionId.set(Number(pos.id), { longBid, shortAsk });
       }
-      const midMark =
-        debitSpreadMidNet(longLeg, shortLeg) ??
-        (longMid != null && shortMid != null && longMid > shortMid ? longMid - shortMid : null);
+
+      const longForMark =
+        longBid != null
+          ? { bid: longBid, ask: longLeg?.ask != null && longLeg.ask > 0 ? longLeg.ask : longBid }
+          : null;
+      const shortForMark =
+        shortAsk != null
+          ? { bid: shortLeg?.bid != null && shortLeg.bid > 0 ? shortLeg.bid : shortAsk, ask: shortAsk }
+          : null;
+      const naturalMark =
+        debitSpreadNaturalMark(longForMark, shortForMark) ??
+        (longBid != null && shortAsk != null ? Math.max(0.01, longBid - shortAsk) : null);
 
       const spreadWidth = spreadWidthUsd(strike, shortK);
       const shortLegUnderquoted =
-        midMark != null &&
-        longMid != null &&
-        shortMid != null &&
-        longMid > 0.5 &&
-        shortMid < longMid * 0.2;
-      const markExceedsWidth = midMark != null && spreadWidth > 0 && midMark > spreadWidth + 0.05;
-      const midMarkOk =
-        midMark != null &&
-        Number.isFinite(midMark) &&
-        midMark > 0 &&
+        naturalMark != null &&
+        longBid != null &&
+        shortAsk != null &&
+        longBid > 0.5 &&
+        shortAsk < longBid * 0.2;
+      const markExceedsWidth = naturalMark != null && spreadWidth > 0 && naturalMark > spreadWidth + 0.05;
+      const naturalMarkOk =
+        naturalMark != null &&
+        Number.isFinite(naturalMark) &&
+        naturalMark > 0 &&
         !shortLegUnderquoted &&
         !markExceedsWidth;
 
       const spreadQuotesFresh =
-        liveLongMid != null &&
-        liveShortMid != null &&
+        liveLongBid != null &&
+        liveShortAsk != null &&
         isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) &&
         isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
 
       if (shortLegUnderquoted || markExceedsWidth) {
         console.warn(
-          `SPREAD_MID_SUSPECT id=${pos.id ?? "?"} symbol=${symbol} longMid=${longMid} shortMid=${shortMid} net=${midMark?.toFixed(4) ?? "?"} width=${spreadWidth.toFixed(2)}`,
+          `SPREAD_NATURAL_SUSPECT id=${pos.id ?? "?"} symbol=${symbol} longBid=${longBid} shortAsk=${shortAsk} net=${naturalMark?.toFixed(4) ?? "?"} width=${spreadWidth.toFixed(2)}`,
         );
       }
 
@@ -7137,30 +7146,30 @@ async function buildEmitTradeWithExecution(
         }
         if (POSITION_UPDATE_TRACE) {
           console.warn(
-            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid ` +
-              `long=${strike}[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mid=${longMid?.toFixed(4) ?? "-"}] ` +
-              `short=${shortK}[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mid=${shortMid?.toFixed(4) ?? "-"}] ` +
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_natural ` +
+              `long=${strike}[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"}] ` +
+              `short=${shortK}[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"}] ` +
               `net=${Number(mark).toFixed(4)} entry=${Number(entryBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${fresh}`,
           );
         }
         return { currentPremium: mark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: fresh };
       };
 
-      if (midMarkOk) {
-        return publishSpreadMark(midMark, spreadQuotesFresh);
+      if (naturalMarkOk) {
+        return publishSpreadMark(naturalMark, spreadQuotesFresh);
       }
 
       if (
         !shortLegUnderquoted &&
         !markExceedsWidth &&
-        midMark != null &&
-        Number.isFinite(midMark) &&
-        midMark > 0 &&
-        longMid != null &&
-        shortMid != null &&
-        longMid > shortMid
+        naturalMark != null &&
+        Number.isFinite(naturalMark) &&
+        naturalMark > 0 &&
+        longBid != null &&
+        shortAsk != null &&
+        longBid > shortAsk
       ) {
-        return publishSpreadMark(midMark, false);
+        return publishSpreadMark(naturalMark, false);
       }
 
       const lastGood = pos.id != null ? spreadLastGoodMarkByPositionId.get(Number(pos.id)) : undefined;
