@@ -6322,8 +6322,6 @@ async function buildEmitTradeWithExecution(
     const skipBookPricing = !Number.isFinite(entryPremiumNumber) || entryPremiumNumber <= 0;
     const skipBookStock = !Number.isFinite(realStockNow) || !(realStockNow > 0);
     const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(4) : "0.0000";
-    const openMarkPremium =
-      bookMidNet != null && bookMidNet > 0 ? bookMidNet.toFixed(4) : entryPremium;
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
@@ -6388,7 +6386,7 @@ async function buildEmitTradeWithExecution(
         optionType: trade.optionType,
         stockEntryPrice: String(realStockNow),
         entryPrice: entryPremium,
-        currentPrice: openMarkPremium,
+        currentPrice: entryPremium,
         exitPrice: null,
         exitTime: null,
         exitReason: null,
@@ -6398,19 +6396,9 @@ async function buildEmitTradeWithExecution(
       });
       if (usedDebitSpread && spreadCommitShortK != null && bp?.id != null) {
         liveDebitSpreadShortKByPositionId.set(Number(bp.id), spreadCommitShortK);
-        const basisMark =
-          bookMidNet != null && bookMidNet > 0
-            ? bookMidNet
-            : bookSpreadOpen != null
-              ? bookSpreadOpen.midNet
-              : spreadOpen?.ok
-                ? spreadOpen.midNet
-                : netDebitMid != null && netDebitMid > 0
-                  ? netDebitMid
-                  : entryPremiumNumber;
-        if (Number.isFinite(basisMark) && basisMark > 0) {
-          spreadPnlBasisMidByPositionId.set(Number(bp.id), basisMark);
-          alertSpreadBasisByAlertId.set(Number(inserted.id), basisMark);
+        if (Number.isFinite(entryPremiumNumber) && entryPremiumNumber > 0) {
+          spreadPnlBasisMidByPositionId.set(Number(bp.id), entryPremiumNumber);
+          alertSpreadBasisByAlertId.set(Number(inserted.id), entryPremiumNumber);
         }
       }
       console.log(
@@ -6864,8 +6852,8 @@ async function buildEmitTradeWithExecution(
         if (markBasis == null || !(markBasis > 0) || naturalEntry == null || !(naturalEntry > 0)) {
           continue;
         }
-        spreadPnlBasisMidByPositionId.set(pid, markBasis);
-        alertSpreadBasisByAlertId.set(alertId, markBasis);
+        spreadPnlBasisMidByPositionId.set(pid, naturalEntry);
+        alertSpreadBasisByAlertId.set(alertId, naturalEntry);
 
         const looksLikeLongLegOnly =
           width > 0 && Number.isFinite(entryStored) && entryStored > width + 0.05;
@@ -6880,7 +6868,7 @@ async function buildEmitTradeWithExecution(
           .update(backtestPositions)
           .set({
             entryPrice: naturalEntry.toFixed(4),
-            currentPrice: markBasis.toFixed(4),
+            currentPrice: naturalEntry.toFixed(4),
             pnlPct: "0.00",
           })
           .where(eq(backtestPositions.id, pid));
@@ -6900,35 +6888,23 @@ async function buildEmitTradeWithExecution(
       alertId?: number | null;
       entryPrice?: string | null;
     },
-    strike: number,
-    shortK: number,
-    longLeg: { bid: number | null; ask: number | null } | null,
-    shortLeg: { bid: number | null; ask: number | null } | null,
+    _strike: number,
+    _shortK: number,
+    _longLeg: { bid: number | null; ask: number | null } | null,
+    _shortLeg: { bid: number | null; ask: number | null } | null,
   ): Promise<number> {
+    const entryStored = parseFloat(String(pos.entryPrice ?? ""));
+    if (Number.isFinite(entryStored) && entryStored > 0) {
+      const pid = pos.id != null ? Number(pos.id) : NaN;
+      if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, entryStored);
+      return entryStored;
+    }
     const pid = pos.id != null ? Number(pos.id) : NaN;
     if (Number.isFinite(pid)) {
       const mem = spreadPnlBasisMidByPositionId.get(pid);
       if (mem != null && mem > 0) return mem;
     }
-
-    const alertId = Number(pos.alertId ?? 0);
-    if (Number.isFinite(alertId) && alertId > 0) {
-      const cachedAlertBasis = alertSpreadBasisByAlertId.get(alertId);
-      if (cachedAlertBasis != null && cachedAlertBasis > 0) {
-        if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, cachedAlertBasis);
-        return cachedAlertBasis;
-      }
-    }
-
-    // P&L tracks TOS spread MARK (mid−mid); entryPrice stays natural fill debit.
-    const liveMidBasis = debitSpreadMidNet(longLeg, shortLeg);
-    if (liveMidBasis != null && liveMidBasis > 0) {
-      if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, liveMidBasis);
-      return liveMidBasis;
-    }
-
-    const entryStored = parseFloat(String(pos.entryPrice ?? ""));
-    return Number.isFinite(entryStored) && entryStored > 0 ? entryStored : 0.01;
+    return 0.01;
   }
 
   function resolveShortStrikeSync(pos: {
@@ -7151,8 +7127,11 @@ async function buildEmitTradeWithExecution(
         mark: number,
         fresh: boolean,
       ): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> => {
-        const naturalBasis = await resolveSpreadNaturalEntryBasis(pos, strike, shortK, longLeg, shortLeg);
-        const pnlSpreadPct = ((mark - naturalBasis) / naturalBasis) * 100;
+        const entryBasis =
+          Number.isFinite(entryPremium) && entryPremium > 0
+            ? entryPremium
+            : await resolveSpreadNaturalEntryBasis(pos, strike, shortK, longLeg, shortLeg);
+        const pnlSpreadPct = ((mark - entryBasis) / entryBasis) * 100;
         if (pos.id != null) {
           spreadLastGoodMarkByPositionId.set(Number(pos.id), { mark, pnlPct: pnlSpreadPct });
         }
@@ -7161,7 +7140,7 @@ async function buildEmitTradeWithExecution(
             `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid ` +
               `long=${strike}[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mid=${longMid?.toFixed(4) ?? "-"}] ` +
               `short=${shortK}[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mid=${shortMid?.toFixed(4) ?? "-"}] ` +
-              `net=${Number(mark).toFixed(4)} basis=${Number(naturalBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${fresh}`,
+              `net=${Number(mark).toFixed(4)} entry=${Number(entryBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${fresh}`,
           );
         }
         return { currentPremium: mark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: fresh };
