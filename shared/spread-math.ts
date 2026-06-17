@@ -130,61 +130,6 @@ export function validateSpreadOpenQuote(input: {
   return { ok: true, naturalNet: natural, midNet: mid };
 }
 
-export type SpreadLiveNaturalNetValidation =
-  | { ok: true; naturalNet: number; longAsk: number; shortBid: number }
-  | { ok: false; reason: string };
-
-/**
- * Gate live spread marks for every OPEN debit spread — rejects mid−mid, natural mark,
- * long-leg-only quotes, and missing short-leg credit.
- */
-export function validateSpreadLiveNaturalNet(input: {
-  naturalNet: number | null;
-  longAsk: number | null;
-  shortBid: number | null;
-  spreadWidth: number;
-  longLegOnlyEpsilon?: number;
-  minShortBidVsLongAsk?: number;
-  widthSlack?: number;
-}): SpreadLiveNaturalNetValidation {
-  const widthSlack = input.widthSlack ?? 0.05;
-  const longOnlyEps = input.longLegOnlyEpsilon ?? 0.92;
-  const minShortRatio = input.minShortBidVsLongAsk ?? 0.2;
-
-  const natural = input.naturalNet != null ? Number(input.naturalNet) : NaN;
-  const longAsk = input.longAsk != null ? Number(input.longAsk) : NaN;
-  const shortBid = input.shortBid != null ? Number(input.shortBid) : NaN;
-  const width = Math.max(0, Number(input.spreadWidth));
-
-  if (!Number.isFinite(longAsk) || longAsk <= 0) return { ok: false, reason: "long_ask_missing" };
-  if (!Number.isFinite(shortBid) || shortBid <= 0) return { ok: false, reason: "short_bid_missing" };
-  if (!Number.isFinite(natural) || natural <= 0) return { ok: false, reason: "natural_missing" };
-  if (longAsk <= shortBid) return { ok: false, reason: "inverted_legs" };
-  if (longAsk > 0.5 && shortBid < longAsk * minShortRatio) {
-    return { ok: false, reason: "short_underquoted" };
-  }
-  if (width > 0 && natural > width + widthSlack) {
-    return { ok: false, reason: "exceeds_width" };
-  }
-  if (natural >= longAsk * longOnlyEps) {
-    return { ok: false, reason: "long_leg_only" };
-  }
-  return { ok: true, naturalNet: natural, longAsk, shortBid };
-}
-
-/** True when position entry drifts from the alert's booked spreadNetDebit (never vs live market). */
-export function spreadEntryDiffersFromBookedFill(
-  entryStored: number,
-  bookedFill: number,
-  spreadWidth: number,
-  maxDriftPct = 0.05,
-): boolean {
-  if (!Number.isFinite(bookedFill) || bookedFill <= 0) return false;
-  if (!Number.isFinite(entryStored) || entryStored <= 0) return true;
-  if (spreadWidth > 0 && entryStored > spreadWidth + 0.05) return true;
-  return Math.abs(entryStored - bookedFill) / bookedFill > maxDriftPct;
-}
-
 /** Debit spread: max risk = net debit × 100; max profit = (width − debit) × 100. */
 export function debitSpreadMetrics(spreadWidth: number, netDebitMid: number) {
   const width = Math.max(0, spreadWidth);

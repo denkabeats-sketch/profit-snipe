@@ -35,8 +35,6 @@ import {
   debitSpreadNaturalMark,
   debitSpreadMidNet,
   validateSpreadOpenQuote,
-  validateSpreadLiveNaturalNet,
-  spreadEntryDiffersFromBookedFill,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
 import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
@@ -2231,11 +2229,6 @@ const OPTION_QUOTE_MAX_AGE_MS = Math.max(
   30_000,
   parseInt(process.env.OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 600_000,
 );
-/** Tighter freshness for position book fills — must have broker timestamp. */
-const BOOK_OPTION_QUOTE_MAX_AGE_MS = Math.min(
-  OPTION_QUOTE_MAX_AGE_MS,
-  Math.max(5_000, parseInt(process.env.BOOK_OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 15_000),
-);
 
 /**
  * Fresh when the broker quote timestamp is within OPTION_QUOTE_MAX_AGE_MS of now.
@@ -2247,22 +2240,6 @@ function isOptionQuoteFresh(brokerQuoteTimeMs: number | null | undefined, nowMs:
     return true;
   }
   return nowMs - brokerQuoteTimeMs <= OPTION_QUOTE_MAX_AGE_MS;
-}
-
-/** Book fills: prefer broker timestamp; fall back to our batch fetch time (quotedAtMs). */
-function isOptionQuoteFreshForBook(
-  leg: { brokerQuoteTimeMs: number | null; quotedAtMs: number } | null | undefined,
-  nowMs: number = Date.now(),
-): boolean {
-  if (!leg) return false;
-  const ts =
-    leg.brokerQuoteTimeMs != null &&
-    Number.isFinite(leg.brokerQuoteTimeMs) &&
-    leg.brokerQuoteTimeMs > 0
-      ? leg.brokerQuoteTimeMs
-      : leg.quotedAtMs;
-  if (!Number.isFinite(ts) || ts <= 0) return false;
-  return nowMs - ts <= BOOK_OPTION_QUOTE_MAX_AGE_MS;
 }
 
 type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
@@ -2404,36 +2381,6 @@ async function quoteDebitSpreadForAlert(trade: {
   }
 
   return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
-}
-
-/** Live Schwab re-quote for the exact spread legs at position book time (not alert-time). */
-async function freshQuoteDebitSpreadAtBook(input: {
-  symbol: string;
-  longStrike: number;
-  shortStrike: number;
-  expiry: string;
-  optionType: "CALL" | "PUT";
-}): Promise<{
-  naturalNet: number | null;
-  naturalMark: number | null;
-  midNet: number | null;
-  longLeg: SchwabLegQuote | null;
-  shortLeg: SchwabLegQuote | null;
-} | null> {
-  const { symbol, longStrike, shortStrike, expiry, optionType } = input;
-  if (!symbol || !Number.isFinite(longStrike) || !Number.isFinite(shortStrike) || !expiry) return null;
-  const occLong = buildOccTicker(symbol, longStrike, expiry, optionType);
-  const occShort = buildOccTicker(symbol, shortStrike, expiry, optionType);
-  const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
-  const longLeg = batch.get(occLong) ?? null;
-  const shortLeg = batch.get(occShort) ?? null;
-  return {
-    naturalNet: debitSpreadNaturalNet(longLeg, shortLeg),
-    naturalMark: debitSpreadNaturalMark(longLeg, shortLeg),
-    midNet: debitSpreadMidNet(longLeg, shortLeg),
-    longLeg,
-    shortLeg,
-  };
 }
 
 function extractGammaFromSchwabQuoteNode(node: any): number | null {
@@ -6033,12 +5980,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   /** alertId → spreadNetDebit from option_trades (hot-path cache; avoids DB on every 1s tick). */
   const alertSpreadBasisByAlertId = new Map<number, number>();
   /**
-   * Cached long ask / short bid for natural net debit when one leg blinks offline.
+   * Last real per-leg bid/ask for natural spread marks. When one leg momentarily lacks NBBO, reuse
+   * the last real long bid or short ask so the spread keeps re-marking (long bid − short ask).
    */
-  const spreadLegMidByPositionId = new Map<number, { longAsk: number | null; shortBid: number | null }>();
+  const spreadLegMidByPositionId = new Map<number, { longBid: number | null; shortAsk: number | null }>();
   /** Throttle for the always-on missing-leg warning (position id → last warn epoch ms). */
   const spreadLegGapWarnMsByPositionId = new Map<number, number>();
-  /** Last good natural net debit per position — keeps UI moving when Schwab rate-limits between ticks. */
+  /** Last good natural spread mark per position — keeps UI moving when Schwab rate-limits between ticks. */
   const spreadLastGoodMarkByPositionId = new Map<number, { mark: number; pnlPct: number }>();
   const peakPnlByPosId: Record<number, number> = {};
 
@@ -6077,9 +6025,11 @@ async function buildEmitTradeWithExecution(
         : 0;
   const contractQty = computeAlertContractQty(perContractUsd, dailyCapitalUsed);
   const displayPrem =
-    spread.usedDebitSpread && spread.netDebitQuoted != null
-      ? spread.netDebitQuoted
-      : scannerPrem;
+    spread.usedDebitSpread && spread.netDebitMid != null
+      ? spread.netDebitMid
+      : spread.usedDebitSpread && spread.netDebitQuoted != null
+        ? spread.netDebitQuoted
+        : scannerPrem;
 
   return {
     ...trade,
@@ -6289,95 +6239,14 @@ async function buildEmitTradeWithExecution(
 
     const scannerPremium = parseFloat(String(trade.premium ?? "0"));
 
-    let bookSpreadOpen: { ok: true; naturalNet: number; midNet: number } | null = null;
-    let bookMidNet: number | null = null;
-    if (usedDebitSpread && spreadCommitShortK != null && spreadCommitExpiry) {
-      const fresh = await freshQuoteDebitSpreadAtBook({
-        symbol: trade.symbol,
-        longStrike: strikeNum,
-        shortStrike: spreadCommitShortK,
-        expiry: spreadCommitExpiry,
-        optionType,
-      });
-      const spreadWidth = spreadWidthUsd(strikeNum, spreadCommitShortK);
-      const longAsk =
-        fresh?.longLeg?.ask != null && fresh.longLeg.ask > 0 ? fresh.longLeg.ask : null;
-      const shortBid =
-        fresh?.shortLeg?.bid != null && fresh.shortLeg.bid > 0 ? fresh.shortLeg.bid : null;
-      const liveFillOk =
-        fresh?.naturalNet != null
-          ? validateSpreadLiveNaturalNet({
-              naturalNet: fresh.naturalNet,
-              longAsk,
-              shortBid,
-              spreadWidth,
-            })
-          : null;
-      const quotesFreshForBook =
-        fresh?.longLeg != null &&
-        fresh?.shortLeg != null &&
-        isOptionQuoteFreshForBook(fresh.longLeg) &&
-        isOptionQuoteFreshForBook(fresh.shortLeg);
-      const validated =
-        liveFillOk?.ok &&
-        quotesFreshForBook &&
-        fresh?.midNet != null
-          ? validateSpreadOpenQuote({
-              naturalNet: liveFillOk.naturalNet,
-              midNet: fresh.midNet,
-              minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
-            })
-          : null;
-      if (validated?.ok) {
-        bookSpreadOpen = validated;
-        bookMidNet = validated.midNet;
-        try {
-          await db
-            .update(optionTrades)
-            .set({
-              spreadNetDebit: validated.naturalNet.toFixed(4),
-              premium: validated.naturalNet.toFixed(4),
-            })
-            .where(eq(optionTrades.id, inserted.id));
-        } catch { /* best-effort align alert with book fill */ }
-        console.warn(
-          `OPEN_BOOK_FILL symbol=${trade.symbol} alertId=${inserted.id} fill=${validated.naturalNet.toFixed(4)} mark_mid=${bookMidNet.toFixed(4)} long=${strikeNum} short=${spreadCommitShortK} longAsk=${longAsk?.toFixed(4) ?? "?"} shortBid=${shortBid?.toFixed(4) ?? "?"}`,
-        );
-      } else if (spreadOpen?.ok) {
-        // Fresh re-quote failed — book at the same alert-time spread quote that passed emit validation.
-        bookSpreadOpen = spreadOpen;
-        bookMidNet = spreadOpen.midNet;
-        try {
-          await db
-            .update(optionTrades)
-            .set({
-              spreadNetDebit: spreadOpen.naturalNet.toFixed(4),
-              premium: spreadOpen.naturalNet.toFixed(4),
-            })
-            .where(eq(optionTrades.id, inserted.id));
-        } catch { /* best-effort */ }
-        console.warn(
-          `OPEN_BOOK_FILL_ALERT_QUOTE symbol=${trade.symbol} alertId=${inserted.id} fill=${spreadOpen.naturalNet.toFixed(4)} reason=${!quotesFreshForBook ? "book_quote_stale" : liveFillOk && !liveFillOk.ok ? liveFillOk.reason : validated && !validated.ok ? validated.reason : "fresh_quote_missing"}`,
-        );
-      } else {
-        console.warn(
-          `OPEN_BOOK_SKIP_STALE_SPREAD symbol=${trade.symbol} alertId=${inserted.id} reason=${!quotesFreshForBook ? "book_quote_stale" : liveFillOk && !liveFillOk.ok ? liveFillOk.reason : validated && !validated.ok ? validated.reason : "fresh_quote_missing"} alert_net=${netDebitQuoted ?? "?"} fresh_natural=${fresh?.naturalNet ?? "?"} fresh_mid=${fresh?.midNet ?? "?"} longAsk=${longAsk ?? "?"} shortBid=${shortBid ?? "?"}`,
-        );
-      }
-    }
-
     const rawEntryDebit =
-      bookSpreadOpen != null
-        ? bookSpreadOpen.naturalNet
-        : usedDebitSpread
-          ? NaN
-          : spreadOpen?.ok
-            ? spreadOpen.naturalNet
-            : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
-              ? netDebitQuoted
-              : Number.isFinite(scannerPremium) && scannerPremium > 0
-                ? scannerPremium
-                : NaN;
+      spreadOpen?.ok
+        ? spreadOpen.naturalNet
+        : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
+          ? netDebitQuoted
+          : Number.isFinite(scannerPremium) && scannerPremium > 0
+            ? scannerPremium
+            : NaN;
 
     const entryPremiumNumber = Number.isFinite(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : NaN;
     const skipBookPricing = !Number.isFinite(entryPremiumNumber) || entryPremiumNumber <= 0;
@@ -6457,10 +6326,15 @@ async function buildEmitTradeWithExecution(
       });
       if (usedDebitSpread && spreadCommitShortK != null && bp?.id != null) {
         liveDebitSpreadShortKByPositionId.set(Number(bp.id), spreadCommitShortK);
-        if (Number.isFinite(entryPremiumNumber) && entryPremiumNumber > 0) {
-          spreadPnlBasisMidByPositionId.set(Number(bp.id), entryPremiumNumber);
-          alertSpreadBasisByAlertId.set(Number(inserted.id), entryPremiumNumber);
-          spreadLastGoodMarkByPositionId.delete(Number(bp.id));
+        const basisNatural =
+          spreadOpen?.ok
+            ? spreadOpen.naturalNet
+            : netDebitQuoted != null && netDebitQuoted > 0
+              ? netDebitQuoted
+              : entryPremiumNumber;
+        if (Number.isFinite(basisNatural) && basisNatural > 0) {
+          spreadPnlBasisMidByPositionId.set(Number(bp.id), basisNatural);
+          alertSpreadBasisByAlertId.set(Number(inserted.id), basisNatural);
         }
       }
       console.log(
@@ -6844,16 +6718,20 @@ async function buildEmitTradeWithExecution(
     }
   }
 
-  /** Fills `short_strike_price` for OPEN debit spreads using live chain (same resolver as runtime). */
+  /** Fills `short_strike_price` for older OPEN debit spreads using live chain (same resolver as runtime). */
   async function backfillMissingSpreadShortStrikesFromChain(): Promise<void> {
     try {
       const rows = await db
         .select()
         .from(backtestPositions)
-        .where(eq(backtestPositions.status, "OPEN"));
+        .where(
+          and(
+            eq(backtestPositions.status, "OPEN"),
+            eq(backtestPositions.strategy, "DEBIT_SPREAD"),
+            isNull(backtestPositions.shortStrikePrice),
+          ),
+        );
       for (const p of rows) {
-        if (!isSpreadPosition(p)) continue;
-        if (resolveShortStrikeSync(p) != null) continue;
         const pid = Number(p.id);
         if (!Number.isFinite(pid)) continue;
         const sk = await resolveDebitSpreadShortKForOpenPosition({
@@ -6879,71 +6757,57 @@ async function buildEmitTradeWithExecution(
     }
   }
 
-  /** Correct OPEN spread rows whose entry drifted from the alert's booked spreadNetDebit (never live market). */
+  /** Correct OPEN spread rows that were booked at single-leg premium instead of natural net debit. */
   async function repairSpreadEntryPricesFromAlerts(): Promise<void> {
     try {
       const rows = await db
         .select()
         .from(backtestPositions)
-        .where(eq(backtestPositions.status, "OPEN"));
+        .where(and(eq(backtestPositions.status, "OPEN"), eq(backtestPositions.strategy, "DEBIT_SPREAD")));
       for (const p of rows) {
-        if (!isSpreadPosition(p)) continue;
-        await repairOneSpreadEntryIfNeeded(p);
+        const pid = Number(p.id);
+        const alertId = Number(p.alertId);
+        if (!Number.isFinite(pid) || !Number.isFinite(alertId)) continue;
+        const longK = parseFloat(String(p.strikePrice ?? ""));
+        const shortK = parseFloat(String(p.shortStrikePrice ?? ""));
+        const width = spreadWidthUsd(longK, shortK);
+        const entryStored = parseFloat(String(p.entryPrice ?? ""));
+        const [alertRow] = await db
+          .select({ spreadNetDebit: optionTrades.spreadNetDebit })
+          .from(optionTrades)
+          .where(eq(optionTrades.id, alertId))
+          .limit(1);
+        const naturalEntry = parseFloat(String(alertRow?.spreadNetDebit ?? ""));
+        if (!Number.isFinite(naturalEntry) || naturalEntry <= 0) continue;
+        const looksLikeLongLegOnly =
+          width > 0 && Number.isFinite(entryStored) && entryStored > width + 0.05;
+        const farFromNatural =
+          Number.isFinite(entryStored) &&
+          entryStored > 0 &&
+          Math.abs(entryStored - naturalEntry) / naturalEntry > 0.2;
+        if (!looksLikeLongLegOnly && !farFromNatural) {
+          spreadPnlBasisMidByPositionId.set(pid, naturalEntry);
+          alertSpreadBasisByAlertId.set(alertId, naturalEntry);
+          continue;
+        }
+        await db
+          .update(backtestPositions)
+          .set({
+            entryPrice: naturalEntry.toFixed(4),
+            currentPrice: naturalEntry.toFixed(4),
+            pnlPct: "0.00",
+          })
+          .where(eq(backtestPositions.id, pid));
+        spreadPnlBasisMidByPositionId.set(pid, naturalEntry);
+        alertSpreadBasisByAlertId.set(alertId, naturalEntry);
+        spreadLegMidByPositionId.delete(pid);
+        console.warn(
+          `REPAIR_SPREAD_ENTRY id=${pid} symbol=${p.symbol} old=${entryStored.toFixed(4)} natural=${naturalEntry.toFixed(4)} width=${width.toFixed(2)}`,
+        );
       }
     } catch (e) {
       console.warn(`repairSpreadEntryPricesFromAlerts: ${(e as Error).message}`);
     }
-  }
-
-  async function repairOneSpreadEntryIfNeeded(p: {
-    id?: number;
-    alertId?: number | null;
-    symbol?: string | null;
-    strikePrice?: string | null;
-    shortStrikePrice?: string | null;
-    entryPrice?: string | null;
-  }): Promise<string | null> {
-    const pid = Number(p.id);
-    const alertId = Number(p.alertId);
-    if (!Number.isFinite(pid) || !Number.isFinite(alertId)) return null;
-
-    const alertRows = await db
-      .select({
-        spreadNetDebit: optionTrades.spreadNetDebit,
-        premium: optionTrades.premium,
-      })
-      .from(optionTrades)
-      .where(eq(optionTrades.id, alertId))
-      .limit(1);
-    const bookedFill = parseFloat(
-      String(alertRows[0]?.spreadNetDebit ?? alertRows[0]?.premium ?? ""),
-    );
-    if (!Number.isFinite(bookedFill) || bookedFill <= 0) return null;
-
-    const entryStored = parseFloat(String(p.entryPrice ?? ""));
-    const longK = parseFloat(String(p.strikePrice ?? ""));
-    const shortK = resolveShortStrikeSync(p);
-    const width = shortK != null ? spreadWidthUsd(longK, shortK) : 0;
-    if (!spreadEntryDiffersFromBookedFill(entryStored, bookedFill, width)) return null;
-
-    const entryStr = bookedFill.toFixed(4);
-    await db
-      .update(backtestPositions)
-      .set({
-        entryPrice: entryStr,
-        currentPrice: entryStr,
-        pnlPct: "0.00",
-      })
-      .where(eq(backtestPositions.id, pid));
-
-    spreadPnlBasisMidByPositionId.set(pid, bookedFill);
-    alertSpreadBasisByAlertId.set(alertId, bookedFill);
-    spreadLegMidByPositionId.delete(pid);
-    spreadLastGoodMarkByPositionId.delete(pid);
-    console.warn(
-      `REPAIR_SPREAD_ENTRY id=${pid} symbol=${p.symbol} old=${Number.isFinite(entryStored) ? entryStored.toFixed(4) : "?"} booked=${entryStr} (from alert spreadNetDebit, not live)`,
-    );
-    return entryStr;
   }
 
   async function resolveSpreadNaturalEntryBasis(
@@ -6952,23 +6816,53 @@ async function buildEmitTradeWithExecution(
       alertId?: number | null;
       entryPrice?: string | null;
     },
-    _strike: number,
-    _shortK: number,
-    _longLeg: { bid: number | null; ask: number | null } | null,
-    _shortLeg: { bid: number | null; ask: number | null } | null,
+    strike: number,
+    shortK: number,
+    longLeg: { bid: number | null; ask: number | null } | null,
+    shortLeg: { bid: number | null; ask: number | null } | null,
   ): Promise<number> {
-    const entryStored = parseFloat(String(pos.entryPrice ?? ""));
-    if (Number.isFinite(entryStored) && entryStored > 0) {
-      const pid = pos.id != null ? Number(pos.id) : NaN;
-      if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, entryStored);
-      return entryStored;
-    }
     const pid = pos.id != null ? Number(pos.id) : NaN;
     if (Number.isFinite(pid)) {
       const mem = spreadPnlBasisMidByPositionId.get(pid);
       if (mem != null && mem > 0) return mem;
     }
-    return 0.01;
+    const width = spreadWidthUsd(strike, shortK);
+    const entryStored = parseFloat(String(pos.entryPrice ?? ""));
+
+    const alertId = Number(pos.alertId ?? 0);
+    if (Number.isFinite(alertId) && alertId > 0) {
+      const cachedAlertBasis = alertSpreadBasisByAlertId.get(alertId);
+      if (cachedAlertBasis != null && cachedAlertBasis > 0) {
+        if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, cachedAlertBasis);
+        return cachedAlertBasis;
+      }
+      try {
+        const [row] = await db
+          .select({ spreadNetDebit: optionTrades.spreadNetDebit })
+          .from(optionTrades)
+          .where(eq(optionTrades.id, alertId))
+          .limit(1);
+        const nd = parseFloat(String(row?.spreadNetDebit ?? ""));
+        if (Number.isFinite(nd) && nd > 0) {
+          alertSpreadBasisByAlertId.set(alertId, nd);
+          if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, nd);
+          return nd;
+        }
+      } catch { /* best-effort */ }
+    }
+
+    if (Number.isFinite(entryStored) && entryStored > 0 && width > 0 && entryStored <= width + 0.02) {
+      if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, entryStored);
+      return entryStored;
+    }
+
+    const liveNaturalEntry = debitSpreadNaturalNet(longLeg, shortLeg);
+    if (liveNaturalEntry != null && liveNaturalEntry > 0) {
+      if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, liveNaturalEntry);
+      return liveNaturalEntry;
+    }
+
+    return Number.isFinite(entryStored) && entryStored > 0 ? entryStored : 0.01;
   }
 
   function resolveShortStrikeSync(pos: {
@@ -7147,93 +7041,102 @@ async function buildEmitTradeWithExecution(
         }
       }
 
-      // Live current = natural net debit (long ask − short bid), same unit as booked entry — never mid−mid.
-      const liveLongAsk = longLeg?.ask != null && longLeg.ask > 0 ? longLeg.ask : null;
-      const liveShortBid = shortLeg?.bid != null && shortLeg.bid > 0 ? shortLeg.bid : null;
+      // Bid/ask natural spread mark: long bid − short ask (Schwab/TOS vertical mark — not mid, not long leg alone).
+      const liveLongBid = longLeg?.bid != null && longLeg.bid > 0 ? longLeg.bid : null;
+      const liveShortAsk = shortLeg?.ask != null && shortLeg.ask > 0 ? shortLeg.ask : null;
       const cachedLegs = pos.id != null ? spreadLegMidByPositionId.get(Number(pos.id)) : undefined;
-      if (pos.id != null && liveLongAsk != null && liveShortBid != null) {
-        spreadLegMidByPositionId.set(Number(pos.id), { longAsk: liveLongAsk, shortBid: liveShortBid });
+      const longBid = liveLongBid ?? cachedLegs?.longBid ?? null;
+      const shortAsk = liveShortAsk ?? cachedLegs?.shortAsk ?? null;
+      if (pos.id != null && (liveLongBid != null || liveShortAsk != null)) {
+        spreadLegMidByPositionId.set(Number(pos.id), { longBid, shortAsk });
       }
-      const longAsk = liveLongAsk ?? cachedLegs?.longAsk ?? null;
-      const shortBid = liveShortBid ?? cachedLegs?.shortBid ?? null;
 
-      const longForNet =
-        longAsk != null
-          ? { bid: longLeg?.bid != null && longLeg.bid > 0 ? longLeg.bid : longAsk, ask: longAsk }
-          : longLeg;
-      const shortForNet =
-        shortBid != null
-          ? { bid: shortBid, ask: shortLeg?.ask != null && shortLeg.ask > 0 ? shortLeg.ask : shortBid }
-          : shortLeg;
-      const naturalNet =
-        debitSpreadNaturalNet(longForNet, shortForNet) ??
-        (longAsk != null && shortBid != null && longAsk > shortBid ? longAsk - shortBid : null);
+      const longForMark =
+        longBid != null
+          ? { bid: longBid, ask: longLeg?.ask != null && longLeg.ask > 0 ? longLeg.ask : longBid }
+          : null;
+      const shortForMark =
+        shortAsk != null
+          ? { bid: shortLeg?.bid != null && shortLeg.bid > 0 ? shortLeg.bid : shortAsk, ask: shortAsk }
+          : null;
+      const naturalMark =
+        debitSpreadNaturalMark(longForMark, shortForMark) ??
+        (longBid != null && shortAsk != null ? Math.max(0.01, longBid - shortAsk) : null);
 
       const spreadWidth = spreadWidthUsd(strike, shortK);
-      const liveValidated = validateSpreadLiveNaturalNet({
-        naturalNet,
-        longAsk,
-        shortBid,
-        spreadWidth,
-      });
-      const bothLegsQuoted = longLeg != null && shortLeg != null;
-
-      if (!liveValidated.ok) {
-        console.warn(
-          `SPREAD_NATURAL_REJECT id=${pos.id ?? "?"} symbol=${symbol} reason=${liveValidated.reason} longAsk=${longAsk} shortBid=${shortBid} net=${naturalNet?.toFixed(4) ?? "?"} width=${spreadWidth.toFixed(2)}`,
-        );
-      }
+      const shortLegUnderquoted =
+        naturalMark != null &&
+        longBid != null &&
+        shortAsk != null &&
+        longBid > 0.5 &&
+        shortAsk < longBid * 0.2;
+      const markExceedsWidth = naturalMark != null && spreadWidth > 0 && naturalMark > spreadWidth + 0.05;
+      const naturalMarkOk =
+        naturalMark != null &&
+        Number.isFinite(naturalMark) &&
+        naturalMark > 0 &&
+        !shortLegUnderquoted &&
+        !markExceedsWidth;
 
       const spreadQuotesFresh =
-        liveLongAsk != null &&
-        liveShortBid != null &&
+        liveLongBid != null &&
+        liveShortAsk != null &&
         isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) &&
         isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
+
+      if (shortLegUnderquoted || markExceedsWidth) {
+        console.warn(
+          `SPREAD_NATURAL_SUSPECT id=${pos.id ?? "?"} symbol=${symbol} longBid=${longBid} shortAsk=${shortAsk} net=${naturalMark?.toFixed(4) ?? "?"} width=${spreadWidth.toFixed(2)}`,
+        );
+      }
 
       const publishSpreadMark = async (
         mark: number,
         fresh: boolean,
       ): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> => {
-        const entryBasis =
-          Number.isFinite(entryPremium) && entryPremium > 0
-            ? entryPremium
-            : await resolveSpreadNaturalEntryBasis(pos, strike, shortK, longLeg, shortLeg);
-        const pnlSpreadPct = ((mark - entryBasis) / entryBasis) * 100;
+        const naturalBasis = await resolveSpreadNaturalEntryBasis(pos, strike, shortK, longLeg, shortLeg);
+        const pnlSpreadPct = ((mark - naturalBasis) / naturalBasis) * 100;
         if (pos.id != null) {
           spreadLastGoodMarkByPositionId.set(Number(pos.id), { mark, pnlPct: pnlSpreadPct });
         }
         if (POSITION_UPDATE_TRACE) {
           console.warn(
-            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_natural_net ` +
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_natural ` +
               `long=${strike}[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"}] ` +
               `short=${shortK}[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"}] ` +
-              `net=${Number(mark).toFixed(4)} entry=${Number(entryBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${fresh}`,
+              `net=${Number(mark).toFixed(4)} basis=${Number(naturalBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${fresh}`,
           );
         }
         return { currentPremium: mark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: fresh };
       };
 
-      if (bothLegsQuoted && liveValidated.ok) {
-        return publishSpreadMark(liveValidated.naturalNet, spreadQuotesFresh);
+      if (naturalMarkOk) {
+        return publishSpreadMark(naturalMark, spreadQuotesFresh);
+      }
+
+      // One leg blinked (rate limit / thin NBBO): keep publishing off cached real bid/ask.
+      // Never publish suspect long-leg-only marks — hold last good instead.
+      if (
+        !shortLegUnderquoted &&
+        !markExceedsWidth &&
+        naturalMark != null &&
+        Number.isFinite(naturalMark) &&
+        naturalMark > 0 &&
+        longBid != null &&
+        shortAsk != null &&
+        longBid > shortAsk
+      ) {
+        return publishSpreadMark(naturalMark, false);
       }
 
       const lastGood = pos.id != null ? spreadLastGoodMarkByPositionId.get(Number(pos.id)) : undefined;
-      if (lastGood && longAsk != null && shortBid != null) {
-        const lastStillOk = validateSpreadLiveNaturalNet({
-          naturalNet: lastGood.mark,
-          longAsk,
-          shortBid,
-          spreadWidth,
-        });
-        if (lastStillOk.ok) {
-          return {
-            currentPremium: lastGood.mark,
-            pnlPct: lastGood.pnlPct,
-            fromLive: true,
-            quoteFresh: false,
-          };
-        }
-        spreadLastGoodMarkByPositionId.delete(Number(pos.id));
+      if (lastGood) {
+        return {
+          currentPremium: lastGood.mark,
+          pnlPct: lastGood.pnlPct,
+          fromLive: true,
+          quoteFresh: false,
+        };
       }
 
       if (POSITION_UPDATE_TRACE) {
