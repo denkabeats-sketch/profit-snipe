@@ -5966,11 +5966,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   const liveDebitSpreadShortKByPositionId = new Map<number, number>();
   /** Mid−mid net at entry (or first live tick) — P&L % denominator for debit spreads. */
   const spreadPnlBasisMidByPositionId = new Map<number, number>();
+  /**
+   * Last real per-leg mid for an open spread. Lets a position keep re-marking off real data when
+   * one leg momentarily has no live NBBO (thin OTM legs at the open): use the live mid where present
+   * and the last real mid for the leg that is briefly missing. Never modeled — only real quotes.
+   */
+  const spreadLegMidByPositionId = new Map<number, { longMid: number | null; shortMid: number | null }>();
   const peakPnlByPosId: Record<number, number> = {};
 
   function clearPostResetEntryMemory(): void {
     liveDebitSpreadShortKByPositionId.clear();
     spreadPnlBasisMidByPositionId.clear();
+    spreadLegMidByPositionId.clear();
     lastEmitAtByCooldownKey.clear();
     lastEmitBarEndByCooldownKey.clear();
     liveEmitInFlight.clear();
@@ -6674,6 +6681,14 @@ async function buildEmitTradeWithExecution(
       if (!Number.isFinite(entry) || entry <= 0) return null;
       if (Math.abs(net - entry) / entry > 0.45) return null;
       liveDebitSpreadShortKByPositionId.set(pos.id, shortK);
+      // Persist so future ticks (and after the daily memory clear) read the short leg straight from
+      // the DB instead of re-deriving it from thin early-session quotes.
+      try {
+        await db
+          .update(backtestPositions)
+          .set({ shortStrikePrice: shortK.toFixed(2) })
+          .where(eq(backtestPositions.id, pos.id));
+      } catch { /* best-effort persist */ }
       return shortK;
     } catch {
       return null;
@@ -6786,10 +6801,25 @@ async function buildEmitTradeWithExecution(
       const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
       const longLeg = batch.get(occLong) ?? null;
       const shortLeg = batch.get(occShort) ?? null;
-      const midMark = debitSpreadMidNet(longLeg, shortLeg);
-      // Freshness is reported separately (quoteFresh) so the UI keeps updating the live mark,
-      // while lagging/frozen quotes are still barred from driving CLOSE decisions in the monitor.
+
+      // Real per-leg mids from live NBBO. When one leg momentarily lacks a quote (thin OTM leg at the
+      // open), reuse that leg's last real mid so the spread keeps re-marking off real data instead of
+      // freezing. Nothing here is modeled — every value is a real Schwab quote, just possibly the
+      // most recent one for a leg that blinked out this tick.
+      const liveLongMid = midFromOptionQuote(longLeg);
+      const liveShortMid = midFromOptionQuote(shortLeg);
+      const cachedLegs = pos.id != null ? spreadLegMidByPositionId.get(Number(pos.id)) : undefined;
+      const longMid = liveLongMid != null && liveLongMid > 0 ? liveLongMid : (cachedLegs?.longMid ?? null);
+      const shortMid = liveShortMid != null && liveShortMid > 0 ? liveShortMid : (cachedLegs?.shortMid ?? null);
+      if (pos.id != null && ((liveLongMid != null && liveLongMid > 0) || (liveShortMid != null && liveShortMid > 0))) {
+        spreadLegMidByPositionId.set(Number(pos.id), { longMid, shortMid });
+      }
+      const midMark = longMid != null && shortMid != null && longMid > shortMid ? longMid - shortMid : null;
+      // Freshness requires BOTH legs to be live AND within the staleness window — only then may the
+      // monitor act on a CLOSE. Display re-marking is allowed on the (real) blended mid regardless.
       const spreadQuotesFresh =
+        liveLongMid != null && liveLongMid > 0 &&
+        liveShortMid != null && liveShortMid > 0 &&
         isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) && isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
       if (midMark != null && Number.isFinite(midMark) && midMark > 0) {
         let midBasis =
@@ -6867,6 +6897,10 @@ async function buildEmitTradeWithExecution(
     return { currentPremium: entryPremium, pnlPct: 0 };
   }
 
+  // One-time startup backfill: ensure every open spread has its short leg persisted so the monitor
+  // can re-mark off real quotes immediately instead of re-deriving the short strike from the chain.
+  void backfillMissingSpreadShortStrikesFromChain();
+
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (!isMarketOpen()) return;
@@ -6888,6 +6922,9 @@ async function buildEmitTradeWithExecution(
       const openIdSet = new Set<number>(open.map((p) => Number(p.id)));
       for (const k of Object.keys(peakPnlByPosId)) {
         if (!openIdSet.has(Number(k))) delete peakPnlByPosId[Number(k)];
+      }
+      for (const k of [...spreadLegMidByPositionId.keys()]) {
+        if (!openIdSet.has(Number(k))) spreadLegMidByPositionId.delete(k);
       }
 
       if (POSITION_UPDATE_TRACE) console.warn("POSITION_MONITOR_TICK");
