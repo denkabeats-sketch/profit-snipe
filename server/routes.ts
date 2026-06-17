@@ -7239,9 +7239,10 @@ async function buildEmitTradeWithExecution(
     } finally {
       backtestMonitorRunning = false;
     }
-    // 5s reprice cadence for near-realtime PnL. The backtestMonitorRunning guard skips overlapping
-    // ticks if a cycle runs long, so this never stacks Schwab option-quote fetches.
-  }, 5_000);
+    // 1s reprice cadence for real-time PnL. The backtestMonitorRunning guard skips overlapping
+    // ticks if a cycle runs long, so this never stacks Schwab option-quote fetches. This monitor is
+    // the single live-quote engine; the display endpoints serve these fresh DB marks (no extra fetch).
+  }, 1_000);
 
   // EOD auto-close intentionally disabled:
   // positions remain OPEN until strategy exits or manual clear.
@@ -7290,23 +7291,13 @@ async function buildEmitTradeWithExecution(
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
-      // Reprice open rows for display when isMarketOpen() (includes FORCE_MARKET_OPEN); otherwise use DB marks.
+      // Serve the marks the 1s position monitor already wrote to the DB (single live-quote engine).
+      // Re-pricing here on every poll would multiply Schwab option-quote fetches and hit rate limits;
+      // the DB rows are at most ~1s old while the market is open.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const allowLiveOptionMarkForDisplay = isMarketOpen();
-      tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
-      const enriched = await mapPool(positions, 4, async (p) => {
-        if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
-        if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
-          if (!allowLiveOptionMarkForDisplay) return p;
-          try {
-            const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
-            return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
-          } catch {
-            return p;
-          }
-        }
-        return p;
-      });
+      const enriched = positions.map((p: any) =>
+        p.status === "CLOSED" ? normalizeClosedPositionDisplayPnl(p) : p,
+      );
       res.json(enriched);
     } catch (err) {
       res.status(500).json({ message: "Failed to fetch backtest positions" });
@@ -7346,23 +7337,12 @@ async function buildEmitTradeWithExecution(
 
       // Keep positions OPEN after market close; no forced EOD finalization.
 
-      // Same display repricing rule as /api/backtest/today (isMarketOpen aligns with monitor + FORCE_MARKET_OPEN).
+      // Serve the marks the 1s position monitor already wrote to the DB (single live-quote engine);
+      // avoids multiplying Schwab fetches per poll. Rows are at most ~1s old while the market is open.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const allowLiveOptionMarkForDisplay = isMarketOpen();
-      tracePnlDisplaySession(allowLiveOptionMarkForDisplay);
-      const enriched = await mapPool(positions, 4, async (p) => {
-        if (p.status === "CLOSED") return normalizeClosedPositionDisplayPnl(p);
-        if (p.status === "OPEN" && p.strikePrice && p.expirationDate) {
-          if (!allowLiveOptionMarkForDisplay) return p;
-          try {
-            const { currentPremium, pnlPct } = await repriceOptionPositionAsync(p);
-            return { ...p, currentPrice: currentPremium.toFixed(2), pnlPct: pnlPct.toFixed(2) };
-          } catch {
-            return p;
-          }
-        }
-        return p;
-      });
+      const enriched = positions.map((p: any) =>
+        p.status === "CLOSED" ? normalizeClosedPositionDisplayPnl(p) : p,
+      );
 
       res.json(summarizeTodayBacktest(enriched as any[]));
     } catch (_err) {

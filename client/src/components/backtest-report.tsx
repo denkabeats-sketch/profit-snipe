@@ -229,9 +229,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       }
       return data;
     },
-    // Relaxed 3s -> 8s (2026-05-01). Backtest report is informational, not
-    // a tick chart; 8s keeps it feeling live without thrashing the DB.
-    refetchInterval: open && tab === "live" ? 6_000 : false,
+    // 1s real-time refresh: the server monitor writes fresh marks every 1s, so this only reads the DB.
+    refetchInterval: open && tab === "live" ? 1_000 : false,
     enabled: open,
   });
 
@@ -241,7 +240,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", `/api/backtest/today-summary?scope=all`);
       return res.json();
     },
-    refetchInterval: open && tab === "live" ? 6_000 : false,
+    refetchInterval: open && tab === "live" ? 1_000 : false,
     enabled: open && tab === "live",
   });
 
