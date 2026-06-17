@@ -2249,15 +2249,20 @@ function isOptionQuoteFresh(brokerQuoteTimeMs: number | null | undefined, nowMs:
   return nowMs - brokerQuoteTimeMs <= OPTION_QUOTE_MAX_AGE_MS;
 }
 
-/** Book fills require a broker timestamp within BOOK_OPTION_QUOTE_MAX_AGE_MS — no phantom/stale entries. */
+/** Book fills: prefer broker timestamp; fall back to our batch fetch time (quotedAtMs). */
 function isOptionQuoteFreshForBook(
-  brokerQuoteTimeMs: number | null | undefined,
+  leg: { brokerQuoteTimeMs: number | null; quotedAtMs: number } | null | undefined,
   nowMs: number = Date.now(),
 ): boolean {
-  if (brokerQuoteTimeMs == null || !Number.isFinite(brokerQuoteTimeMs) || brokerQuoteTimeMs <= 0) {
-    return false;
-  }
-  return nowMs - brokerQuoteTimeMs <= BOOK_OPTION_QUOTE_MAX_AGE_MS;
+  if (!leg) return false;
+  const ts =
+    leg.brokerQuoteTimeMs != null &&
+    Number.isFinite(leg.brokerQuoteTimeMs) &&
+    leg.brokerQuoteTimeMs > 0
+      ? leg.brokerQuoteTimeMs
+      : leg.quotedAtMs;
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  return nowMs - ts <= BOOK_OPTION_QUOTE_MAX_AGE_MS;
 }
 
 type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
@@ -2375,21 +2380,12 @@ async function quoteDebitSpreadForAlert(trade: {
       const shortLegQ = quoteMap.get(occShort) ?? null;
       const nd = debitSpreadNaturalNet(longLegQ, shortLegQ);
       const mid = debitSpreadMidNet(longLegQ, shortLegQ);
-      const width = spreadWidthUsd(strikeNum, shortK);
-      const longAsk = longLegQ?.ask != null && longLegQ.ask > 0 ? longLegQ.ask : null;
-      const shortBid = shortLegQ?.bid != null && shortLegQ.bid > 0 ? shortLegQ.bid : null;
-      const liveOk = validateSpreadLiveNaturalNet({
-        naturalNet: nd,
-        longAsk,
-        shortBid,
-        spreadWidth: width,
-      });
       const openOk = validateSpreadOpenQuote({
         naturalNet: nd,
         midNet: mid,
         minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
       });
-      if (openOk.ok && liveOk.ok) {
+      if (openOk.ok) {
         netDebitQuoted = openOk.naturalNet;
         netDebitMid = openOk.midNet;
         usedDebitSpread = true;
@@ -6320,8 +6316,8 @@ async function buildEmitTradeWithExecution(
       const quotesFreshForBook =
         fresh?.longLeg != null &&
         fresh?.shortLeg != null &&
-        isOptionQuoteFreshForBook(fresh.longLeg.brokerQuoteTimeMs) &&
-        isOptionQuoteFreshForBook(fresh.shortLeg.brokerQuoteTimeMs);
+        isOptionQuoteFreshForBook(fresh.longLeg) &&
+        isOptionQuoteFreshForBook(fresh.shortLeg);
       const validated =
         liveFillOk?.ok &&
         quotesFreshForBook &&
@@ -6346,6 +6342,22 @@ async function buildEmitTradeWithExecution(
         } catch { /* best-effort align alert with book fill */ }
         console.warn(
           `OPEN_BOOK_FILL symbol=${trade.symbol} alertId=${inserted.id} fill=${validated.naturalNet.toFixed(4)} mark_mid=${bookMidNet.toFixed(4)} long=${strikeNum} short=${spreadCommitShortK} longAsk=${longAsk?.toFixed(4) ?? "?"} shortBid=${shortBid?.toFixed(4) ?? "?"}`,
+        );
+      } else if (spreadOpen?.ok) {
+        // Fresh re-quote failed — book at the same alert-time spread quote that passed emit validation.
+        bookSpreadOpen = spreadOpen;
+        bookMidNet = spreadOpen.midNet;
+        try {
+          await db
+            .update(optionTrades)
+            .set({
+              spreadNetDebit: spreadOpen.naturalNet.toFixed(4),
+              premium: spreadOpen.naturalNet.toFixed(4),
+            })
+            .where(eq(optionTrades.id, inserted.id));
+        } catch { /* best-effort */ }
+        console.warn(
+          `OPEN_BOOK_FILL_ALERT_QUOTE symbol=${trade.symbol} alertId=${inserted.id} fill=${spreadOpen.naturalNet.toFixed(4)} reason=${!quotesFreshForBook ? "book_quote_stale" : liveFillOk && !liveFillOk.ok ? liveFillOk.reason : validated && !validated.ok ? validated.reason : "fresh_quote_missing"}`,
         );
       } else {
         console.warn(
