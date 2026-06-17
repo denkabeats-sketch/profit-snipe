@@ -2383,6 +2383,30 @@ async function quoteDebitSpreadForAlert(trade: {
   return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
 }
 
+/** Live Schwab re-quote for the exact spread legs at position book time (not alert-time). */
+async function freshQuoteDebitSpreadAtBook(input: {
+  symbol: string;
+  longStrike: number;
+  shortStrike: number;
+  expiry: string;
+  optionType: "CALL" | "PUT";
+}): Promise<{
+  naturalNet: number | null;
+  midNet: number | null;
+} | null> {
+  const { symbol, longStrike, shortStrike, expiry, optionType } = input;
+  if (!symbol || !Number.isFinite(longStrike) || !Number.isFinite(shortStrike) || !expiry) return null;
+  const occLong = buildOccTicker(symbol, longStrike, expiry, optionType);
+  const occShort = buildOccTicker(symbol, shortStrike, expiry, optionType);
+  const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
+  const longLeg = batch.get(occLong) ?? null;
+  const shortLeg = batch.get(occShort) ?? null;
+  return {
+    naturalNet: debitSpreadNaturalNet(longLeg, shortLeg),
+    midNet: debitSpreadMidNet(longLeg, shortLeg),
+  };
+}
+
 function extractGammaFromSchwabQuoteNode(node: any): number | null {
   if (!node || typeof node !== "object") return null;
   const buckets = [node.quote, node.regular, node.extended, node];
@@ -6239,14 +6263,56 @@ async function buildEmitTradeWithExecution(
 
     const scannerPremium = parseFloat(String(trade.premium ?? "0"));
 
+    let bookSpreadOpen: { ok: true; naturalNet: number; midNet: number } | null = null;
+    if (usedDebitSpread && spreadCommitShortK != null && spreadCommitExpiry) {
+      const fresh = await freshQuoteDebitSpreadAtBook({
+        symbol: trade.symbol,
+        longStrike: strikeNum,
+        shortStrike: spreadCommitShortK,
+        expiry: spreadCommitExpiry,
+        optionType,
+      });
+      const validated =
+        fresh?.naturalNet != null && fresh?.midNet != null
+          ? validateSpreadOpenQuote({
+              naturalNet: fresh.naturalNet,
+              midNet: fresh.midNet,
+              minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
+            })
+          : null;
+      if (validated?.ok) {
+        bookSpreadOpen = validated;
+        try {
+          await db
+            .update(optionTrades)
+            .set({
+              spreadNetDebit: validated.naturalNet.toFixed(4),
+              premium: validated.naturalNet.toFixed(4),
+            })
+            .where(eq(optionTrades.id, inserted.id));
+        } catch { /* best-effort align alert with book fill */ }
+        console.warn(
+          `OPEN_BOOK_FILL symbol=${trade.symbol} alertId=${inserted.id} natural=${validated.naturalNet.toFixed(4)} long=${strikeNum} short=${spreadCommitShortK}`,
+        );
+      } else {
+        console.warn(
+          `OPEN_BOOK_SKIP_STALE_SPREAD symbol=${trade.symbol} alertId=${inserted.id} reason=${validated && !validated.ok ? validated.reason : "fresh_quote_missing"} alert_net=${netDebitQuoted ?? "?"} fresh_natural=${fresh?.naturalNet ?? "?"} fresh_mid=${fresh?.midNet ?? "?"}`,
+        );
+      }
+    }
+
     const rawEntryDebit =
-      spreadOpen?.ok
-        ? spreadOpen.naturalNet
-        : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
-          ? netDebitQuoted
-          : Number.isFinite(scannerPremium) && scannerPremium > 0
-            ? scannerPremium
-            : NaN;
+      bookSpreadOpen != null
+        ? bookSpreadOpen.naturalNet
+        : usedDebitSpread
+          ? NaN
+          : spreadOpen?.ok
+            ? spreadOpen.naturalNet
+            : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
+              ? netDebitQuoted
+              : Number.isFinite(scannerPremium) && scannerPremium > 0
+                ? scannerPremium
+                : NaN;
 
     const entryPremiumNumber = Number.isFinite(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : NaN;
     const skipBookPricing = !Number.isFinite(entryPremiumNumber) || entryPremiumNumber <= 0;
@@ -6327,11 +6393,13 @@ async function buildEmitTradeWithExecution(
       if (usedDebitSpread && spreadCommitShortK != null && bp?.id != null) {
         liveDebitSpreadShortKByPositionId.set(Number(bp.id), spreadCommitShortK);
         const basisNatural =
-          spreadOpen?.ok
-            ? spreadOpen.naturalNet
-            : netDebitQuoted != null && netDebitQuoted > 0
-              ? netDebitQuoted
-              : entryPremiumNumber;
+          bookSpreadOpen != null
+            ? bookSpreadOpen.naturalNet
+            : spreadOpen?.ok
+              ? spreadOpen.naturalNet
+              : netDebitQuoted != null && netDebitQuoted > 0
+                ? netDebitQuoted
+                : entryPremiumNumber;
         if (Number.isFinite(basisNatural) && basisNatural > 0) {
           spreadPnlBasisMidByPositionId.set(Number(bp.id), basisNatural);
           alertSpreadBasisByAlertId.set(Number(inserted.id), basisNatural);
