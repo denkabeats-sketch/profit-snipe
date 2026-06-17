@@ -5996,6 +5996,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
    * and the last real mid for the leg that is briefly missing. Never modeled — only real quotes.
    */
   const spreadLegMidByPositionId = new Map<number, { longMid: number | null; shortMid: number | null }>();
+  /** Throttle for the always-on missing-leg warning (position id → last warn epoch ms). */
+  const spreadLegGapWarnMsByPositionId = new Map<number, number>();
   const peakPnlByPosId: Record<number, number> = {};
 
   function clearPostResetEntryMemory(): void {
@@ -6826,6 +6828,20 @@ async function buildEmitTradeWithExecution(
       const longLeg = batch.get(occLong) ?? null;
       const shortLeg = batch.get(occShort) ?? null;
 
+      // Always-on surfacing of a one-sided/empty data gap — the only way a spread mark can silently go
+      // wrong is a missing leg quote (Schwab auth/rate-limit, or a wrong short strike with no contract).
+      // Throttled per position so it never floods the log.
+      if (pos.id != null && (longLeg == null || shortLeg == null)) {
+        const nowMs = Date.now();
+        const lastWarn = spreadLegGapWarnMsByPositionId.get(Number(pos.id)) ?? 0;
+        if (nowMs - lastWarn > 60_000) {
+          spreadLegGapWarnMsByPositionId.set(Number(pos.id), nowMs);
+          console.warn(
+            `SPREAD_LEG_NO_QUOTE id=${pos.id} symbol=${symbol} long=${strike}(${longLeg ? "ok" : "MISSING"}) short=${shortK}(${shortLeg ? "ok" : "MISSING"}) — mark may be holding last value`,
+          );
+        }
+      }
+
       // Real per-leg values matching the Schwab account (mark, else NBBO mid). When one leg momentarily
       // lacks a quote (thin OTM leg at the open), reuse that leg's last real value so the spread keeps
       // re-marking off real data instead of freezing. Nothing here is modeled — every value is a real
@@ -6860,7 +6876,10 @@ async function buildEmitTradeWithExecution(
         const fromLive = true;
         if (POSITION_UPDATE_TRACE) {
           console.warn(
-            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid mark=${Number(midMark).toFixed(4)} basis=${Number(midBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh} entryNatural=${entryPremium.toFixed(4)}`,
+            `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_mid ` +
+              `long=${strike}[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"} use=${longMid?.toFixed(4) ?? "-"}] ` +
+              `short=${shortK}[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"} use=${shortMid?.toFixed(4) ?? "-"}] ` +
+              `net=${Number(midMark).toFixed(4)} basis=${Number(midBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
           );
         }
         return { currentPremium: midMark, pnlPct: pnlSpreadPct, fromLive, quoteFresh: spreadQuotesFresh };
@@ -6951,6 +6970,9 @@ async function buildEmitTradeWithExecution(
       }
       for (const k of [...spreadLegMidByPositionId.keys()]) {
         if (!openIdSet.has(Number(k))) spreadLegMidByPositionId.delete(k);
+      }
+      for (const k of [...spreadLegGapWarnMsByPositionId.keys()]) {
+        if (!openIdSet.has(Number(k))) spreadLegGapWarnMsByPositionId.delete(k);
       }
 
       if (POSITION_UPDATE_TRACE) console.warn("POSITION_MONITOR_TICK");
