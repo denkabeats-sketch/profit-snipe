@@ -5976,6 +5976,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   const liveDebitSpreadShortKByPositionId = new Map<number, number>();
   /** Natural net debit at entry (long ask − short bid) — P&L % denominator for debit spreads. */
   const spreadPnlBasisMidByPositionId = new Map<number, number>();
+  /** alertId → spreadNetDebit from option_trades (hot-path cache; avoids DB on every 1s tick). */
+  const alertSpreadBasisByAlertId = new Map<number, number>();
   /**
    * Last real per-leg bid/ask for natural spread marks. When one leg momentarily lacks NBBO, reuse
    * the last real long bid or short ask so the spread keeps re-marking (long bid − short ask).
@@ -5983,12 +5985,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   const spreadLegMidByPositionId = new Map<number, { longBid: number | null; shortAsk: number | null }>();
   /** Throttle for the always-on missing-leg warning (position id → last warn epoch ms). */
   const spreadLegGapWarnMsByPositionId = new Map<number, number>();
+  /** Last good natural spread mark per position — keeps UI moving when Schwab rate-limits between ticks. */
+  const spreadLastGoodMarkByPositionId = new Map<number, { mark: number; pnlPct: number }>();
   const peakPnlByPosId: Record<number, number> = {};
 
   function clearPostResetEntryMemory(): void {
     liveDebitSpreadShortKByPositionId.clear();
     spreadPnlBasisMidByPositionId.clear();
+    alertSpreadBasisByAlertId.clear();
     spreadLegMidByPositionId.clear();
+    spreadLegGapWarnMsByPositionId.clear();
+    spreadLastGoodMarkByPositionId.clear();
     lastEmitAtByCooldownKey.clear();
     lastEmitBarEndByCooldownKey.clear();
     liveEmitInFlight.clear();
@@ -6326,6 +6333,7 @@ async function buildEmitTradeWithExecution(
               : entryPremiumNumber;
         if (Number.isFinite(basisNatural) && basisNatural > 0) {
           spreadPnlBasisMidByPositionId.set(Number(bp.id), basisNatural);
+          alertSpreadBasisByAlertId.set(Number(inserted.id), basisNatural);
         }
       }
       console.log(
@@ -6779,6 +6787,7 @@ async function buildEmitTradeWithExecution(
           Math.abs(entryStored - naturalEntry) / naturalEntry > 0.2;
         if (!looksLikeLongLegOnly && !farFromNatural) {
           spreadPnlBasisMidByPositionId.set(pid, naturalEntry);
+          alertSpreadBasisByAlertId.set(alertId, naturalEntry);
           continue;
         }
         await db
@@ -6790,6 +6799,7 @@ async function buildEmitTradeWithExecution(
           })
           .where(eq(backtestPositions.id, pid));
         spreadPnlBasisMidByPositionId.set(pid, naturalEntry);
+        alertSpreadBasisByAlertId.set(alertId, naturalEntry);
         spreadLegMidByPositionId.delete(pid);
         console.warn(
           `REPAIR_SPREAD_ENTRY id=${pid} symbol=${p.symbol} old=${entryStored.toFixed(4)} natural=${naturalEntry.toFixed(4)} width=${width.toFixed(2)}`,
@@ -6821,6 +6831,11 @@ async function buildEmitTradeWithExecution(
 
     const alertId = Number(pos.alertId ?? 0);
     if (Number.isFinite(alertId) && alertId > 0) {
+      const cachedAlertBasis = alertSpreadBasisByAlertId.get(alertId);
+      if (cachedAlertBasis != null && cachedAlertBasis > 0) {
+        if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, cachedAlertBasis);
+        return cachedAlertBasis;
+      }
       try {
         const [row] = await db
           .select({ spreadNetDebit: optionTrades.spreadNetDebit })
@@ -6829,6 +6844,7 @@ async function buildEmitTradeWithExecution(
           .limit(1);
         const nd = parseFloat(String(row?.spreadNetDebit ?? ""));
         if (Number.isFinite(nd) && nd > 0) {
+          alertSpreadBasisByAlertId.set(alertId, nd);
           if (Number.isFinite(pid)) spreadPnlBasisMidByPositionId.set(pid, nd);
           return nd;
         }
@@ -6849,8 +6865,111 @@ async function buildEmitTradeWithExecution(
     return Number.isFinite(entryStored) && entryStored > 0 ? entryStored : 0.01;
   }
 
+  function resolveShortStrikeSync(pos: {
+    id?: number;
+    shortStrikePrice?: string | null;
+    strategy?: string | null;
+  }): number | null {
+    const shortFromDb = pos.shortStrikePrice;
+    if (shortFromDb != null && String(shortFromDb).trim() !== "") {
+      const sk = parseFloat(String(shortFromDb));
+      if (Number.isFinite(sk) && sk > 0) {
+        if (pos.id != null) liveDebitSpreadShortKByPositionId.set(Number(pos.id), sk);
+        return sk;
+      }
+    }
+    if (pos.id != null && liveDebitSpreadShortKByPositionId.has(pos.id)) {
+      return liveDebitSpreadShortKByPositionId.get(pos.id)!;
+    }
+    return null;
+  }
+
+  function isSpreadPosition(pos: {
+    id?: number;
+    shortStrikePrice?: string | null;
+    strategy?: string | null;
+  }): boolean {
+    const strat = String(pos.strategy ?? "").toUpperCase();
+    return (
+      strat === "DEBIT_SPREAD" ||
+      (pos.shortStrikePrice != null && String(pos.shortStrikePrice).trim() !== "") ||
+      (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)))
+    );
+  }
+
+  function quoteOccTickersForPosition(pos: {
+    id?: number;
+    strikePrice?: string | null;
+    expirationDate?: string | null;
+    optionType?: string | null;
+    symbol?: string | null;
+    shortStrikePrice?: string | null;
+    strategy?: string | null;
+  }, shortK: number | null): string[] {
+    const strike = parseFloat(String(pos.strikePrice ?? ""));
+    const expiry = String(pos.expirationDate ?? "");
+    const symbol = String(pos.symbol ?? "");
+    const isCall = String(pos.optionType ?? "").toUpperCase().startsWith("C");
+    if (!Number.isFinite(strike) || strike <= 0 || !expiry || !symbol) return [];
+    if (shortK != null && shortK > 0 && isSpreadPosition(pos)) {
+      return [
+        buildOccTicker(symbol, strike, expiry, isCall ? "CALL" : "PUT"),
+        buildOccTicker(symbol, shortK, expiry, isCall ? "CALL" : "PUT"),
+      ];
+    }
+    return [buildOccTicker(symbol, strike, expiry, pos.optionType as string)];
+  }
+
+  async function ensureSpreadShortStrikesResolved(open: Array<{
+    id: number;
+    symbol: string;
+    strikePrice?: string | null;
+    expirationDate?: string | null;
+    optionType?: string | null;
+    stockEntryPrice?: string | null;
+    entryPrice?: string | null;
+    shortStrikePrice?: string | null;
+    strategy?: string | null;
+  }>): Promise<void> {
+    for (const pos of open) {
+      if (!isSpreadPosition(pos)) continue;
+      if (resolveShortStrikeSync(pos) != null) continue;
+      await resolveDebitSpreadShortKForOpenPosition({
+        id: Number(pos.id),
+        symbol: String(pos.symbol ?? ""),
+        strikePrice: pos.strikePrice,
+        expirationDate: pos.expirationDate,
+        optionType: pos.optionType,
+        stockEntryPrice: pos.stockEntryPrice,
+        entryPrice: pos.entryPrice,
+      });
+    }
+  }
+
+  async function preloadMonitorQuoteBatch(
+    open: Array<{
+      id: number;
+      strikePrice?: string | null;
+      expirationDate?: string | null;
+      optionType?: string | null;
+      symbol?: string | null;
+      shortStrikePrice?: string | null;
+      strategy?: string | null;
+    }>,
+  ): Promise<Map<string, SchwabLegQuote>> {
+    const occs = new Set<string>();
+    for (const pos of open) {
+      for (const occ of quoteOccTickersForPosition(pos, resolveShortStrikeSync(pos))) {
+        occs.add(occ);
+      }
+    }
+    if (occs.size === 0) return new Map();
+    return fetchSchwabOptionQuotesBatch([...occs]);
+  }
+
   // Reprice an option position: use live Schwab option quote only.
-  async function repriceOptionPositionAsync(pos: {
+  async function repriceOptionPositionAsync(
+    pos: {
     id?: number;
     alertId?: number | null;
     entryPrice: string | null;
@@ -6863,31 +6982,19 @@ async function buildEmitTradeWithExecution(
     stockEntryPrice?: string | null;
     shortStrikePrice?: string | null;
     strategy?: string | null;
-  }): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> {
+  },
+    preloadedQuotes?: Map<string, SchwabLegQuote>,
+  ): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> {
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
     const expiry = pos.expirationDate as string;
     const symbol = pos.symbol as string;
     const optStr = String(pos.optionType ?? "");
     const isCall = optStr.toUpperCase().startsWith("C");
-    const strat = String(pos.strategy ?? "").toUpperCase();
 
-    let shortK: number | null = null;
-    const shortFromDb = pos.shortStrikePrice;
-    if (shortFromDb != null && String(shortFromDb).trim() !== "") {
-      const sk = parseFloat(String(shortFromDb));
-      if (Number.isFinite(sk) && sk > 0) {
-        shortK = sk;
-        if (pos.id != null) liveDebitSpreadShortKByPositionId.set(Number(pos.id), sk);
-      }
-    } else if (pos.id != null && liveDebitSpreadShortKByPositionId.has(pos.id)) {
-      shortK = liveDebitSpreadShortKByPositionId.get(pos.id)!;
-    }
+    let shortK: number | null = resolveShortStrikeSync(pos);
 
-    const isSpreadBook =
-      strat === "DEBIT_SPREAD" ||
-      (shortFromDb != null && String(shortFromDb).trim() !== "") ||
-      (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
+    const isSpreadBook = isSpreadPosition(pos);
 
     if (isSpreadBook && (shortK == null || !(shortK > 0)) && pos.id != null) {
       const resolved = await resolveDebitSpreadShortKForOpenPosition({
@@ -6914,7 +7021,9 @@ async function buildEmitTradeWithExecution(
     ) {
       const occLong = buildOccTicker(symbol, strike, expiry, isCall ? "CALL" : "PUT");
       const occShort = buildOccTicker(symbol, shortK, expiry, isCall ? "CALL" : "PUT");
-      const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
+      const batch =
+        preloadedQuotes ??
+        (await fetchSchwabOptionQuotesBatch([occLong, occShort]));
       const longLeg = batch.get(occLong) ?? null;
       const shortLeg = batch.get(occShort) ?? null;
 
@@ -6976,26 +7085,60 @@ async function buildEmitTradeWithExecution(
         isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
 
       if (shortLegUnderquoted || markExceedsWidth) {
-        if (pos.id != null) spreadLegMidByPositionId.delete(Number(pos.id));
         console.warn(
-          `SPREAD_NATURAL_REJECT id=${pos.id ?? "?"} symbol=${symbol} longBid=${longBid} shortAsk=${shortAsk} net=${naturalMark?.toFixed(4) ?? "?"} width=${spreadWidth.toFixed(2)} (looks like long-leg-only quote)`,
+          `SPREAD_NATURAL_SUSPECT id=${pos.id ?? "?"} symbol=${symbol} longBid=${longBid} shortAsk=${shortAsk} net=${naturalMark?.toFixed(4) ?? "?"} width=${spreadWidth.toFixed(2)}`,
         );
       }
 
-      if (naturalMarkOk) {
+      const publishSpreadMark = async (
+        mark: number,
+        fresh: boolean,
+      ): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> => {
         const naturalBasis = await resolveSpreadNaturalEntryBasis(pos, strike, shortK, longLeg, shortLeg);
-        const pnlSpreadPct = ((naturalMark - naturalBasis) / naturalBasis) * 100;
-        const fromLive = true;
+        const pnlSpreadPct = ((mark - naturalBasis) / naturalBasis) * 100;
+        if (pos.id != null) {
+          spreadLastGoodMarkByPositionId.set(Number(pos.id), { mark, pnlPct: pnlSpreadPct });
+        }
         if (POSITION_UPDATE_TRACE) {
           console.warn(
             `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_natural ` +
               `long=${strike}[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"}] ` +
               `short=${shortK}[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"}] ` +
-              `net=${Number(naturalMark).toFixed(4)} basis=${Number(naturalBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
+              `net=${Number(mark).toFixed(4)} basis=${Number(naturalBasis).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${fresh}`,
           );
         }
-        return { currentPremium: naturalMark, pnlPct: pnlSpreadPct, fromLive, quoteFresh: spreadQuotesFresh };
+        return { currentPremium: mark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: fresh };
+      };
+
+      if (naturalMarkOk) {
+        return publishSpreadMark(naturalMark, spreadQuotesFresh);
       }
+
+      // One leg blinked (rate limit / thin NBBO): keep publishing off cached real bid/ask.
+      // Never publish suspect long-leg-only marks — hold last good instead.
+      if (
+        !shortLegUnderquoted &&
+        !markExceedsWidth &&
+        naturalMark != null &&
+        Number.isFinite(naturalMark) &&
+        naturalMark > 0 &&
+        longBid != null &&
+        shortAsk != null &&
+        longBid > shortAsk
+      ) {
+        return publishSpreadMark(naturalMark, false);
+      }
+
+      const lastGood = pos.id != null ? spreadLastGoodMarkByPositionId.get(Number(pos.id)) : undefined;
+      if (lastGood) {
+        return {
+          currentPremium: lastGood.mark,
+          pnlPct: lastGood.pnlPct,
+          fromLive: true,
+          quoteFresh: false,
+        };
+      }
+
       if (POSITION_UPDATE_TRACE) {
         console.warn(`POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortK}`);
       }
@@ -7011,7 +7154,21 @@ async function buildEmitTradeWithExecution(
     }
 
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
-    const qSingle = await fetchLiveOptionQuote(symbol, ticker);
+    const batchLeg = preloadedQuotes?.get(ticker) ?? null;
+    const qSingle =
+      batchLeg != null
+        ? {
+            bid: batchLeg.bid,
+            ask: batchLeg.ask,
+            mark: batchLeg.mark,
+            last:
+              batchLeg.bid != null && batchLeg.ask != null && batchLeg.bid > 0 && batchLeg.ask > 0
+                ? (batchLeg.bid + batchLeg.ask) / 2
+                : null,
+            quotedAtMs: batchLeg.quotedAtMs,
+            brokerQuoteTimeMs: batchLeg.brokerQuoteTimeMs,
+          }
+        : await fetchLiveOptionQuote(symbol, ticker);
     // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
     const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
@@ -7089,8 +7246,15 @@ async function buildEmitTradeWithExecution(
       for (const k of [...spreadLegGapWarnMsByPositionId.keys()]) {
         if (!openIdSet.has(Number(k))) spreadLegGapWarnMsByPositionId.delete(k);
       }
+      for (const k of [...spreadLastGoodMarkByPositionId.keys()]) {
+        if (!openIdSet.has(Number(k))) spreadLastGoodMarkByPositionId.delete(k);
+      }
 
       if (POSITION_UPDATE_TRACE) console.warn("POSITION_MONITOR_TICK");
+
+      // One Schwab batch per tick for ALL open legs — avoids rate-limit after ~3s of per-position fetches.
+      await ensureSpreadShortStrikesResolved(open);
+      const quoteBatch = await preloadMonitorQuoteBatch(open);
 
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
@@ -7115,6 +7279,8 @@ async function buildEmitTradeWithExecution(
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
           spreadPnlBasisMidByPositionId.delete(Number(pos.id));
+          spreadLegMidByPositionId.delete(Number(pos.id));
+          spreadLastGoodMarkByPositionId.delete(Number(pos.id));
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: "0.00",
             exitPrice: "0.00",
@@ -7131,7 +7297,10 @@ async function buildEmitTradeWithExecution(
           });
           continue;
         }
-        const { currentPremium, pnlPct, fromLive, quoteFresh } = await repriceOptionPositionAsync(pos as any);
+        const { currentPremium, pnlPct, fromLive, quoteFresh } = await repriceOptionPositionAsync(
+          pos as any,
+          quoteBatch,
+        );
         if (!fromLive) {
           continue;
         }
@@ -7169,6 +7338,8 @@ async function buildEmitTradeWithExecution(
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
           spreadPnlBasisMidByPositionId.delete(Number(pos.id));
+          spreadLegMidByPositionId.delete(Number(pos.id));
+          spreadLastGoodMarkByPositionId.delete(Number(pos.id));
           // Align live bookkeeping with simulateIntradayExit: clamp booked stop to POSITION_STOP_LOSS_PCT so
           // transient marks / stale quotes cannot record worse than configured risk (-50 default).
           const entryPremStop = parseFloat(String(pos.entryPrice ?? ""));
@@ -7216,6 +7387,8 @@ async function buildEmitTradeWithExecution(
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
           spreadPnlBasisMidByPositionId.delete(Number(pos.id));
+          spreadLegMidByPositionId.delete(Number(pos.id));
+          spreadLastGoodMarkByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const minTp = minTpPct;
           const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
@@ -7260,6 +7433,8 @@ async function buildEmitTradeWithExecution(
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
           spreadPnlBasisMidByPositionId.delete(Number(pos.id));
+          spreadLegMidByPositionId.delete(Number(pos.id));
+          spreadLastGoodMarkByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const tgtPct = preTrailBankPct;
           const bankPx =
@@ -7303,6 +7478,8 @@ async function buildEmitTradeWithExecution(
           delete peakPnlByPosId[pos.id];
           liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
           spreadPnlBasisMidByPositionId.delete(Number(pos.id));
+          spreadLegMidByPositionId.delete(Number(pos.id));
+          spreadLastGoodMarkByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const tgtPct = Math.max(minTpPct, exitCfg.fixedTakeProfitPct);
           const bankPx =
