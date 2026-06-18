@@ -38,6 +38,16 @@ export function debitSpreadSchwabNet(longLeg: SpreadLegQuote, shortLeg: SpreadLe
   return net > 0 ? net : null;
 }
 
+/** Schwab spread mark only — both legs must publish mark; no NBBO mid fallback. */
+export function debitSpreadSchwabMarkNetStrict(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  if (!longLeg || !shortLeg) return null;
+  const buy = longLeg.mark != null ? Number(longLeg.mark) : NaN;
+  const sell = shortLeg.mark != null ? Number(shortLeg.mark) : NaN;
+  if (!Number.isFinite(buy) || buy <= 0 || !Number.isFinite(sell) || sell <= 0) return null;
+  const net = buy - sell;
+  return net > 0 ? net : null;
+}
+
 /** Limit at mid when two-sided: long mid − short mid (fallback when Schwab mark absent). */
 export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;

@@ -35,6 +35,7 @@ import {
   debitSpreadNaturalMark,
   debitSpreadMidNet,
   debitSpreadSchwabNet,
+  debitSpreadSchwabMarkNetStrict,
   creditSpreadMidNet,
   creditSpreadNaturalMark,
   simulateCreditSpreadEntryFill,
@@ -2915,7 +2916,10 @@ async function quoteDebitSpreadForAlert(trade: {
       const naturalNet = debitSpreadNaturalNet(longLegQ, shortLegQ);
       const mid = debitSpreadMidNet(longLegQ, shortLegQ);
       const schwabNet = debitSpreadSchwabNet(longLegQ, shortLegQ);
-      const bookNet = schwabNet ?? mid;
+      const bookNet = LIVE_SCHWAB_ORDERS_ENABLED ? schwabNet : (schwabNet ?? mid);
+      if (LIVE_SCHWAB_ORDERS_ENABLED && bookNet == null) {
+        continue;
+      }
       const openOk = validateSpreadOpenQuote({
         naturalNet,
         midNet: bookNet,
@@ -3356,9 +3360,64 @@ function normalizeClosedPositionDisplayPnl(p: any): any {
   return { ...p, pnlPct: pnl.toFixed(2) };
 }
 
+/** OPEN rows: P&L% must match entry vs current columns (no stale in-memory basis). */
+function normalizeOpenPositionDisplayPnl(p: any): any {
+  if (String(p?.status ?? "") !== "OPEN") return p;
+  const entry = toNum(p.entryPrice);
+  const current = toNum(p.currentPrice);
+  if (entry <= 0 || current <= 0) return p;
+  const pnl = spreadDisplayPnlPct(entry, current, false);
+  return { ...p, pnlPct: pnl.toFixed(2) };
+}
+
+const PHANTOM_EXIT_REASONS = new Set(["SCHWAB_NO_POSITION", "VOID"]);
+
+function isPhantomExitReason(reason: unknown): boolean {
+  return PHANTOM_EXIT_REASONS.has(String(reason ?? "").toUpperCase());
+}
+
+/** Live mode: hide OPEN rows with no accepted Schwab broker order. */
+async function filterLiveVerifiedPositions(positions: any[]): Promise<any[]> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) {
+    return positions.filter((p) => !isPhantomExitReason(p.exitReason));
+  }
+  const openAlertIds = positions
+    .filter((p) => String(p.status ?? "").toUpperCase() === "OPEN")
+    .map((p) => Number(p.alertId))
+    .filter((id) => Number.isFinite(id) && id > 0);
+  const verifiedAlerts = new Set<number>();
+  if (openAlertIds.length > 0) {
+    const brokerRows = await db
+      .select({ sourceAlertId: brokerPaperOrders.sourceAlertId, status: brokerPaperOrders.status })
+      .from(brokerPaperOrders)
+      .where(inArray(brokerPaperOrders.sourceAlertId, openAlertIds));
+    for (const row of brokerRows) {
+      const status = String(row.status ?? "").toUpperCase();
+      if (status && !SCHWAB_REJECTED_ORDER_STATUSES.has(status)) {
+        verifiedAlerts.add(Number(row.sourceAlertId));
+      }
+    }
+  }
+  return positions.filter((p) => {
+    if (isPhantomExitReason(p.exitReason)) return false;
+    if (String(p.status ?? "").toUpperCase() !== "OPEN") return true;
+    const alertId = Number(p.alertId);
+    return Number.isFinite(alertId) && alertId > 0 && verifiedAlerts.has(alertId);
+  });
+}
+
+function enrichPositionForDisplay(p: any): any {
+  const normalized =
+    String(p?.status ?? "").toUpperCase() === "CLOSED"
+      ? normalizeClosedPositionDisplayPnl(p)
+      : normalizeOpenPositionDisplayPnl(p);
+  return normalized;
+}
+
 function summarizeTodayBacktest(positions: any[]) {
-  const openPos = positions.filter((p) => p.status === "OPEN");
-  const closed = positions.filter((p) => p.status === "CLOSED");
+  const realPositions = positions.filter((p) => !isPhantomExitReason(p.exitReason));
+  const openPos = realPositions.filter((p) => p.status === "OPEN");
+  const closed = realPositions.filter((p) => p.status === "CLOSED");
   const winTrades = closed.filter((p) => toNum(p.pnlPct) > 0);
   const lossTrades = closed.filter((p) => toNum(p.pnlPct) < 0);
   const flatTrades = closed.filter((p) => toNum(p.pnlPct) === 0);
@@ -3400,18 +3459,18 @@ function summarizeTodayBacktest(positions: any[]) {
     const entry = toNum(p.entryPrice);
     return entry > 0 ? entry * 100 : 0;
   };
-  const totalInvestedDollar = positions.reduce((s, p) => s + investAtEntry(p), 0);
+  const totalInvestedDollar = realPositions.reduce((s, p) => s + investAtEntry(p), 0);
   const investedOpenDollar = openPos.reduce((s, p) => s + investAtEntry(p), 0);
   const investedClosedDollar = closed.reduce((s, p) => s + investAtEntry(p), 0);
   const investedByTradeDate: Record<string, number> = {};
-  for (const p of positions) {
+  for (const p of realPositions) {
     const d = String(p.tradeDate ?? "").trim();
     if (!d) continue;
     investedByTradeDate[d] = (investedByTradeDate[d] ?? 0) + investAtEntry(p);
   }
 
   return {
-    total: positions.length,
+    total: realPositions.length,
     open: openPos.length,
     closed: closed.length,
     flat: flatTrades.length,
@@ -5263,6 +5322,12 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "skipped") {
             console.warn(`SCHWAB_BACKFILL_ORDER_SKIP alert=${row.id} reason=${orderOutcome.reason}`);
           }
+          const canBookBackfillPosition =
+            !LIVE_SCHWAB_ORDERS_ENABLED ||
+            (orderOutcome.mode === "live" && orderOutcome.ok && !orderOutcome.rejected);
+          if (!canBookBackfillPosition) {
+            continue;
+          }
           const positionExpiry = spreadQ.spreadCommitExpiry ?? best.expirationDate;
           const existsOpen = await db.select({ id: backtestPositions.id })
             .from(backtestPositions)
@@ -6950,8 +7015,15 @@ async function buildEmitTradeWithExecution(
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
+    const canBookOpenPosition =
+      !LIVE_SCHWAB_ORDERS_ENABLED ||
+      (orderOutcome.mode === "live" && orderOutcome.ok && !orderOutcome.rejected);
 
-    if (!openBookRow) {
+    if (!canBookOpenPosition) {
+      console.warn(
+        `OPEN_BOOK_SKIP_NO_SCHWAB_ORDER alert=${inserted.id} symbol=${trade.symbol} outcome=${orderOutcome.mode === "skipped" ? orderOutcome.reason : orderOutcome.mode === "live" ? orderOutcome.status : "unknown"}`,
+      );
+    } else if (!openBookRow) {
       console.warn(
         `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_DEBIT_SPREAD_ONLY=0 to allow single-leg fallback`,
       );
@@ -7780,16 +7852,55 @@ async function buildEmitTradeWithExecution(
       const liveLongAsk = longLeg?.ask != null && longLeg.ask > 0 ? longLeg.ask : null;
       const liveShortBid = shortLeg?.bid != null && shortLeg.bid > 0 ? shortLeg.bid : null;
       const liveShortAsk = shortLeg?.ask != null && shortLeg.ask > 0 ? shortLeg.ask : null;
-      const cachedLegs = pos.id != null ? spreadLegMidByPositionId.get(Number(pos.id)) : undefined;
-      const longBid = liveLongBid ?? cachedLegs?.longBid ?? null;
-      const longAsk = liveLongAsk ?? cachedLegs?.longAsk ?? null;
-      const shortBid = liveShortBid ?? cachedLegs?.shortBid ?? null;
-      const shortAsk = liveShortAsk ?? cachedLegs?.shortAsk ?? null;
+      const liveOnlyMarks = LIVE_SCHWAB_ORDERS_ENABLED;
+      const cachedLegs = liveOnlyMarks ? undefined : (pos.id != null ? spreadLegMidByPositionId.get(Number(pos.id)) : undefined);
+      const longBid = liveOnlyMarks ? liveLongBid : (liveLongBid ?? cachedLegs?.longBid ?? null);
+      const longAsk = liveOnlyMarks ? liveLongAsk : (liveLongAsk ?? cachedLegs?.longAsk ?? null);
+      const shortBid = liveOnlyMarks ? liveShortBid : (liveShortBid ?? cachedLegs?.shortBid ?? null);
+      const shortAsk = liveOnlyMarks ? liveShortAsk : (liveShortAsk ?? cachedLegs?.shortAsk ?? null);
       if (
+        !liveOnlyMarks &&
         pos.id != null &&
         (liveLongBid != null || liveLongAsk != null || liveShortBid != null || liveShortAsk != null)
       ) {
         spreadLegMidByPositionId.set(Number(pos.id), { longBid, longAsk, shortBid, shortAsk });
+      }
+
+      const spreadQuotesFresh =
+        liveLongBid != null &&
+        liveLongAsk != null &&
+        liveShortBid != null &&
+        liveShortAsk != null &&
+        isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) &&
+        isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
+
+      if (liveOnlyMarks) {
+        const displayMid = debitSpreadSchwabMarkNetStrict(longLeg, shortLeg);
+        if (displayMid == null || !spreadQuotesFresh) {
+          if (POSITION_UPDATE_TRACE) {
+            console.warn(
+              `POSITION_QUOTE_STALE_SPREAD symbol=${symbol} leg=${strike}/${shortK} liveOnly=1 mid=${displayMid ?? "null"} fresh=${spreadQuotesFresh}`,
+            );
+          }
+          return { currentPremium: entryPremium, pnlPct: 0, riskPnlPct: 0, fromLive: false, quoteFresh: false };
+        }
+        const exitMark = debitSpreadNaturalMark(longLeg, shortLeg);
+        const basis = parseFloat(String(pos.entryPrice ?? ""));
+        if (!Number.isFinite(basis) || basis <= 0) {
+          return { currentPremium: entryPremium, pnlPct: 0, riskPnlPct: 0, fromLive: false, quoteFresh: false };
+        }
+        const displayPnl = spreadDisplayPnlPct(basis, displayMid, false);
+        const riskPnl =
+          exitMark != null && exitMark > 0
+            ? spreadDisplayPnlPct(basis, exitMark, false)
+            : displayPnl;
+        return {
+          currentPremium: displayMid,
+          pnlPct: displayPnl,
+          riskPnlPct: riskPnl,
+          fromLive: true,
+          quoteFresh: true,
+        };
       }
 
       const longForQuote =
@@ -7832,14 +7943,6 @@ async function buildEmitTradeWithExecution(
         displayMid > 0 &&
         !shortLegUnderquoted &&
         !markExceedsWidth;
-
-      const spreadQuotesFresh =
-        liveLongBid != null &&
-        liveLongAsk != null &&
-        liveShortBid != null &&
-        liveShortAsk != null &&
-        isOptionQuoteFresh(longLeg?.brokerQuoteTimeMs) &&
-        isOptionQuoteFresh(shortLeg?.brokerQuoteTimeMs);
 
       if (shortLegUnderquoted || markExceedsWidth) {
         console.warn(
@@ -8376,9 +8479,8 @@ async function buildEmitTradeWithExecution(
       // Re-pricing here on every poll would multiply Schwab option-quote fetches and hit rate limits;
       // the DB rows are at most ~1s old while the market is open.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const enriched = positions.map((p: any) =>
-        p.status === "CLOSED" ? normalizeClosedPositionDisplayPnl(p) : p,
-      );
+      positions = await filterLiveVerifiedPositions(positions);
+      const enriched = positions.map((p: any) => enrichPositionForDisplay(p));
       res.json(enriched);
     } catch (err) {
       res.status(500).json({ message: "Failed to fetch backtest positions" });
@@ -8421,9 +8523,8 @@ async function buildEmitTradeWithExecution(
       // Serve the marks the 1s position monitor already wrote to the DB (single live-quote engine);
       // avoids multiplying Schwab fetches per poll. Rows are at most ~1s old while the market is open.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      const enriched = positions.map((p: any) =>
-        p.status === "CLOSED" ? normalizeClosedPositionDisplayPnl(p) : p,
-      );
+      positions = await filterLiveVerifiedPositions(positions);
+      const enriched = positions.map((p: any) => enrichPositionForDisplay(p));
 
       res.json(summarizeTodayBacktest(enriched as any[]));
     } catch (_err) {
