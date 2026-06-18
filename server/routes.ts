@@ -1910,6 +1910,82 @@ async function syncMissingBrokerOrdersForEtDate(etDate: string): Promise<{ date:
 
 const syncMissingPaperOrdersForEtDate = syncMissingBrokerOrdersForEtDate;
 
+/** Backtest journal must mirror every emitted alert — repair rows missed by transient booking skips. */
+async function syncMissingBacktestPositionsForEtDate(etDate: string): Promise<{ date: string; alerts: number; existing: number; created: number }> {
+  const alerts = await db
+    .select({
+      id: optionTrades.id,
+      symbol: optionTrades.symbol,
+      strategy: optionTrades.strategy,
+      strikePrice: optionTrades.strikePrice,
+      shortStrikePrice: optionTrades.shortStrikePrice,
+      expirationDate: optionTrades.expirationDate,
+      optionType: optionTrades.optionType,
+      impliedVolatility: optionTrades.impliedVolatility,
+      premium: optionTrades.premium,
+      spreadNetDebit: optionTrades.spreadNetDebit,
+      stockPrice: optionTrades.stockPrice,
+      timestamp: optionTrades.timestamp,
+    })
+    .from(optionTrades)
+    .where(and(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`, optionTradeIsVisible()));
+
+  if (alerts.length === 0) {
+    return { date: etDate, alerts: 0, existing: 0, created: 0 };
+  }
+
+  const alertIds = alerts.map((a) => Number(a.id)).filter((id) => Number.isFinite(id) && id > 0);
+  const existingRows = await db
+    .select({ alertId: backtestPositions.alertId })
+    .from(backtestPositions)
+    .where(inArray(backtestPositions.alertId, alertIds));
+  const existingSet = new Set(existingRows.map((r) => Number(r.alertId)));
+
+  let created = 0;
+  for (const a of alerts) {
+    const alertId = Number(a.id);
+    if (!Number.isFinite(alertId) || alertId <= 0 || existingSet.has(alertId)) continue;
+
+    const strat = String(a.strategy ?? "SINGLE").toUpperCase();
+    const entryRaw = Number(a.spreadNetDebit ?? a.premium ?? 0);
+    const stockRaw = Number(a.stockPrice ?? 0);
+    if (!Number.isFinite(entryRaw) || entryRaw <= 0 || !Number.isFinite(stockRaw) || stockRaw <= 0) {
+      continue;
+    }
+    const entryPremium = entryRaw.toFixed(4);
+    const positionExpiry = String(a.expirationDate ?? "").trim();
+    if (!positionExpiry) continue;
+
+    try {
+      await storage.insertBacktestPosition({
+        alertId,
+        symbol: String(a.symbol),
+        direction: "LONG",
+        strategy: strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD" ? strat : "SINGLE",
+        strikePrice: String(a.strikePrice ?? ""),
+        shortStrikePrice: a.shortStrikePrice != null ? String(a.shortStrikePrice) : null,
+        optionIV: a.impliedVolatility != null ? String(a.impliedVolatility) : null,
+        expirationDate: positionExpiry,
+        optionType: String(a.optionType ?? "CALL"),
+        stockEntryPrice: stockRaw.toFixed(2),
+        entryPrice: entryPremium,
+        currentPrice: entryPremium,
+        exitPrice: null,
+        exitTime: null,
+        exitReason: null,
+        pnlPct: "0",
+        status: "OPEN",
+        tradeDate: etDate,
+      });
+      created++;
+    } catch (e) {
+      console.warn(`BACKTEST_SYNC_SKIP alert=${alertId} ${(e as Error).message}`);
+    }
+  }
+
+  return { date: etDate, alerts: alerts.length, existing: existingSet.size, created };
+}
+
 // ---------------------------------------------------------------------------
 // VIX
 // ---------------------------------------------------------------------------
@@ -5352,12 +5428,6 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "skipped") {
             console.warn(`SCHWAB_BACKFILL_ORDER_SKIP alert=${row.id} reason=${orderOutcome.reason}`);
           }
-          const canBookBackfillPosition =
-            !LIVE_SCHWAB_ORDERS_ENABLED ||
-            (orderOutcome.mode === "live" && orderOutcome.ok && !orderOutcome.rejected);
-          if (!canBookBackfillPosition) {
-            continue;
-          }
           const positionExpiry = spreadQ.spreadCommitExpiry ?? best.expirationDate;
           const existsOpen = await db.select({ id: backtestPositions.id })
             .from(backtestPositions)
@@ -7046,15 +7116,8 @@ async function buildEmitTradeWithExecution(
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
-    const canBookOpenPosition =
-      !LIVE_SCHWAB_ORDERS_ENABLED ||
-      (orderOutcome.mode === "live" && orderOutcome.ok && !orderOutcome.rejected);
 
-    if (!canBookOpenPosition) {
-      console.warn(
-        `OPEN_BOOK_SKIP_NO_SCHWAB_ORDER alert=${inserted.id} symbol=${trade.symbol} outcome=${orderOutcome.mode === "skipped" ? orderOutcome.reason : orderOutcome.mode === "live" ? orderOutcome.status : "unknown"}`,
-      );
-    } else if (!openBookRow) {
+    if (!openBookRow) {
       console.warn(
         `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_DEBIT_SPREAD_ONLY=0 to allow single-leg fallback`,
       );
@@ -8510,7 +8573,6 @@ async function buildEmitTradeWithExecution(
       // Re-pricing here on every poll would multiply Schwab option-quote fetches and hit rate limits;
       // the DB rows are at most ~1s old while the market is open.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      positions = await filterLiveVerifiedPositions(positions);
       const enriched = positions.map((p: any) => enrichPositionForDisplay(p));
       res.json(enriched);
     } catch (err) {
@@ -8554,7 +8616,6 @@ async function buildEmitTradeWithExecution(
       // Serve the marks the 1s position monitor already wrote to the DB (single live-quote engine);
       // avoids multiplying Schwab fetches per poll. Rows are at most ~1s old while the market is open.
       positions = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
-      positions = await filterLiveVerifiedPositions(positions);
       const enriched = positions.map((p: any) => enrichPositionForDisplay(p));
 
       res.json(summarizeTodayBacktest(enriched as any[]));
@@ -10524,6 +10585,16 @@ async function buildEmitTradeWithExecution(
       }
     })();
   }
+  void (async () => {
+    try {
+      const stats = await syncMissingBacktestPositionsForEtDate(todayET());
+      if (stats.created > 0) {
+        console.warn(`BACKTEST_STARTUP_SYNC ${JSON.stringify(stats)}`);
+      }
+    } catch (e) {
+      console.error(`BACKTEST_STARTUP_SYNC_FAIL ${(e as Error).message}`);
+    }
+  })();
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;
 }
