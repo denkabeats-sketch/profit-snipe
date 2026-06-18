@@ -6959,7 +6959,12 @@ async function buildEmitTradeWithExecution(
     const expiry = expiryLock || String(trade.expirationDate ?? "").trim();
     const optionType = optNorm as "CALL" | "PUT";
 
-    const spreadQuote = await quoteDebitSpreadForAlert(trade);
+    const preResolved = (trade as { _spreadResolved?: Awaited<ReturnType<typeof quoteDebitSpreadForAlert>> })
+      ._spreadResolved;
+    const spreadQuote =
+      preResolved != null && typeof preResolved === "object"
+        ? preResolved
+        : await quoteDebitSpreadForAlert(trade);
     const {
       usedDebitSpread,
       netDebitQuoted,
@@ -6977,19 +6982,18 @@ async function buildEmitTradeWithExecution(
       return false;
     }
 
-    const spreadOpen =
-      usedDebitSpread
-        ? validateSpreadOpenQuote({
-            naturalNet: netDebitQuoted,
-            midNet: netDebitMid,
-            minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
-          })
-        : null;
-    if (usedDebitSpread && (!spreadOpen || !spreadOpen.ok)) {
-      console.warn(
-        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=spread_quote_invalid detail=${spreadOpen && !spreadOpen.ok ? spreadOpen.reason : "missing"}`,
-      );
-      return false;
+    if (usedDebitSpread && preResolved == null) {
+      const spreadOpen = validateSpreadOpenQuote({
+        naturalNet: netDebitQuoted ?? netDebitMid,
+        midNet: netDebitMid ?? netDebitQuoted,
+        minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
+      });
+      if (!spreadOpen.ok) {
+        console.warn(
+          `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=spread_quote_invalid detail=${spreadOpen.reason}`,
+        );
+        return false;
+      }
     }
 
     const contractQty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
@@ -7047,8 +7051,8 @@ async function buildEmitTradeWithExecution(
         ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK} fill=${displayPremium} at=${liveEmittedAt.toISOString()}`
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
-    // Schwab orders must complete before we continue — fire-and-forget was dropping submissions.
-    const orderOutcome = await maybeAutoPaperOrderFromAlert({
+    // Do not await Schwab POST inside the scanner tick — 401/token refresh was blocking scannerTickRunning.
+    void maybeAutoPaperOrderFromAlert({
       id: inserted.id,
       symbol: trade.symbol,
       premium: tradeForInsert.premium ?? displayPremium,
@@ -7059,16 +7063,21 @@ async function buildEmitTradeWithExecution(
       expirationDate: spreadCommitExpiry ?? trade.expirationDate,
       optionType: trade.optionType,
       contracts: contractQty,
-    });
-    if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "skipped") {
-      console.error(
-        `SCHWAB_ORDER_COMMIT_FAIL alert=${inserted.id} symbol=${trade.symbol} reason=${orderOutcome.reason}`,
-      );
-    } else if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "live") {
-      console.warn(
-        `SCHWAB_ORDER_COMMIT_OK alert=${inserted.id} symbol=${trade.symbol} ok=${orderOutcome.ok} status=${orderOutcome.status} orderId=${orderOutcome.orderId}`,
-      );
-    }
+    })
+      .then((orderOutcome) => {
+        if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "skipped") {
+          console.error(
+            `SCHWAB_ORDER_COMMIT_FAIL alert=${inserted.id} symbol=${trade.symbol} reason=${orderOutcome.reason}`,
+          );
+        } else if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "live") {
+          console.warn(
+            `SCHWAB_ORDER_COMMIT_OK alert=${inserted.id} symbol=${trade.symbol} ok=${orderOutcome.ok} status=${orderOutcome.status} orderId=${orderOutcome.orderId}`,
+          );
+        }
+      })
+      .catch((e) => {
+        console.error(`SCHWAB_ORDER_COMMIT_FAIL alert=${inserted.id} symbol=${trade.symbol} ${(e as Error).message}`);
+      });
     const emitMs = liveEmittedAt.getTime();
     lastAlertTime[trade.symbol] = emitMs;
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -7096,11 +7105,9 @@ async function buildEmitTradeWithExecution(
     const rawEntryDebit =
       usedDebitSpread && bookNet != null
         ? bookNet
-        : spreadOpen?.ok
-          ? spreadOpen.midNet
-          : Number.isFinite(parseFloat(String(trade.premium ?? "0"))) && parseFloat(String(trade.premium ?? "0")) > 0
-            ? parseFloat(String(trade.premium ?? "0"))
-            : NaN;
+        : Number.isFinite(parseFloat(String(trade.premium ?? "0"))) && parseFloat(String(trade.premium ?? "0")) > 0
+          ? parseFloat(String(trade.premium ?? "0"))
+          : NaN;
 
     const entryPremiumNumber = Number.isFinite(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : NaN;
     // Entry + display = same Schwab spread mid snapshot → ~0% P&L at open.
