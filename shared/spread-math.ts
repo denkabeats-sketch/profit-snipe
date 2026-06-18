@@ -52,6 +52,27 @@ export function creditSpreadNaturalNet(soldLeg: SpreadLegQuote, boughtLeg: Sprea
   return net > 0 ? net : null;
 }
 
+/** Schwab order-entry vertical credit price: sold mid − bought mid. */
+export function creditSpreadMidNet(soldLeg: SpreadLegQuote, boughtLeg: SpreadLegQuote): number | null {
+  const sell = legMid(soldLeg?.bid, soldLeg?.ask);
+  const buy = legMid(boughtLeg?.bid, boughtLeg?.ask);
+  if (sell == null || buy == null) return null;
+  const net = sell - buy;
+  return net > 0 ? net : null;
+}
+
+/** Mark-to-market cost to close a credit spread: sold ask − bought bid. */
+export function creditSpreadNaturalMark(soldLeg: SpreadLegQuote, boughtLeg: SpreadLegQuote): number | null {
+  if (!soldLeg || !boughtLeg) return null;
+  const soldAsk = soldLeg.ask != null ? Number(soldLeg.ask) : NaN;
+  const boughtBid = boughtLeg.bid != null ? Number(boughtLeg.bid) : NaN;
+  if (!Number.isFinite(soldAsk) || !Number.isFinite(boughtBid) || soldAsk <= 0 || boughtBid <= 0) {
+    return null;
+  }
+  const mark = soldAsk - boughtBid;
+  return mark > 0 ? mark : 0.01;
+}
+
 /** Limit at mid when two-sided: long mid − short mid (Schwab order-entry vertical price). */
 export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   const buy = legMid(longLeg?.bid, longLeg?.ask);
@@ -118,6 +139,37 @@ export function simulateDebitSpreadEntryFill(
   }
 
   return { fillNet: naturalNet, fillKind: "natural", midNet, naturalNet, markNet };
+}
+
+export type CreditSpreadFillResult = DebitSpreadFillResult;
+
+/**
+ * Credit entry: limit at spread mid when two-sided; else natural (short bid − long ask).
+ * Exit marks elsewhere use creditSpreadNaturalMark (sold ask − bought bid).
+ */
+export function simulateCreditSpreadEntryFill(
+  soldLeg: SpreadLegQuote,
+  boughtLeg: SpreadLegQuote,
+): CreditSpreadFillResult | null {
+  const midNet = creditSpreadMidNet(soldLeg, boughtLeg);
+  const naturalNet = creditSpreadNaturalNet(soldLeg, boughtLeg);
+  const markNet = creditSpreadNaturalMark(soldLeg, boughtLeg);
+  if (naturalNet == null || naturalNet <= 0) return null;
+
+  if (midNet != null && midNet > 0 && spreadLegsTwoSided(soldLeg, boughtLeg)) {
+    const skew = spreadNaturalMidSkewPct(naturalNet, midNet);
+    if (skew == null || Math.abs(skew) <= SPREAD_MAX_NATURAL_MID_SKEW_PCT) {
+      return { fillNet: midNet, fillKind: "mid", midNet, naturalNet, markNet };
+    }
+  }
+
+  return { fillNet: naturalNet, fillKind: "natural", midNet, naturalNet, markNet };
+}
+
+/** Open-position P&L% from entry fill vs live spread mark (credit inverts vs debit). */
+export function spreadDisplayPnlPct(entry: number, current: number, isCredit: boolean): number {
+  if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(current)) return 0;
+  return isCredit ? ((entry - current) / entry) * 100 : ((current - entry) / entry) * 100;
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */

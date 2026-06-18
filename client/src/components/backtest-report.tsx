@@ -742,11 +742,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             const inv = debitOneContract(p.entryPrice);
                             const current = parseFloat(p.currentPrice as string ?? p.entryPrice as string ?? "0");
                             const isFlatFromEntry = entry > 0 && Math.abs(current - entry) < 0.005 && Math.abs(pnl) < 0.01;
-                            const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
+                            const displayDir = String(p.direction ?? p.optionType ?? "").toUpperCase();
                             return (
                               <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
                                 <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
-                                <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
+                                <td className="px-3 py-2"><span className={displayDir === "LONG" || displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "SHORT" || displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir === "CALL" ? "CALL" : displayDir === "PUT" ? "PUT" : displayDir}</span></td>
                                 <td className="px-3 py-2 text-muted-foreground">{strategyLabel[p.strategy] ?? p.strategy}</td>
                                 <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
                                 <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
@@ -814,11 +814,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           <tbody>
                             {stratPos.map(p => {
                               const pnl = parseFloat(p.pnlPct as string ?? "0");
-                              const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
+                              const displayDir = String(p.direction ?? p.optionType ?? "").toUpperCase();
                               return (
                                 <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
                                   <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
-                                  <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
+                                  <td className="px-3 py-2"><span className={displayDir === "LONG" || displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "SHORT" || displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir === "CALL" ? "CALL" : displayDir === "PUT" ? "PUT" : displayDir}</span></td>
                                   <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
                                   <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
