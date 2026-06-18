@@ -23,7 +23,7 @@ export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const ask = leg.ask != null ? Number(leg.ask) : NaN;
   if (Number.isFinite(ask) && ask > 0) return ask;
-  return null;
+  return legMid(leg.bid, leg.ask);
 }
 
 /** Short leg of a debit spread — receive the bid (Schwab/TOS natural sell). */
@@ -31,7 +31,7 @@ export function spreadLegSellPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const bid = leg.bid != null ? Number(leg.bid) : NaN;
   if (Number.isFinite(bid) && bid > 0) return bid;
-  return null;
+  return legMid(leg.bid, leg.ask);
 }
 
 /** Vertical debit limit: long ask − short bid (matches broker order entry). */
@@ -52,13 +52,25 @@ export function creditSpreadNaturalNet(soldLeg: SpreadLegQuote, boughtLeg: Sprea
   return net > 0 ? net : null;
 }
 
-/** Limit entry when both legs are two-sided: long mid − short mid. */
+/** Limit at mid when two-sided: long mid − short mid (Schwab order-entry vertical price). */
 export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   const buy = legMid(longLeg?.bid, longLeg?.ask);
   const sell = legMid(shortLeg?.bid, shortLeg?.ask);
   if (buy == null || sell == null) return null;
   const net = buy - sell;
   return net > 0 ? net : null;
+}
+
+/** Mark-to-market for an open debit spread: long bid − short ask (exit at bid). */
+export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  if (!longLeg || !shortLeg) return null;
+  const longBid = longLeg.bid != null ? Number(longLeg.bid) : NaN;
+  const shortAsk = shortLeg.ask != null ? Number(shortLeg.ask) : NaN;
+  if (!Number.isFinite(longBid) || !Number.isFinite(shortAsk) || longBid <= 0 || shortAsk <= 0) {
+    return null;
+  }
+  const mark = longBid - shortAsk;
+  return mark > 0 ? mark : 0.01;
 }
 
 export function spreadLegsTwoSided(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): boolean {
@@ -74,7 +86,7 @@ export function spreadLegsTwoSided(longLeg: SpreadLegQuote, shortLeg: SpreadLegQ
   );
 }
 
-/** Max wait for a passive limit at mid before lifting to ask (live paper model). */
+/** Max wait for passive limit at mid before lifting to ask. */
 export const SPREAD_MID_FILL_MAX_WAIT_MS = 10_000;
 
 export type DebitSpreadFillResult = {
@@ -83,17 +95,15 @@ export type DebitSpreadFillResult = {
   midNet: number | null;
   naturalNet: number | null;
   markNet: number | null;
-  fillTimeMs: number;
 };
 
 /**
- * Entry fill model: limit at mid for up to 10s when both legs are two-sided; else pay natural (ask−bid).
- * Exit marks use debitSpreadNaturalMark (long bid − short ask) elsewhere.
+ * Entry: limit at spread mid for up to 10s when both legs are two-sided; else pay natural (ask−bid).
+ * Exit marks elsewhere use debitSpreadNaturalMark (long bid − short ask).
  */
 export function simulateDebitSpreadEntryFill(
   longLeg: SpreadLegQuote,
   shortLeg: SpreadLegQuote,
-  maxWaitMs: number = SPREAD_MID_FILL_MAX_WAIT_MS,
 ): DebitSpreadFillResult | null {
   const midNet = debitSpreadMidNet(longLeg, shortLeg);
   const naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
@@ -103,37 +113,11 @@ export function simulateDebitSpreadEntryFill(
   if (midNet != null && midNet > 0 && spreadLegsTwoSided(longLeg, shortLeg)) {
     const skew = spreadNaturalMidSkewPct(naturalNet, midNet);
     if (skew == null || skew <= SPREAD_MAX_NATURAL_MID_SKEW_PCT) {
-      return {
-        fillNet: midNet,
-        fillKind: "mid",
-        midNet,
-        naturalNet,
-        markNet,
-        fillTimeMs: Math.min(maxWaitMs, 2500),
-      };
+      return { fillNet: midNet, fillKind: "mid", midNet, naturalNet, markNet };
     }
   }
 
-  return {
-    fillNet: naturalNet,
-    fillKind: "natural",
-    midNet,
-    naturalNet,
-    markNet,
-    fillTimeMs: maxWaitMs,
-  };
-}
-
-/** Mark-to-market for an open debit spread: long bid − short ask (natural exit). */
-export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  if (!longLeg || !shortLeg) return null;
-  const longBid = longLeg.bid != null ? Number(longLeg.bid) : NaN;
-  const shortAsk = shortLeg.ask != null ? Number(shortLeg.ask) : NaN;
-  if (!Number.isFinite(longBid) || !Number.isFinite(shortAsk) || longBid <= 0 || shortAsk <= 0) {
-    return null;
-  }
-  const mark = longBid - shortAsk;
-  return mark > 0 ? mark : 0.01;
+  return { fillNet: naturalNet, fillKind: "natural", midNet, naturalNet, markNet };
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */
@@ -162,11 +146,10 @@ export type SpreadOpenQuoteValidation =
   | { ok: true; naturalNet: number; midNet: number }
   | { ok: false; reason: string };
 
-/** Gate live book opens — natural (ask fill) and mid limit both quoted; natural not wildly above mid. */
+/** Gate live book opens — both legs quoted, mid ≥ minPremium, natural not wildly above mid. */
 export function validateSpreadOpenQuote(input: {
   naturalNet: number | null;
   midNet: number | null;
-  markNet?: number | null;
   minPremium: number;
   maxNaturalMidSkewPct?: number;
 }): SpreadOpenQuoteValidation {
@@ -174,22 +157,18 @@ export function validateSpreadOpenQuote(input: {
   const maxSkew = input.maxNaturalMidSkewPct ?? SPREAD_MAX_NATURAL_MID_SKEW_PCT;
   const natural = input.naturalNet != null ? Number(input.naturalNet) : NaN;
   const mid = input.midNet != null ? Number(input.midNet) : NaN;
-  const mark = input.markNet != null ? Number(input.markNet) : NaN;
 
-  if (!Number.isFinite(natural) || natural <= 0) {
-    return { ok: false, reason: "spread_natural_missing" };
-  }
-  if (natural < minPrem) {
-    return { ok: false, reason: "spread_natural_below_min" };
-  }
   if (!Number.isFinite(mid) || mid <= 0) {
     return { ok: false, reason: "spread_mid_missing" };
   }
   if (mid < minPrem) {
     return { ok: false, reason: "spread_mid_below_min" };
   }
-  if (Number.isFinite(mark) && mark > 0 && mark < minPrem * 0.5) {
-    return { ok: false, reason: "spread_mark_below_min" };
+  if (!Number.isFinite(natural) || natural <= 0) {
+    return { ok: false, reason: "spread_natural_missing" };
+  }
+  if (natural < minPrem) {
+    return { ok: false, reason: "spread_natural_below_min" };
   }
   const skew = spreadNaturalMidSkewPct(natural, mid);
   if (skew != null && skew > maxSkew) {
