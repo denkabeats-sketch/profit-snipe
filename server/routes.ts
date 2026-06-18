@@ -939,6 +939,25 @@ function resolveSchwabExecUserId(): number {
   return first != null ? Number(first) : 0;
 }
 
+async function resolveSchwabExecUserIdAsync(): Promise<number> {
+  const fromEnv = resolveSchwabExecUserId();
+  if (fromEnv > 0) return fromEnv;
+  await hydrateSchwabTokenMapFromState("default");
+  const fromMap = resolveSchwabExecUserId();
+  if (fromMap > 0) return fromMap;
+  await ensureRuntimeStateTable();
+  const rows = await db.execute(sql`
+    SELECT key FROM app_runtime_state
+    WHERE key LIKE 'schwab_tokens_user_%'
+    ORDER BY key ASC
+    LIMIT 1
+  `);
+  const list = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
+  const key = String(list[0]?.key ?? "");
+  const m = key.match(/^schwab_tokens_user_(\d+)$/);
+  return m ? Number(m[1]) : 0;
+}
+
 async function resolveSchwabAccountHash(userId: number, app: SchwabAppKind = "default"): Promise<string> {
   const fromEnv = String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim();
   if (fromEnv) return fromEnv;
@@ -1341,6 +1360,9 @@ async function recordPaperCloseFromPosition(params: {
 }
 
 async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
+  console.warn(
+    `BROKER_ORDER_ATTEMPT alert=${alert.id} symbol=${alert.symbol} mode=${BROKER_MODE} live=${LIVE_SCHWAB_ORDERS_ENABLED}`,
+  );
   const [meta] = await db
     .select({
       premium: optionTrades.premium,
@@ -1367,7 +1389,10 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
       fill = Number(meta?.premium ?? 0);
     }
   }
-  if (!Number.isFinite(fill) || fill <= 0) return;
+  if (!Number.isFinite(fill) || fill <= 0) {
+    console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=bad_fill premium=${String(alert.premium)}`);
+    return;
+  }
 
   const strat = String(meta?.strategy ?? "").toUpperCase();
   const isSpread = strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD";
@@ -1378,7 +1403,7 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
       return;
     }
     await hydrateSchwabTokenMapFromState("default");
-    const userId = resolveSchwabExecUserId();
+    const userId = await resolveSchwabExecUserIdAsync();
     if (!userId) {
       console.error(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=no_schwab_user set SCHWAB_EXEC_USER_ID`);
       return;
@@ -5663,7 +5688,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) {
         return res.status(400).json({ message: "Alert missing spread legs (strikes/expiry)" });
       }
-      const execUserId = resolveSchwabExecUserId() || userId;
+      const execUserId = (await resolveSchwabExecUserIdAsync()) || userId;
       try {
         await hydrateSchwabTokenMapFromState("default");
         const result = await submitSchwabVerticalDebitSpreadOrder({
@@ -6533,6 +6558,12 @@ async function buildEmitTradeWithExecution(
         ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK} fill=${displayPremium} at=${liveEmittedAt.toISOString()}`
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
+    // Real Schwab orders fire on alert commit — never gated behind position UI booking.
+    await maybeAutoPaperOrderFromAlert({
+      id: inserted.id,
+      symbol: trade.symbol,
+      premium: tradeForInsert.premium ?? displayPremium,
+    });
     const emitMs = liveEmittedAt.getTime();
     lastAlertTime[trade.symbol] = emitMs;
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -6596,8 +6627,6 @@ async function buildEmitTradeWithExecution(
         `OPEN_BOOK_SKIP_BAD_MARK symbol=${trade.symbol} alertId=${inserted.id} bad_premium=${skipBookPricing} bad_stock=${skipBookStock} rawDebit=${String(rawEntryDebit)} stock=${String(realStockNow)}`,
       );
     } else {
-    await maybeAutoPaperOrderFromAlert({ id: inserted.id, symbol: trade.symbol, premium: entryPremium });
-
     void appendTradeToSheet([
       trade.symbol,
       trade.expirationDate,
@@ -6687,7 +6716,11 @@ async function buildEmitTradeWithExecution(
         msg.includes("SCAN_QUALIFIED") ||
         msg.includes("FINAL_SELECTION") ||
         msg.includes("ALERT_EMITTED") ||
-        msg.includes("REJECT_REASON")
+        msg.includes("REJECT_REASON") ||
+        msg.includes("BROKER_ORDER_ATTEMPT") ||
+        msg.includes("BROKER_CFG") ||
+        msg.includes("SCHWAB_ORDER_") ||
+        msg.includes("SCHWAB_AUTO_ORDER")
       ) {
         originalLog(...args);
       }
@@ -9897,6 +9930,25 @@ async function buildEmitTradeWithExecution(
   });
 
   // Schwab API connectivity test endpoint
+  app.get("/api/debug/broker", async (_req, res) => {
+    try {
+      await hydrateSchwabTokenMapFromState("default");
+      const execUserId = await resolveSchwabExecUserIdAsync();
+      res.json({
+        brokerMode: BROKER_MODE,
+        liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
+        brokerModeEnv: process.env.BROKER_MODE ?? null,
+        allowLiveOrdersEnv: process.env.ALLOW_LIVE_ORDERS ?? null,
+        schwabExecUserId: execUserId > 0 ? execUserId : null,
+        schwabExecUserIdEnv: process.env.SCHWAB_EXEC_USER_ID ?? null,
+        schwabConnectedUsers: schwabTokensByUserId.size,
+        schwabAccountHashSet: !!String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: String((err as Error).message) });
+    }
+  });
+
   app.get("/api/debug/schwab", async (req, res) => {
     try {
       console.log("=== SCHWAB API CONNECTIVITY TEST ===");
@@ -9975,6 +10027,9 @@ async function buildEmitTradeWithExecution(
   });
 
   routesRegistrationComplete = true;
+  console.warn(
+    `BROKER_CFG mode=${BROKER_MODE} liveOrders=${LIVE_SCHWAB_ORDERS_ENABLED} brokerEnv=${process.env.BROKER_MODE ?? "live(default)"} allowLiveEnv=${process.env.ALLOW_LIVE_ORDERS ?? "true(default)"}`,
+  );
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;
 }
