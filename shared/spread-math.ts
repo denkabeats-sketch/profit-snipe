@@ -16,9 +16,29 @@ export function legMid(
   return (b + a) / 2;
 }
 
-type SpreadLegQuote = { bid?: number | null; ask?: number | null } | null | undefined;
+type SpreadLegQuote = { bid?: number | null; ask?: number | null; mark?: number | null } | null | undefined;
 
-/** Long leg of a debit spread — pay the ask (Schwab/TOS natural buy). */
+/** Schwab-published leg price (mark when present, else NBBO mid). */
+export function schwabLegPrice(leg: SpreadLegQuote): number | null {
+  if (!leg) return null;
+  const mark = leg.mark != null ? Number(leg.mark) : NaN;
+  if (Number.isFinite(mark) && mark > 0) return mark;
+  return legMid(leg.bid, leg.ask);
+}
+
+/**
+ * Vertical debit net from one Schwab quote snapshot — long leg price minus short leg price.
+ * Uses Schwab mark per leg when the API provides it (same basis as broker position marks).
+ */
+export function debitSpreadSchwabNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  const buy = schwabLegPrice(longLeg);
+  const sell = schwabLegPrice(shortLeg);
+  if (buy == null || sell == null) return null;
+  const net = buy - sell;
+  return net > 0 ? net : null;
+}
+
+/** Limit at mid when two-sided: long mid − short mid (fallback when Schwab mark absent). */
 export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const ask = leg.ask != null ? Number(leg.ask) : NaN;
@@ -73,7 +93,7 @@ export function creditSpreadNaturalMark(soldLeg: SpreadLegQuote, boughtLeg: Spre
   return mark > 0 ? mark : 0.01;
 }
 
-/** Limit at mid when two-sided: long mid − short mid (Schwab order-entry vertical price). */
+/** Limit at mid when two-sided: long mid − short mid (fallback when Schwab mark absent). */
 export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   const buy = legMid(longLeg?.bid, longLeg?.ask);
   const sell = legMid(shortLeg?.bid, shortLeg?.ask);

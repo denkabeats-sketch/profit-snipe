@@ -34,6 +34,7 @@ import {
   creditSpreadNaturalNet,
   debitSpreadNaturalMark,
   debitSpreadMidNet,
+  debitSpreadSchwabNet,
   creditSpreadMidNet,
   creditSpreadNaturalMark,
   simulateCreditSpreadEntryFill,
@@ -2479,7 +2480,7 @@ async function fetchSchwabOptionQuotesBatch(
     const quotedAtMs = Date.now();
     const symbols = chunk.map((p) => p.schwab).join(",");
     const json = await fetchSchwabJsonAnyUser(
-      `/marketdata/v1/quotes?symbols=${encodeURIComponent(symbols)}`,
+      `/marketdata/v1/quotes?symbols=${encodeURIComponent(symbols)}&fields=quote`,
     );
     if (!json) continue;
     for (const { occ, schwab } of chunk) {
@@ -2591,17 +2592,18 @@ async function quoteDebitSpreadForAlert(trade: {
       const shortLegQ = quoteMap.get(occShort) ?? null;
       const naturalNet = debitSpreadNaturalNet(longLegQ, shortLegQ);
       const mid = debitSpreadMidNet(longLegQ, shortLegQ);
+      const schwabNet = debitSpreadSchwabNet(longLegQ, shortLegQ);
+      const bookNet = schwabNet ?? mid;
       const openOk = validateSpreadOpenQuote({
         naturalNet,
-        midNet: mid,
+        midNet: bookNet,
         minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
       });
       if (openOk.ok) {
-        const fillSim = simulateDebitSpreadEntryFill(longLegQ, shortLegQ);
-        netDebitQuoted = openOk.naturalNet;
-        netDebitMid = openOk.midNet;
-        netFillQuoted = fillSim?.fillNet ?? openOk.midNet;
-        netMarkQuoted = fillSim?.markNet ?? debitSpreadNaturalMark(longLegQ, shortLegQ);
+        netDebitQuoted = naturalNet;
+        netDebitMid = bookNet;
+        netFillQuoted = bookNet;
+        netMarkQuoted = debitSpreadNaturalMark(longLegQ, shortLegQ);
         usedDebitSpread = true;
         spreadCommitShortK = shortK;
         spreadCommitExpiry = expiry;
@@ -4877,14 +4879,13 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           );
           continue;
         }
-        const spreadEntry =
-          spreadQ.netFillQuoted != null && spreadQ.netFillQuoted > 0
-            ? spreadQ.netFillQuoted.toFixed(4)
-            : spreadBackfillOk.naturalNet.toFixed(4);
-        const spreadCost =
-          spreadQ.netFillQuoted != null && spreadQ.netFillQuoted > 0
-            ? spreadQ.netFillQuoted * 100
-            : spreadBackfillOk.naturalNet * 100;
+        const bookNet = spreadQ.netDebitMid;
+        if (bookNet == null || !(bookNet > 0)) {
+          console.warn(`🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} reason=schwab_spread_quote_missing`);
+          continue;
+        }
+        const spreadEntry = bookNet.toFixed(4);
+        const spreadCost = bookNet * 100;
         const alreadyUsed = dailyCapitalUsed.get(tradeDate) ?? 0;
         if (alreadyUsed + spreadCost > 2_000) {
           skippedByCapitalCap++;
@@ -4918,7 +4919,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           premium: spreadEntry,
           tradeType: isCall ? "BUY" : "SELL",
           strategy: "DEBIT_SPREAD",
-          spreadNetDebit: spreadBackfillOk.naturalNet.toFixed(4),
+          spreadNetDebit: bookNet.toFixed(4),
           shortStrikePrice:
             spreadQ.spreadCommitShortK != null ? String(spreadQ.spreadCommitShortK.toFixed(2)) : undefined,
           stockPrice: String(S.toFixed(2)),
@@ -5456,7 +5457,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         let tokens = tok;
         try {
           const symbols = chunk.map((p) => p.schwab).join(",");
-          const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(symbols)}`;
+          const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(symbols)}&fields=quote`;
           const resp = await safeSchwabFetchWithAuthRetry({
             userId,
             appKind: app,
@@ -6346,28 +6347,24 @@ async function buildEmitTradeWithExecution(
   const spread = await quoteDebitSpreadForAlert(trade);
   const scannerPrem = parseFloat(String(trade.premium ?? "0"));
   const perContractUsd =
-    spread.usedDebitSpread && spread.netDebitQuoted != null && spread.netDebitQuoted > 0
-      ? spread.netDebitQuoted * 100
+    spread.usedDebitSpread && spread.netDebitMid != null && spread.netDebitMid > 0
+      ? spread.netDebitMid * 100
       : Number.isFinite(scannerPrem) && scannerPrem > 0
         ? scannerPrem * 100
         : 0;
   const contractQty = computeAlertContractQty(perContractUsd, dailyCapitalUsed);
   const displayPrem =
-    spread.usedDebitSpread && spread.netFillQuoted != null && spread.netFillQuoted > 0
-      ? spread.netFillQuoted
-      : spread.usedDebitSpread && spread.netDebitMid != null
-        ? spread.netDebitMid
-        : spread.usedDebitSpread && spread.netDebitQuoted != null
-          ? spread.netDebitQuoted
-          : scannerPrem;
+    spread.usedDebitSpread && spread.netDebitMid != null && spread.netDebitMid > 0
+      ? spread.netDebitMid
+      : scannerPrem;
 
   return {
     ...trade,
     contracts: contractQty,
     strategy: spread.usedDebitSpread ? "DEBIT_SPREAD" : String(trade.strategy ?? "SINGLE"),
     spreadNetDebit:
-      spread.usedDebitSpread && spread.netDebitQuoted != null
-        ? spread.netDebitQuoted.toFixed(4)
+      spread.usedDebitSpread && spread.netDebitMid != null
+        ? spread.netDebitMid.toFixed(4)
         : undefined,
     spreadWidth:
       spread.usedDebitSpread && spread.spreadWidth != null && spread.spreadWidth > 0
@@ -6498,16 +6495,10 @@ async function buildEmitTradeWithExecution(
     }
 
     const contractQty = Math.max(1, Math.min(30, Number(trade.contracts ?? 1) || 1));
-    const spreadFillNet =
-      netFillQuoted != null && netFillQuoted > 0
-        ? netFillQuoted
-        : spreadOpen?.ok
-          ? spreadOpen.midNet
-          : netDebitQuoted;
+    const bookNet =
+      usedDebitSpread && netDebitMid != null && netDebitMid > 0 ? netDebitMid : null;
     const displayPremium =
-      usedDebitSpread && spreadFillNet != null && spreadFillNet > 0
-        ? spreadFillNet
-        : parseFloat(String(trade.premium ?? "0"));
+      bookNet != null ? bookNet : parseFloat(String(trade.premium ?? "0"));
 
     const tradeForInsert = {
       ...trade,
@@ -6517,7 +6508,7 @@ async function buildEmitTradeWithExecution(
       shortStrikePrice:
         usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK.toFixed(2) : undefined,
       spreadNetDebit:
-        usedDebitSpread && netDebitQuoted != null ? netDebitQuoted.toFixed(4) : undefined,
+        bookNet != null ? bookNet.toFixed(4) : undefined,
       premium: Number.isFinite(displayPremium) && displayPremium > 0
         ? displayPremium.toFixed(4)
         : trade.premium,
@@ -6588,25 +6579,18 @@ async function buildEmitTradeWithExecution(
       }
     }
 
-    const scannerPremium = parseFloat(String(trade.premium ?? "0"));
-
     const rawEntryDebit =
-      usedDebitSpread && spreadFillNet != null && spreadFillNet > 0
-        ? spreadFillNet
+      usedDebitSpread && bookNet != null
+        ? bookNet
         : spreadOpen?.ok
           ? spreadOpen.midNet
-          : usedDebitSpread && netDebitQuoted != null && netDebitQuoted > 0
-            ? netDebitQuoted
-            : Number.isFinite(scannerPremium) && scannerPremium > 0
-              ? scannerPremium
-              : NaN;
+          : Number.isFinite(parseFloat(String(trade.premium ?? "0"))) && parseFloat(String(trade.premium ?? "0")) > 0
+            ? parseFloat(String(trade.premium ?? "0"))
+            : NaN;
 
     const entryPremiumNumber = Number.isFinite(rawEntryDebit) && rawEntryDebit > 0 ? rawEntryDebit : NaN;
-    // Schwab order-entry shows spread mid (1.40–1.42), not bid-side natural mark — match at open.
-    const openMarkNumber =
-      usedDebitSpread && netDebitMid != null && netDebitMid > 0
-        ? netDebitMid
-        : entryPremiumNumber;
+    // Entry + display = same Schwab spread mid snapshot → ~0% P&L at open.
+    const openMarkNumber = entryPremiumNumber;
     const skipBookPricing = !Number.isFinite(entryPremiumNumber) || entryPremiumNumber <= 0;
     const skipBookStock = !Number.isFinite(realStockNow) || !(realStockNow > 0);
     const entryPremium = Number.isFinite(entryPremiumNumber) ? entryPremiumNumber.toFixed(4) : "0.0000";
@@ -7164,12 +7148,14 @@ async function buildEmitTradeWithExecution(
           const longQ = batch.get(occLong) ?? null;
           const shortQ = batch.get(occShort) ?? null;
           const fillSim = simulateDebitSpreadEntryFill(longQ, shortQ);
-          if (fillSim) {
-            fillNet = fillSim.fillNet;
-            markNet =
-              fillSim.midNet ??
-              debitSpreadMidNet(longQ, shortQ) ??
-              fillNet;
+          const repaired =
+            debitSpreadSchwabNet(longQ, shortQ) ??
+            fillSim?.midNet ??
+            debitSpreadMidNet(longQ, shortQ) ??
+            fillSim?.fillNet;
+          if (repaired != null && Number.isFinite(repaired) && repaired > 0) {
+            fillNet = repaired;
+            markNet = repaired;
           }
         }
         if (!Number.isFinite(fillNet) || fillNet <= 0) {
@@ -7183,23 +7169,19 @@ async function buildEmitTradeWithExecution(
         const farFromFill =
           Number.isFinite(entryStored) &&
           entryStored > 0 &&
-          Math.abs(entryStored - fillNet) / fillNet > 0.03;
+          Math.abs(entryStored - fillNet) / fillNet > 0.01;
         const needsDebitRetag = wronglyTaggedCredit;
         if (!looksLikeLongLegOnly && !farFromFill && !needsDebitRetag) {
           spreadPnlBasisMidByPositionId.set(pid, fillNet);
           alertSpreadBasisByAlertId.set(alertId, fillNet);
           continue;
         }
-        const openPnl =
-          fillNet > 0 && Number.isFinite(markNet)
-            ? spreadDisplayPnlPct(fillNet, markNet, false).toFixed(2)
-            : "0.00";
         await db
           .update(backtestPositions)
           .set({
             entryPrice: fillNet.toFixed(4),
-            currentPrice: Number.isFinite(markNet) ? markNet.toFixed(4) : fillNet.toFixed(4),
-            pnlPct: openPnl,
+            currentPrice: fillNet.toFixed(4),
+            pnlPct: "0.00",
             ...(needsDebitRetag
               ? { strategy: "DEBIT_SPREAD", direction: "LONG" }
               : {}),
@@ -7462,24 +7444,27 @@ async function buildEmitTradeWithExecution(
       }
 
       const longForQuote =
-        longBid != null || longAsk != null
+        longBid != null || longAsk != null || longLeg?.mark != null
           ? {
               bid: longBid,
               ask: longAsk != null && longAsk > 0 ? longAsk : longBid,
+              mark: longLeg?.mark ?? null,
             }
           : null;
       const shortForQuote =
-        shortBid != null || shortAsk != null
+        shortBid != null || shortAsk != null || shortLeg?.mark != null
           ? {
               bid: shortBid != null && shortBid > 0 ? shortBid : shortAsk,
               ask: shortAsk,
+              mark: shortLeg?.mark ?? null,
             }
           : null;
 
       const isCredit = isCreditSpreadPosition(pos);
       const displayMid = isCredit
         ? creditSpreadMidNet(longForQuote, shortForQuote)
-        : debitSpreadMidNet(longForQuote, shortForQuote);
+        : debitSpreadSchwabNet(longForQuote, shortForQuote) ??
+          debitSpreadMidNet(longForQuote, shortForQuote);
       const exitMark = isCredit
         ? creditSpreadNaturalMark(longForQuote, shortForQuote) ??
           (longAsk != null && shortBid != null ? Math.max(0.01, longAsk - shortBid) : null)
@@ -9321,6 +9306,7 @@ async function buildEmitTradeWithExecution(
         return {
           bid: q.bid,
           ask: q.ask,
+          mark: q.mark,
           last: mid,
           mid,
           iv,
@@ -9340,6 +9326,7 @@ async function buildEmitTradeWithExecution(
       const debitWidth = spreadWidthUsd(debitBoughtStrike, debitSoldStrike);
 
       const creditNetNatural = creditSpreadNaturalNet(creditSoldLeg, creditBoughtLeg);
+      const debitNetSchwab = debitSpreadSchwabNet(debitBoughtLeg, debitSoldLeg);
       const debitNetNatural = debitSpreadNaturalNet(debitBoughtLeg, debitSoldLeg);
 
       const creditQuotesValid =
@@ -9347,18 +9334,19 @@ async function buildEmitTradeWithExecution(
         creditWidth > 0 &&
         creditNetNatural <= creditWidth * 1.05 + 0.01;
       const debitQuotesValid =
-        debitNetNatural != null &&
+        (debitNetSchwab != null || debitNetNatural != null) &&
         debitWidth > 0 &&
-        debitNetNatural <= debitWidth * 1.05 + 0.01;
+        (debitNetSchwab ?? debitNetNatural ?? 0) <= debitWidth * 1.05 + 0.01;
 
       const creditSpread =
         creditQuotesValid
           ? { ...creditSpreadMetrics(creditWidth, creditNetNatural!), legsComplete: true }
           : { spreadWidth: creditWidth, netCredit: 0, maxProfitUsd: 0, maxRiskUsd: 0, legsComplete: false };
 
+      const debitBookNet = debitNetSchwab ?? debitNetNatural;
       const debitSpread =
-        debitQuotesValid
-          ? { ...debitSpreadMetrics(debitWidth, debitNetNatural!), legsComplete: true }
+        debitQuotesValid && debitBookNet != null
+          ? { ...debitSpreadMetrics(debitWidth, debitBookNet), legsComplete: true }
           : { spreadWidth: debitWidth, netDebit: 0, maxRiskUsd: 0, maxProfitUsd: 0, legsComplete: false };
 
       const singleMid = mainLeg?.mid ?? null;
@@ -9395,7 +9383,7 @@ async function buildEmitTradeWithExecution(
         singleType,
         creditType,
         debitType,
-        pricingModel: "Schwab live natural (long ask / short bid)",
+        pricingModel: "Schwab live leg marks (long − short)",
         quotedAt: new Date(quoteAtMs).toISOString(),
         quotedAtMs: quoteAtMs,
         quoteSource: "schwab_batch",
