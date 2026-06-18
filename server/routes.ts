@@ -669,6 +669,44 @@ async function safeSchwabFetchWithAuthRetry(params: {
   return resp;
 }
 
+/** Trader API fetch (GET/POST) with token refresh on 401 — used for order placement. */
+async function schwabTraderFetchWithAuthRetry(input: {
+  userId: number;
+  appKind: SchwabAppKind;
+  url: string;
+  init?: RequestInit;
+}): Promise<globalThis.Response> {
+  const map = getSchwabTokenMap(input.appKind);
+  let tokens = await getValidSchwabTokensForUserGlobal(input.userId, input.appKind);
+
+  const doFetch = (tok: SchwabTokenSet) =>
+    fetch(input.url, {
+      ...input.init,
+      headers: {
+        Authorization: `Bearer ${tok.accessToken}`,
+        Accept: "application/json",
+        ...(input.init?.headers ?? {}),
+      },
+    });
+
+  let resp = await doFetch(tokens);
+  if (resp.status !== 401) return resp;
+
+  const errBody = await resp.text().catch(() => "");
+  console.warn(
+    `⚠️ Schwab trader 401 — refreshing and retrying once [user=${input.userId} app=${input.appKind}] ${errBody.slice(0, 120)}`,
+  );
+  tokens = await refreshSchwabTokensTopLevelLocked(input.userId, input.appKind, tokens, "401");
+  map.set(input.userId, tokens);
+  await saveSchwabTokensForUser(input.userId, tokens, input.appKind);
+  await sleep(150);
+  resp = await doFetch(tokens);
+  if (resp.status === 401) {
+    console.error(`❌ Schwab trader auth retry failed twice [user=${input.userId} app=${input.appKind}]`);
+  }
+  return resp;
+}
+
 async function getAnyValidSchwabAccessToken(): Promise<string | null> {
   if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
   if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
@@ -941,11 +979,12 @@ function resolveSchwabExecUserId(): number {
 }
 
 async function resolveSchwabExecUserIdAsync(): Promise<number> {
-  const fromEnv = resolveSchwabExecUserId();
-  if (fromEnv > 0) return fromEnv;
+  const envRaw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
+  if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
   await hydrateSchwabTokenMapFromState("default");
-  const fromMap = resolveSchwabExecUserId();
-  if (fromMap > 0) return fromMap;
+  for (const userId of schwabTokensByUserId.keys()) {
+    if (Number.isFinite(userId) && userId > 0) return userId;
+  }
   await ensureRuntimeStateTable();
   const rows = await db.execute(sql`
     SELECT key FROM app_runtime_state
@@ -1048,8 +1087,6 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
 }): Promise<SchwabOrderSubmitResult> {
   const app: SchwabAppKind = "default";
   const userId = input.userId;
-  const map = getSchwabTokenMap(app);
-  let tokens = await getValidSchwabTokensForUserGlobal(userId, app);
   const accountHash = await resolveSchwabAccountHash(userId, app);
   const body = buildSchwabVerticalDebitSpreadOrder(input);
   const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
@@ -1057,32 +1094,16 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
     `SCHWAB_ORDER_SUBMIT alert=${input.sourceAlertId} symbol=${input.symbol} ${input.optionType} ` +
       `${input.longStrike}/${input.shortStrike} qty=${body.orderLegCollection[0].quantity} limit=${body.price}`,
   );
-  let postResp = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${tokens.accessToken}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
+  const postResp = await schwabTraderFetchWithAuthRetry({
+    userId,
+    appKind: app,
+    url,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
   });
-  if (postResp.status === 401) {
-    const errText = await postResp.text().catch(() => "");
-    if (/invalid_token/i.test(errText)) {
-      tokens = await refreshSchwabTokensTopLevelLocked(userId, app, tokens, "401");
-      map.set(userId, tokens);
-      await saveSchwabTokensForUser(userId, tokens, app);
-      postResp = await fetch(url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${tokens.accessToken}`,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify(body),
-      });
-    }
-  }
   const location = postResp.headers.get("location") ?? "";
   const orderIdMatch = location.match(/orders\/(\d+)/i);
   const orderId = orderIdMatch?.[1] ?? crypto.randomBytes(8).toString("hex");
@@ -1655,7 +1676,9 @@ async function maybeAutoPaperOrderFromAlert(alert: {
     const opt = String(alert.optionType ?? meta?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
     const qty = Math.max(1, Number(alert.contracts ?? meta?.contracts ?? 1) || 1);
     if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) {
-      console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=missing_spread_legs`);
+      console.warn(
+        `SCHWAB_ORDER_SKIP alert=${alert.id} reason=missing_spread_legs long=${longK} short=${shortK} expiry=${expiry} strat=${strat}`,
+      );
       return { mode: "skipped", reason: "missing_spread_legs" };
     }
     try {
@@ -1789,12 +1812,19 @@ function toPaperOrder(row: any): PaperOrder {
   };
 }
 
-async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: string; alerts: number; existing: number; created: number; missingAfter: number }> {
+async function syncMissingBrokerOrdersForEtDate(etDate: string): Promise<{ date: string; alerts: number; existing: number; created: number; missingAfter: number }> {
   const alerts = await db
     .select({
       id: optionTrades.id,
       symbol: optionTrades.symbol,
       premium: optionTrades.premium,
+      spreadNetDebit: optionTrades.spreadNetDebit,
+      strategy: optionTrades.strategy,
+      strikePrice: optionTrades.strikePrice,
+      shortStrikePrice: optionTrades.shortStrikePrice,
+      expirationDate: optionTrades.expirationDate,
+      optionType: optionTrades.optionType,
+      contracts: optionTrades.contracts,
     })
     .from(optionTrades)
     .where(and(sql`DATE((${optionTrades.timestamp} AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')) = ${etDate}`, optionTradeIsVisible()));
@@ -1815,8 +1845,26 @@ async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: 
     const alertId = Number(a.id);
     if (!Number.isFinite(alertId) || alertId <= 0) continue;
     if (existingSet.has(alertId)) continue;
-    await maybeAutoPaperOrderFromAlert({ id: alertId, symbol: String(a.symbol), premium: a.premium });
-    created++;
+    const strat = String(a.strategy ?? "").toUpperCase();
+    if (LIVE_SCHWAB_ORDERS_ENABLED && strat !== "DEBIT_SPREAD" && strat !== "CREDIT_SPREAD") {
+      continue;
+    }
+    const premium = a.spreadNetDebit ?? a.premium;
+    const outcome = await maybeAutoPaperOrderFromAlert({
+      id: alertId,
+      symbol: String(a.symbol),
+      premium,
+      longStrike: a.strikePrice,
+      shortStrike: a.shortStrikePrice,
+      expirationDate: a.expirationDate,
+      optionType: a.optionType,
+      contracts: a.contracts,
+    });
+    if (outcome.mode === "live" || outcome.mode === "paper") {
+      created++;
+    } else {
+      console.warn(`SCHWAB_ORDER_SYNC_SKIP alert=${alertId} reason=${outcome.reason}`);
+    }
   }
 
   const refreshedRows = await db
@@ -1834,6 +1882,8 @@ async function syncMissingPaperOrdersForEtDate(etDate: string): Promise<{ date: 
     missingAfter,
   };
 }
+
+const syncMissingPaperOrdersForEtDate = syncMissingBrokerOrdersForEtDate;
 
 // ---------------------------------------------------------------------------
 // VIX
@@ -5199,7 +5249,20 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           timestamp: new Date(barEnd),
         } as any);
         if (row) {
-          void maybeAutoPaperOrderFromAlert({ id: row.id, symbol, premium: spreadEntry });
+          const orderOutcome = await maybeAutoPaperOrderFromAlert({
+            id: row.id,
+            symbol,
+            premium: spreadEntry,
+            longStrike: String(best.strikePrice.toFixed(2)),
+            shortStrike:
+              spreadQ.spreadCommitShortK != null ? String(spreadQ.spreadCommitShortK.toFixed(2)) : undefined,
+            expirationDate: spreadQ.spreadCommitExpiry ?? best.expirationDate,
+            optionType: isCall ? "CALL" : "PUT",
+            contracts: 1,
+          });
+          if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "skipped") {
+            console.warn(`SCHWAB_BACKFILL_ORDER_SKIP alert=${row.id} reason=${orderOutcome.reason}`);
+          }
           const positionExpiry = spreadQ.spreadCommitExpiry ?? best.expirationDate;
           const existsOpen = await db.select({ id: backtestPositions.id })
             .from(backtestPositions)
@@ -6065,11 +6128,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
     const userId = (req.user as { id: number }).id;
-    if (BROKER_MODE === "paper") {
+    if (BROKER_MODE === "paper" || LIVE_SCHWAB_ORDERS_ENABLED) {
       try {
-        await syncMissingPaperOrdersForEtDate(todayET());
+        await syncMissingBrokerOrdersForEtDate(todayET());
       } catch (e) {
-        console.warn("Paper order sync-today failed:", String(e));
+        console.warn("Broker order sync-today failed:", String(e));
       }
     }
     const includeAll = String(req.query?.all ?? "").toLowerCase() === "1" || String(req.query?.all ?? "").toLowerCase() === "true";
@@ -6819,17 +6882,27 @@ async function buildEmitTradeWithExecution(
         ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK} fill=${displayPremium} at=${liveEmittedAt.toISOString()}`
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
-    // Schwab orders run in parallel — backtest/positions always book for local tracking.
-    void maybeAutoPaperOrderFromAlert({
+    // Schwab orders must complete before we continue — fire-and-forget was dropping submissions.
+    const orderOutcome = await maybeAutoPaperOrderFromAlert({
       id: inserted.id,
       symbol: trade.symbol,
       premium: tradeForInsert.premium ?? displayPremium,
       longStrike: trade.strikePrice,
-      shortStrike: spreadCommitShortK,
+      shortStrike:
+        usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK.toFixed(2) : undefined,
       expirationDate: spreadCommitExpiry ?? trade.expirationDate,
       optionType: trade.optionType,
       contracts: contractQty,
     });
+    if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "skipped") {
+      console.error(
+        `SCHWAB_ORDER_COMMIT_FAIL alert=${inserted.id} symbol=${trade.symbol} reason=${orderOutcome.reason}`,
+      );
+    } else if (LIVE_SCHWAB_ORDERS_ENABLED && orderOutcome.mode === "live") {
+      console.warn(
+        `SCHWAB_ORDER_COMMIT_OK alert=${inserted.id} symbol=${trade.symbol} ok=${orderOutcome.ok} status=${orderOutcome.status} orderId=${orderOutcome.orderId}`,
+      );
+    }
     const emitMs = liveEmittedAt.getTime();
     lastAlertTime[trade.symbol] = emitMs;
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -10293,6 +10366,20 @@ async function buildEmitTradeWithExecution(
   console.warn(
     `BROKER_CFG mode=${BROKER_MODE} liveOrders=${LIVE_SCHWAB_ORDERS_ENABLED} brokerEnv=${process.env.BROKER_MODE ?? "live(default)"} allowLiveEnv=${process.env.ALLOW_LIVE_ORDERS ?? "true(default)"}`,
   );
+  if (LIVE_SCHWAB_ORDERS_ENABLED) {
+    void (async () => {
+      try {
+        await hydrateSchwabTokenMapFromState("default");
+        const execUserId = await resolveSchwabExecUserIdAsync();
+        const stats = await syncMissingBrokerOrdersForEtDate(todayET());
+        console.warn(
+          `SCHWAB_ORDER_STARTUP_SYNC execUserId=${execUserId || "none"} ${JSON.stringify(stats)}`,
+        );
+      } catch (e) {
+        console.error(`SCHWAB_ORDER_STARTUP_SYNC_FAIL ${(e as Error).message}`);
+      }
+    })();
+  }
   console.log(`Routes registered (alert/capital bundle ${ALERT_SYSTEM_VERSION})`);
   return httpServer;
 }
