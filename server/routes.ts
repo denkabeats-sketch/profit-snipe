@@ -2215,7 +2215,7 @@ async function fetchSchwabOptionQuotesBatch(
   return out;
 }
 
-/** Quote vertical spread (debit for CALL, credit for PUT) for alert emit + commit + backfill. */
+/** Quote debit vertical spread for alert emit + commit + backfill (CALL and PUT bear-put). */
 async function quoteDebitSpreadForAlert(trade: {
   symbol: string;
   strikePrice: string | number;
@@ -2226,8 +2226,6 @@ async function quoteDebitSpreadForAlert(trade: {
   shortStrikePrice?: string | number;
 }): Promise<{
   usedDebitSpread: boolean;
-  /** PUT alerts are bull/bear credit verticals; CALL alerts are debit verticals. */
-  isCreditSpread: boolean;
   netDebitQuoted: number | null;
   /** Mid−mid spread at quote time. */
   netDebitMid: number | null;
@@ -2244,7 +2242,6 @@ async function quoteDebitSpreadForAlert(trade: {
   const optionType = (
     String(trade.optionType ?? "").toUpperCase().startsWith("C") ? "CALL" : "PUT"
   ) as "CALL" | "PUT";
-  const isCreditSpread = optionType === "PUT";
   let usedDebitSpread = false;
   let spreadCommitShortK: number | null = null;
   let spreadCommitExpiry: string | null = null;
@@ -2257,7 +2254,6 @@ async function quoteDebitSpreadForAlert(trade: {
   if (!liveDebitSpreadExecutionEnabled() || !Number.isFinite(strikeNum) || strikeNum <= 0 || !expiry) {
     return {
       usedDebitSpread,
-      isCreditSpread,
       netDebitQuoted,
       netDebitMid,
       netFillQuoted,
@@ -2315,27 +2311,19 @@ async function quoteDebitSpreadForAlert(trade: {
       const shortK = shortPick.strikePrice;
       const occShort = buildOccTicker(trade.symbol, shortK, expiry, optionType);
       const shortLegQ = quoteMap.get(occShort) ?? null;
-      const naturalNet = isCreditSpread
-        ? creditSpreadNaturalNet(longLegQ, shortLegQ)
-        : debitSpreadNaturalNet(longLegQ, shortLegQ);
-      const mid = isCreditSpread
-        ? creditSpreadMidNet(longLegQ, shortLegQ)
-        : debitSpreadMidNet(longLegQ, shortLegQ);
+      const naturalNet = debitSpreadNaturalNet(longLegQ, shortLegQ);
+      const mid = debitSpreadMidNet(longLegQ, shortLegQ);
       const openOk = validateSpreadOpenQuote({
         naturalNet,
         midNet: mid,
         minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
       });
       if (openOk.ok) {
-        const fillSim = isCreditSpread
-          ? simulateCreditSpreadEntryFill(longLegQ, shortLegQ)
-          : simulateDebitSpreadEntryFill(longLegQ, shortLegQ);
+        const fillSim = simulateDebitSpreadEntryFill(longLegQ, shortLegQ);
         netDebitQuoted = openOk.naturalNet;
         netDebitMid = openOk.midNet;
         netFillQuoted = fillSim?.fillNet ?? openOk.midNet;
-        netMarkQuoted = isCreditSpread
-          ? fillSim?.markNet ?? creditSpreadNaturalMark(longLegQ, shortLegQ)
-          : fillSim?.markNet ?? debitSpreadNaturalMark(longLegQ, shortLegQ);
+        netMarkQuoted = fillSim?.markNet ?? debitSpreadNaturalMark(longLegQ, shortLegQ);
         usedDebitSpread = true;
         spreadCommitShortK = shortK;
         spreadCommitExpiry = expiry;
@@ -2345,16 +2333,15 @@ async function quoteDebitSpreadForAlert(trade: {
     }
     if (!usedDebitSpread && orderedShorts.length > 0) {
       console.warn(
-        `${isCreditSpread ? "CREDIT" : "DEBIT"}_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} expiry=${expiry} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
+        `DEBIT_SPREAD_QUOTE_FAIL symbol=${trade.symbol} long=${strikeNum} expiry=${expiry} tried_shorts=${shortLegCandidates.map((c) => c.strikePrice).join(",")}`,
       );
     }
   } catch (e) {
-    console.warn(`${isCreditSpread ? "CREDIT" : "DEBIT"}_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
+    console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
   }
 
   return {
     usedDebitSpread,
-    isCreditSpread,
     netDebitQuoted,
     netDebitMid,
     netFillQuoted,
@@ -2764,8 +2751,7 @@ function normalizeClosedPositionDisplayPnl(p: any): any {
   const exit = toNum(p.exitPrice ?? p.currentPrice);
   if (entry <= 0 || !Number.isFinite(exit)) return p;
   const isCredit =
-    String(p.strategy ?? "").toUpperCase() === "CREDIT_SPREAD" ||
-    String(p.direction ?? "").toUpperCase() === "SHORT";
+    String(p.strategy ?? "").toUpperCase() === "CREDIT_SPREAD";
   const pnl = spreadDisplayPnlPct(entry, exit, isCredit);
   return { ...p, pnlPct: pnl.toFixed(2) };
 }
@@ -4617,9 +4603,8 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           spreadQ.netFillQuoted != null && spreadQ.netFillQuoted > 0
             ? spreadQ.netFillQuoted.toFixed(4)
             : spreadBackfillOk.naturalNet.toFixed(4);
-        const spreadCost = !isCall && spreadQ.spreadWidth != null && spreadQ.spreadWidth > 0
-          ? Math.max(0, spreadQ.spreadWidth - spreadBackfillOk.midNet) * 100
-          : spreadQ.netFillQuoted != null && spreadQ.netFillQuoted > 0
+        const spreadCost =
+          spreadQ.netFillQuoted != null && spreadQ.netFillQuoted > 0
             ? spreadQ.netFillQuoted * 100
             : spreadBackfillOk.naturalNet * 100;
         const alreadyUsed = dailyCapitalUsed.get(tradeDate) ?? 0;
@@ -4654,7 +4639,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           gamma: String(gammaRow.toFixed(4)),
           premium: spreadEntry,
           tradeType: isCall ? "BUY" : "SELL",
-          strategy: isCall ? "DEBIT_SPREAD" : "CREDIT_SPREAD",
+          strategy: "DEBIT_SPREAD",
           spreadNetDebit: spreadBackfillOk.naturalNet.toFixed(4),
           shortStrikePrice:
             spreadQ.spreadCommitShortK != null ? String(spreadQ.spreadCommitShortK.toFixed(2)) : undefined,
@@ -4684,8 +4669,8 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
             await storage.insertBacktestPosition({
               alertId: row.id,
               symbol,
-              direction: isCall ? "LONG" : "SHORT",
-              strategy: isCall ? "DEBIT_SPREAD" : "CREDIT_SPREAD",
+              direction: "LONG",
+              strategy: "DEBIT_SPREAD",
               strikePrice: String(best.strikePrice.toFixed(2)),
               shortStrikePrice:
                 spreadQ.spreadCommitShortK != null ? String(spreadQ.spreadCommitShortK.toFixed(2)) : null,
@@ -6034,11 +6019,7 @@ async function buildEmitTradeWithExecution(
   return {
     ...trade,
     contracts: contractQty,
-    strategy: spread.usedDebitSpread
-      ? spread.isCreditSpread
-        ? "CREDIT_SPREAD"
-        : "DEBIT_SPREAD"
-      : String(trade.strategy ?? "SINGLE"),
+    strategy: spread.usedDebitSpread ? "DEBIT_SPREAD" : String(trade.strategy ?? "SINGLE"),
     spreadNetDebit:
       spread.usedDebitSpread && spread.netDebitQuoted != null
         ? spread.netDebitQuoted.toFixed(4)
@@ -6046,10 +6027,6 @@ async function buildEmitTradeWithExecution(
     spreadWidth:
       spread.usedDebitSpread && spread.spreadWidth != null && spread.spreadWidth > 0
         ? spread.spreadWidth
-        : undefined,
-    netCredit:
-      spread.usedDebitSpread && spread.isCreditSpread && spread.netFillQuoted != null
-        ? spread.netFillQuoted
         : undefined,
     shortStrikePrice:
       spread.spreadCommitShortK != null ? spread.spreadCommitShortK.toFixed(2) : trade.shortStrikePrice,
@@ -6145,7 +6122,6 @@ async function buildEmitTradeWithExecution(
     const spreadQuote = await quoteDebitSpreadForAlert(trade);
     const {
       usedDebitSpread,
-      isCreditSpread,
       netDebitQuoted,
       netDebitMid,
       netFillQuoted,
@@ -6192,11 +6168,7 @@ async function buildEmitTradeWithExecution(
       ...trade,
       optionType,
       contracts: contractQty,
-      strategy: usedDebitSpread
-        ? isCreditSpread
-          ? "CREDIT_SPREAD"
-          : "DEBIT_SPREAD"
-        : String(trade.strategy ?? "SINGLE"),
+      strategy: usedDebitSpread ? "DEBIT_SPREAD" : String(trade.strategy ?? "SINGLE"),
       shortStrikePrice:
         usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK.toFixed(2) : undefined,
       spreadNetDebit:
@@ -6238,7 +6210,7 @@ async function buildEmitTradeWithExecution(
     });
     console.warn(
       usedDebitSpread && spreadCommitShortK != null
-        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=${isCreditSpread ? "credit_spread" : "debit_spread"} short=${spreadCommitShortK} fill=${displayPremium} at=${liveEmittedAt.toISOString()}`
+        ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK} fill=${displayPremium} at=${liveEmittedAt.toISOString()}`
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
     const emitMs = liveEmittedAt.getTime();
@@ -6249,7 +6221,7 @@ async function buildEmitTradeWithExecution(
       lastEmitBarEndByCooldownKey.set(cooldownKey, barEndMs);
     }
 
-    const direction = usedDebitSpread && isCreditSpread ? "SHORT" : "LONG";
+    const direction = "LONG";
     const livePrices = await fetchLivePrices();
     let realStockNow = livePrices[trade.symbol];
     if (!Number.isFinite(realStockNow) || !(realStockNow > 0)) {
@@ -6290,14 +6262,10 @@ async function buildEmitTradeWithExecution(
     const openMarkPremium = Number.isFinite(openMarkNumber) ? openMarkNumber.toFixed(4) : entryPremium;
     const openPnlPct =
       Number.isFinite(entryPremiumNumber) && entryPremiumNumber > 0 && Number.isFinite(openMarkNumber)
-        ? spreadDisplayPnlPct(entryPremiumNumber, openMarkNumber, isCreditSpread).toFixed(2)
+        ? spreadDisplayPnlPct(entryPremiumNumber, openMarkNumber, false).toFixed(2)
         : "0";
 
-    const positionStrategy = usedDebitSpread
-      ? isCreditSpread
-        ? "CREDIT_SPREAD"
-        : "DEBIT_SPREAD"
-      : "SINGLE";
+    const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
     if (!openBookRow) {
       console.warn(
@@ -6377,7 +6345,7 @@ async function buildEmitTradeWithExecution(
       }
       console.log(
         usedDebitSpread && spreadCommitShortK != null
-          ? `📊 Live opened (${isCreditSpread ? "credit" : "debit"} spread) ${direction} ${trade.symbol} ${trade.optionType} net ~$${entryPremium} strike ${trade.strikePrice} short ${spreadCommitShortK} stock $${realStockNow.toFixed(2)}`
+          ? `📊 Live opened (debit spread) ${direction} ${trade.symbol} ${trade.optionType} net ~$${entryPremium} strike ${trade.strikePrice} short ${spreadCommitShortK} stock $${realStockNow.toFixed(2)}`
           : `📊 Backtest opened (live): ${direction} ${trade.symbol} ${trade.optionType} @ $${entryPremium} (stock $${realStockNow.toFixed(2)})`,
       );
     }
@@ -6815,7 +6783,7 @@ async function buildEmitTradeWithExecution(
         const shortK = parseFloat(String(p.shortStrikePrice ?? ""));
         const width = spreadWidthUsd(longK, shortK);
         const entryStored = parseFloat(String(p.entryPrice ?? ""));
-        const isCredit = isCreditSpreadPosition(p);
+        const wronglyTaggedCredit = String(p.strategy ?? "").toUpperCase() === "CREDIT_SPREAD";
         const [alertRow] = await db
           .select({
             spreadNetDebit: optionTrades.spreadNetDebit,
@@ -6842,14 +6810,12 @@ async function buildEmitTradeWithExecution(
           const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
           const longQ = batch.get(occLong) ?? null;
           const shortQ = batch.get(occShort) ?? null;
-          const fillSim = isCredit
-            ? simulateCreditSpreadEntryFill(longQ, shortQ)
-            : simulateDebitSpreadEntryFill(longQ, shortQ);
+          const fillSim = simulateDebitSpreadEntryFill(longQ, shortQ);
           if (fillSim) {
             fillNet = fillSim.fillNet;
             markNet =
               fillSim.midNet ??
-              (isCredit ? creditSpreadMidNet(longQ, shortQ) : debitSpreadMidNet(longQ, shortQ)) ??
+              debitSpreadMidNet(longQ, shortQ) ??
               fillNet;
           }
         }
@@ -6865,18 +6831,15 @@ async function buildEmitTradeWithExecution(
           Number.isFinite(entryStored) &&
           entryStored > 0 &&
           Math.abs(entryStored - fillNet) / fillNet > 0.03;
-        const needsStrategyFix =
-          isCredit &&
-          (String(p.strategy ?? "").toUpperCase() !== "CREDIT_SPREAD" ||
-            String(p.direction ?? "").toUpperCase() !== "SHORT");
-        if (!looksLikeLongLegOnly && !farFromFill && !needsStrategyFix) {
+        const needsDebitRetag = wronglyTaggedCredit;
+        if (!looksLikeLongLegOnly && !farFromFill && !needsDebitRetag) {
           spreadPnlBasisMidByPositionId.set(pid, fillNet);
           alertSpreadBasisByAlertId.set(alertId, fillNet);
           continue;
         }
         const openPnl =
           fillNet > 0 && Number.isFinite(markNet)
-            ? spreadDisplayPnlPct(fillNet, markNet, isCredit).toFixed(2)
+            ? spreadDisplayPnlPct(fillNet, markNet, false).toFixed(2)
             : "0.00";
         await db
           .update(backtestPositions)
@@ -6884,8 +6847,8 @@ async function buildEmitTradeWithExecution(
             entryPrice: fillNet.toFixed(4),
             currentPrice: Number.isFinite(markNet) ? markNet.toFixed(4) : fillNet.toFixed(4),
             pnlPct: openPnl,
-            ...(needsStrategyFix
-              ? { strategy: "CREDIT_SPREAD", direction: "SHORT" }
+            ...(needsDebitRetag
+              ? { strategy: "DEBIT_SPREAD", direction: "LONG" }
               : {}),
           })
           .where(eq(backtestPositions.id, pid));
@@ -6893,7 +6856,7 @@ async function buildEmitTradeWithExecution(
         alertSpreadBasisByAlertId.set(alertId, fillNet);
         spreadLegMidByPositionId.delete(pid);
         console.warn(
-          `REPAIR_SPREAD_ENTRY id=${pid} symbol=${p.symbol} old=${entryStored.toFixed(4)} fill=${fillNet.toFixed(4)} mark=${Number.isFinite(markNet) ? markNet.toFixed(4) : "?"} width=${width.toFixed(2)}`,
+          `REPAIR_SPREAD_ENTRY id=${pid} symbol=${p.symbol} old=${entryStored.toFixed(4)} fill=${fillNet.toFixed(4)} mark=${Number.isFinite(markNet) ? markNet.toFixed(4) : "?"} width=${width.toFixed(2)}${needsDebitRetag ? " retag=CREDIT→DEBIT" : ""}`,
         );
       }
     } catch (e) {
@@ -6973,16 +6936,8 @@ async function buildEmitTradeWithExecution(
 
   function isCreditSpreadPosition(pos: {
     strategy?: string | null;
-    direction?: string | null;
-    optionType?: string | null;
   }): boolean {
-    const strat = String(pos.strategy ?? "").toUpperCase();
-    if (strat === "CREDIT_SPREAD") return true;
-    if (strat === "DEBIT_SPREAD") {
-      return String(pos.optionType ?? "").toUpperCase().startsWith("P");
-    }
-    if (String(pos.direction ?? "").toUpperCase() === "SHORT") return true;
-    return String(pos.optionType ?? "").toUpperCase().startsWith("P");
+    return String(pos.strategy ?? "").toUpperCase() === "CREDIT_SPREAD";
   }
 
   function quoteOccTickersForPosition(pos: {
