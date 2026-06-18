@@ -848,8 +848,12 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
   }
 }
 type BrokerMode = "paper" | "live";
-const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live" ? "live" : "paper";
-const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
+/** Default live — set BROKER_MODE=paper to simulate fills only. */
+const BROKER_MODE: BrokerMode =
+  String(process.env.BROKER_MODE ?? "live").toLowerCase() === "paper" ? "paper" : "live";
+/** Submit real Schwab Trader API orders when live (set ALLOW_LIVE_ORDERS=false to disable). */
+const LIVE_SCHWAB_ORDERS_ENABLED =
+  BROKER_MODE === "live" && String(process.env.ALLOW_LIVE_ORDERS ?? "true").toLowerCase() !== "false";
 
 type PaperOrder = {
   id: string;
@@ -859,7 +863,7 @@ type PaperOrder = {
   quantity: number;
   orderType: "MARKET" | "LIMIT";
   limitPrice: number | null;
-  status: "FILLED";
+  status: string;
   fillPrice: number;
   createdAt: string;
   sourceAlertId: number;
@@ -880,7 +884,7 @@ const RUN_START_KEY = "backtest_run_started_at";
 const SESSION_ET_RESET_KEY = "last_et_session_reset_ymd";
 const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
 const SCHWAB_PAPER_TOKEN_KEY_PREFIX = "schwab_paper_tokens_user_";
-async function recordPaperOrder(order: PaperOrder) {
+async function recordBrokerOrder(order: PaperOrder) {
   await db.insert(brokerPaperOrders).values({
     id: order.id,
     userId: order.userId,
@@ -895,8 +899,196 @@ async function recordPaperOrder(order: PaperOrder) {
   } as any);
 }
 
+const recordPaperOrder = recordBrokerOrder;
+
 function quantizePrice(px: number): number {
   return Number(px.toFixed(4));
+}
+
+function schwabOrderPrice(px: number): number {
+  return Number(px.toFixed(2));
+}
+
+async function getValidSchwabTokensForUserGlobal(
+  userId: number,
+  app: SchwabAppKind = "default",
+): Promise<SchwabTokenSet> {
+  if (schwabTokensByUserId.size === 0 && app === "default") await hydrateSchwabTokenMapFromState("default");
+  const map = getSchwabTokenMap(app);
+  let current = map.get(userId);
+  if (!current) {
+    const stored = await loadSchwabTokensForUser(userId, app);
+    if (stored) {
+      map.set(userId, stored);
+      current = stored;
+    }
+  }
+  if (!current) throw new Error(`Schwab not connected for user ${userId} (${app})`);
+  if (Date.now() < current.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) return current;
+  const refreshed = await refreshSchwabTokensTopLevelLocked(userId, app, current, "precall");
+  map.set(userId, refreshed);
+  await saveSchwabTokensForUser(userId, refreshed, app);
+  return refreshed;
+}
+
+function resolveSchwabExecUserId(): number {
+  const raw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
+  if (Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  if (schwabTokensByUserId.size === 0) return 0;
+  const first = schwabTokensByUserId.keys().next().value;
+  return first != null ? Number(first) : 0;
+}
+
+async function resolveSchwabAccountHash(userId: number, app: SchwabAppKind = "default"): Promise<string> {
+  const fromEnv = String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim();
+  if (fromEnv) return fromEnv;
+  const map = getSchwabTokenMap(app);
+  let tokens = map.get(userId) ?? (await getValidSchwabTokensForUserGlobal(userId, app));
+  const url = `${SCHWAB_API_BASE}/accounts/accountNumbers`;
+  const resp = await safeSchwabFetchWithAuthRetry({
+    userId,
+    appKind: app,
+    url,
+    token: tokens,
+    tokenUpdate: async (next) => {
+      tokens = next;
+      map.set(userId, next);
+      await saveSchwabTokensForUser(userId, next, app);
+    },
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error(`Schwab accountNumbers failed (${resp.status}): ${text.slice(0, 300)}`);
+  }
+  const rows = (await resp.json()) as Array<{ hashValue?: string; accountNumber?: string }>;
+  const hash = rows?.[0]?.hashValue;
+  if (!hash) throw new Error("No Schwab account hash — link Schwab and set SCHWAB_ACCOUNT_HASH if needed");
+  return hash;
+}
+
+function buildSchwabVerticalDebitSpreadOrder(input: {
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+  quantity: number;
+  limitNetDebit: number;
+}) {
+  const opt = input.optionType;
+  const occLong = buildOccTicker(input.symbol, input.longStrike, input.expirationDate, opt);
+  const occShort = buildOccTicker(input.symbol, input.shortStrike, input.expirationDate, opt);
+  const symLong = occToSchwabOptionSymbol(occLong);
+  const symShort = occToSchwabOptionSymbol(occShort);
+  if (!symLong || !symShort) {
+    throw new Error(`Invalid spread OCC legs ${occLong} / ${occShort}`);
+  }
+  const qty = Math.max(1, Math.min(30, Math.round(input.quantity)));
+  const price = schwabOrderPrice(input.limitNetDebit);
+  return {
+    orderType: "NET_DEBIT",
+    session: "NORMAL",
+    duration: "DAY",
+    price,
+    orderStrategyType: "SINGLE",
+    complexOrderStrategyType: "VERTICAL",
+    orderLegCollection: [
+      {
+        instruction: "BUY_TO_OPEN",
+        quantity: qty,
+        instrument: { symbol: symLong, assetType: "OPTION" },
+      },
+      {
+        instruction: "SELL_TO_OPEN",
+        quantity: qty,
+        instrument: { symbol: symShort, assetType: "OPTION" },
+      },
+    ],
+  };
+}
+
+type SchwabOrderSubmitResult = {
+  ok: boolean;
+  orderId: string;
+  status: string;
+  limitPrice: number;
+  detail?: string;
+};
+
+async function submitSchwabVerticalDebitSpreadOrder(input: {
+  userId: number;
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+  quantity: number;
+  limitNetDebit: number;
+  sourceAlertId: number;
+}): Promise<SchwabOrderSubmitResult> {
+  const app: SchwabAppKind = "default";
+  const userId = input.userId;
+  const map = getSchwabTokenMap(app);
+  let tokens = await getValidSchwabTokensForUserGlobal(userId, app);
+  const accountHash = await resolveSchwabAccountHash(userId, app);
+  const body = buildSchwabVerticalDebitSpreadOrder(input);
+  const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
+  console.warn(
+    `SCHWAB_ORDER_SUBMIT alert=${input.sourceAlertId} symbol=${input.symbol} ${input.optionType} ` +
+      `${input.longStrike}/${input.shortStrike} qty=${body.orderLegCollection[0].quantity} limit=${body.price}`,
+  );
+  let postResp = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${tokens.accessToken}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  if (postResp.status === 401) {
+    const errText = await postResp.text().catch(() => "");
+    if (/invalid_token/i.test(errText)) {
+      tokens = await refreshSchwabTokensTopLevelLocked(userId, app, tokens, "401");
+      map.set(userId, tokens);
+      await saveSchwabTokensForUser(userId, tokens, app);
+      postResp = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokens.accessToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    }
+  }
+  const location = postResp.headers.get("location") ?? "";
+  const orderIdMatch = location.match(/orders\/(\d+)/i);
+  const orderId = orderIdMatch?.[1] ?? crypto.randomBytes(8).toString("hex");
+  const responseText = await postResp.text().catch(() => "");
+  if (!postResp.ok) {
+    console.error(
+      `SCHWAB_ORDER_REJECTED alert=${input.sourceAlertId} status=${postResp.status} body=${responseText.slice(0, 500)}`,
+    );
+    return {
+      ok: false,
+      orderId,
+      status: "REJECTED",
+      limitPrice: body.price,
+      detail: responseText.slice(0, 500),
+    };
+  }
+  console.warn(
+    `SCHWAB_ORDER_ACCEPTED alert=${input.sourceAlertId} orderId=${orderId} status=${postResp.status} location=${location}`,
+  );
+  return {
+    ok: true,
+    orderId,
+    status: postResp.status === 201 ? "WORKING" : "SUBMITTED",
+    limitPrice: body.price,
+    detail: responseText.slice(0, 200) || location,
+  };
 }
 
 function simulateSmartFill(input: {
@@ -1116,7 +1308,7 @@ async function recordPaperCloseFromPosition(params: {
   symbol: string;
   exitPremium: number;
 }) {
-  if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) return;
+  if (BROKER_MODE !== "paper" || LIVE_SCHWAB_ORDERS_ENABLED) return;
   const alertId = Number(params.sourceAlertId);
   const fill = Number(params.exitPremium);
   if (!Number.isFinite(alertId) || alertId <= 0) return;
@@ -1149,7 +1341,6 @@ async function recordPaperCloseFromPosition(params: {
 }
 
 async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
-  if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) return;
   const [meta] = await db
     .select({
       premium: optionTrades.premium,
@@ -1157,6 +1348,10 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
       strategy: optionTrades.strategy,
       tradeType: optionTrades.tradeType,
       optionType: optionTrades.optionType,
+      strikePrice: optionTrades.strikePrice,
+      shortStrikePrice: optionTrades.shortStrikePrice,
+      expirationDate: optionTrades.expirationDate,
+      contracts: optionTrades.contracts,
     })
     .from(optionTrades)
     .where(eq(optionTrades.id, alert.id))
@@ -1169,12 +1364,70 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
       fill = Number(meta?.spreadNetDebit ?? 0);
     }
     if (!Number.isFinite(fill) || fill <= 0) {
-      // Fallback to persisted alert premium so auto-paper doesn't skip fills
-      // when an upstream path omits or rounds premium unexpectedly.
       fill = Number(meta?.premium ?? 0);
     }
   }
   if (!Number.isFinite(fill) || fill <= 0) return;
+
+  const strat = String(meta?.strategy ?? "").toUpperCase();
+  const isSpread = strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD";
+
+  if (LIVE_SCHWAB_ORDERS_ENABLED) {
+    if (!isSpread) {
+      console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=single_leg_not_supported`);
+      return;
+    }
+    await hydrateSchwabTokenMapFromState("default");
+    const userId = resolveSchwabExecUserId();
+    if (!userId) {
+      console.error(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=no_schwab_user set SCHWAB_EXEC_USER_ID`);
+      return;
+    }
+    const longK = parseFloat(String(meta?.strikePrice ?? ""));
+    const shortK = parseFloat(String(meta?.shortStrikePrice ?? ""));
+    const expiry = String(meta?.expirationDate ?? "").trim();
+    const opt = String(meta?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    const qty = Math.max(1, Number(meta?.contracts ?? 1) || 1);
+    if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) {
+      console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=missing_spread_legs`);
+      return;
+    }
+    try {
+      const result = await submitSchwabVerticalDebitSpreadOrder({
+        userId,
+        symbol: String(alert.symbol),
+        optionType: opt as "CALL" | "PUT",
+        longStrike: longK,
+        shortStrike: shortK,
+        expirationDate: expiry,
+        quantity: qty,
+        limitNetDebit: fill,
+        sourceAlertId: alert.id,
+      });
+      await recordBrokerOrder({
+        id: result.orderId,
+        userId,
+        symbol: String(alert.symbol),
+        side: "BUY",
+        quantity: qty,
+        orderType: "LIMIT",
+        limitPrice: result.limitPrice,
+        status: result.status,
+        fillPrice: result.limitPrice,
+        createdAt: new Date().toISOString(),
+        sourceAlertId: alert.id,
+      });
+      console.warn(
+        `SCHWAB_AUTO_ORDER alert=${alert.id} ok=${result.ok} status=${result.status} limit=${result.limitPrice} detail=${result.detail ?? ""}`,
+      );
+    } catch (e) {
+      console.error(`SCHWAB_AUTO_ORDER_FAIL alert=${alert.id} ${(e as Error).message}`);
+    }
+    return;
+  }
+
+  if (BROKER_MODE !== "paper") return;
+
   const tradeType = String(meta?.tradeType ?? "").toUpperCase();
   const optionType = String(meta?.optionType ?? "").toUpperCase();
   const side: "BUY" | "SELL" =
@@ -1207,7 +1460,7 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
     createdAt: new Date().toISOString(),
     sourceAlertId: alert.id,
   };
-  await recordPaperOrder(autoPaper);
+  await recordBrokerOrder(autoPaper);
   console.log(`PAPER_AUTO_FILL ${JSON.stringify({
     sourceAlertId: alert.id,
     symbol: alert.symbol,
@@ -5347,20 +5600,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // Broker execution mode/status (paper is default and safest mode).
+  // Broker execution mode/status (live submits real Schwab orders by default).
   app.get("/api/broker/mode", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
-    res.json({ mode: BROKER_MODE, allowLiveOrders: ALLOW_LIVE_ORDERS });
+    res.json({
+      mode: BROKER_MODE,
+      liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
+    });
   });
 
-  // Paper order simulation endpoint: records simulated fills only.
+  // Broker order endpoint: paper simulates fills; live submits Schwab vertical debit spreads.
   app.post("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
-    if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) {
-      return res.status(403).json({
-        message: "Live order placement is disabled in this build. Set BROKER_MODE=paper and ALLOW_LIVE_ORDERS=false.",
-      });
-    }
 
     const userId = (req.user as { id: number }).id;
     const symbol = sanitizeSymbol(req.body?.symbol);
@@ -5374,12 +5625,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const sourceAlertId = Number(req.body?.sourceAlertId);
 
     if (!symbol) return res.status(400).json({ message: "symbol is required" });
-    if (sideRaw !== "BUY" && sideRaw !== "SELL") return res.status(400).json({ message: "side must be BUY or SELL" });
-    if (typeRaw !== "MARKET" && typeRaw !== "LIMIT") return res.status(400).json({ message: "orderType must be MARKET or LIMIT" });
     if (!Number.isFinite(qty) || qty <= 0) return res.status(400).json({ message: "quantity must be > 0" });
-    if (typeRaw === "LIMIT" && (!Number.isFinite(limit) || (limit as number) <= 0)) {
-      return res.status(400).json({ message: "limitPrice must be > 0 for LIMIT orders" });
-    }
     if (!Number.isFinite(sourceAlertId) || sourceAlertId <= 0) {
       return res.status(400).json({ message: "sourceAlertId is required to track alert-to-order mapping" });
     }
@@ -5388,11 +5634,85 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       symbol: optionTrades.symbol,
       optionType: optionTrades.optionType,
       strikePrice: optionTrades.strikePrice,
+      shortStrikePrice: optionTrades.shortStrikePrice,
       expirationDate: optionTrades.expirationDate,
       premium: optionTrades.premium,
+      spreadNetDebit: optionTrades.spreadNetDebit,
+      strategy: optionTrades.strategy,
+      contracts: optionTrades.contracts,
       timestamp: optionTrades.timestamp,
     }).from(optionTrades).where(eq(optionTrades.id, sourceAlertId)).limit(1);
     if (!alert) return res.status(404).json({ message: `Alert ${sourceAlertId} not found` });
+
+    if (LIVE_SCHWAB_ORDERS_ENABLED) {
+      const strat = String(alert.strategy ?? "").toUpperCase();
+      if (strat !== "DEBIT_SPREAD" && strat !== "CREDIT_SPREAD") {
+        return res.status(400).json({ message: "Live Schwab orders require a debit/credit spread alert" });
+      }
+      const longK = parseFloat(String(alert.strikePrice ?? ""));
+      const shortK = parseFloat(String(alert.shortStrikePrice ?? ""));
+      const expiry = String(alert.expirationDate ?? "").trim();
+      const opt = String(alert.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+      let netDebit = Number(alert.spreadNetDebit ?? alert.premium ?? mark);
+      if (typeRaw === "LIMIT" && Number.isFinite(limit) && (limit as number) > 0) {
+        netDebit = limit as number;
+      }
+      if (!Number.isFinite(netDebit) || netDebit <= 0) {
+        return res.status(400).json({ message: "limitPrice or spreadNetDebit required for live spread orders" });
+      }
+      if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) {
+        return res.status(400).json({ message: "Alert missing spread legs (strikes/expiry)" });
+      }
+      const execUserId = resolveSchwabExecUserId() || userId;
+      try {
+        await hydrateSchwabTokenMapFromState("default");
+        const result = await submitSchwabVerticalDebitSpreadOrder({
+          userId: execUserId,
+          symbol,
+          optionType: opt as "CALL" | "PUT",
+          longStrike: longK,
+          shortStrike: shortK,
+          expirationDate: expiry,
+          quantity: Math.round(qty),
+          limitNetDebit: netDebit,
+          sourceAlertId,
+        });
+        const brokerOrder: PaperOrder = {
+          id: result.orderId,
+          userId: execUserId,
+          symbol,
+          side: "BUY",
+          quantity: Math.round(qty),
+          orderType: "LIMIT",
+          limitPrice: result.limitPrice,
+          status: result.status,
+          fillPrice: result.limitPrice,
+          createdAt: new Date().toISOString(),
+          sourceAlertId,
+        };
+        await recordBrokerOrder(brokerOrder);
+        const statusCode = result.ok ? 201 : 422;
+        return res.status(statusCode).json({
+          mode: "live",
+          schwab: result,
+          order: brokerOrder,
+          alert,
+        });
+      } catch (e) {
+        return res.status(502).json({ message: String((e as Error)?.message ?? e) });
+      }
+    }
+
+    if (BROKER_MODE !== "paper") {
+      return res.status(403).json({
+        message: "Live Schwab orders disabled. Set BROKER_MODE=live and ALLOW_LIVE_ORDERS=true.",
+      });
+    }
+    if (sideRaw !== "BUY" && sideRaw !== "SELL") return res.status(400).json({ message: "side must be BUY or SELL" });
+    if (typeRaw !== "MARKET" && typeRaw !== "LIMIT") return res.status(400).json({ message: "orderType must be MARKET or LIMIT" });
+    if (typeRaw === "LIMIT" && (!Number.isFinite(limit) || (limit as number) <= 0)) {
+      return res.status(400).json({ message: "limitPrice must be > 0 for LIMIT orders" });
+    }
 
     const smartFill = simulateSmartFill({
       side: sideRaw as "BUY" | "SELL",
@@ -5420,7 +5740,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       sourceAlertId,
     };
 
-    await recordPaperOrder(paperOrder);
+    await recordBrokerOrder(paperOrder);
     console.log(`PAPER_FILL ${JSON.stringify({
       sourceAlertId,
       symbol,
