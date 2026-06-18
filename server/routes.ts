@@ -511,7 +511,18 @@ type SchwabOAuthEnv = {
 };
 const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
 const schwabPaperTokensByUserId = new Map<number, SchwabTokenSet>();
+/** Cached trader account hash per user — avoids repeat accountNumbers calls on every order. */
+const schwabAccountHashByUserId = new Map<number, string>();
 const pendingSchwabStates = new Map<string, { userId: number; createdAt: number; app: SchwabAppKind }>();
+
+/** Drizzle node-postgres returns RowList (array); legacy callers expect `{ rows: [] }`. */
+function sqlRows(result: unknown): any[] {
+  if (Array.isArray(result)) return result;
+  if (result && typeof result === "object" && Array.isArray((result as { rows?: unknown }).rows)) {
+    return (result as { rows: any[] }).rows;
+  }
+  return [];
+}
 
 // Schwab token hardening: refresh a bit early to avoid "mid-request" 401s.
 const SCHWAB_TOKEN_REFRESH_BUFFER_MS = Math.max(
@@ -861,7 +872,7 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
     FROM app_runtime_state
     WHERE key LIKE ${`${keyPrefix}%`}
   `);
-  const list = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
+  const list = sqlRows(rows);
   for (const r of list) {
     const key = String(r?.key ?? "");
     const m = app === "paper"
@@ -993,7 +1004,7 @@ async function resolveSchwabExecUserIdAsync(): Promise<number> {
     ORDER BY key ASC
     LIMIT 1
   `);
-  const list = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
+  const list = sqlRows(rows);
   const key = String(list[0]?.key ?? "");
   const m = key.match(/^schwab_tokens_user_(\d+)$/);
   return m ? Number(m[1]) : 0;
@@ -1002,6 +1013,8 @@ async function resolveSchwabExecUserIdAsync(): Promise<number> {
 async function resolveSchwabAccountHash(userId: number, app: SchwabAppKind = "default"): Promise<string> {
   const fromEnv = String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim();
   if (fromEnv) return fromEnv;
+  const cached = schwabAccountHashByUserId.get(userId);
+  if (cached) return cached;
   const map = getSchwabTokenMap(app);
   let tokens = map.get(userId) ?? (await getValidSchwabTokensForUserGlobal(userId, app));
   const url = `${SCHWAB_API_BASE}/accounts/accountNumbers`;
@@ -1023,6 +1036,7 @@ async function resolveSchwabAccountHash(userId: number, app: SchwabAppKind = "de
   const rows = (await resp.json()) as Array<{ hashValue?: string; accountNumber?: string }>;
   const hash = rows?.[0]?.hashValue;
   if (!hash) throw new Error("No Schwab account hash — link Schwab and set SCHWAB_ACCOUNT_HASH if needed");
+  schwabAccountHashByUserId.set(userId, hash);
   return hash;
 }
 
@@ -1045,6 +1059,24 @@ function buildSchwabVerticalDebitSpreadOrder(input: {
   }
   const qty = Math.max(1, Math.min(30, Math.round(input.quantity)));
   const price = schwabOrderPrice(input.limitNetDebit);
+  // Schwab bear-put verticals expect the short (sold) leg first in the collection.
+  const putSpread = input.optionType === "PUT";
+  const buyLeg = {
+    orderLegType: "OPTION",
+    legId: putSpread ? 2 : 1,
+    instruction: "BUY_TO_OPEN",
+    quantity: qty,
+    positionEffect: "OPENING",
+    instrument: { symbol: symLong, assetType: "OPTION" },
+  };
+  const sellLeg = {
+    orderLegType: "OPTION",
+    legId: putSpread ? 1 : 2,
+    instruction: "SELL_TO_OPEN",
+    quantity: qty,
+    positionEffect: "OPENING",
+    instrument: { symbol: symShort, assetType: "OPTION" },
+  };
   return {
     orderType: "NET_DEBIT",
     session: "NORMAL",
@@ -1052,18 +1084,7 @@ function buildSchwabVerticalDebitSpreadOrder(input: {
     price,
     orderStrategyType: "SINGLE",
     complexOrderStrategyType: "VERTICAL",
-    orderLegCollection: [
-      {
-        instruction: "BUY_TO_OPEN",
-        quantity: qty,
-        instrument: { symbol: symLong, assetType: "OPTION" },
-      },
-      {
-        instruction: "SELL_TO_OPEN",
-        quantity: qty,
-        instrument: { symbol: symShort, assetType: "OPTION" },
-      },
-    ],
+    orderLegCollection: putSpread ? [sellLeg, buyLeg] : [buyLeg, sellLeg],
   };
 }
 
@@ -1538,7 +1559,7 @@ async function ensureRuntimeStateTable() {
 async function getRunStartAt(): Promise<Date> {
   await ensureRuntimeStateTable();
   const rows = await db.execute(sql`SELECT value FROM app_runtime_state WHERE key = ${RUN_START_KEY} LIMIT 1`);
-  const raw = Array.isArray((rows as any)?.rows) ? (rows as any).rows[0]?.value : undefined;
+  const raw = sqlRows(rows)[0]?.value;
   const parsed = raw ? new Date(String(raw)) : null;
   if (parsed && !Number.isNaN(parsed.getTime())) return parsed;
   // First-run default: last 48h so current run isn't polluted by old history.
@@ -1563,7 +1584,7 @@ async function setRunStartAt(dt: Date) {
 async function getRuntimeStateValue(key: string): Promise<string | null> {
   await ensureRuntimeStateTable();
   const rows = await db.execute(sql`SELECT value FROM app_runtime_state WHERE key = ${key} LIMIT 1`);
-  const raw = Array.isArray((rows as any)?.rows) ? (rows as any).rows[0]?.value : undefined;
+  const raw = sqlRows(rows)[0]?.value;
   return raw != null ? String(raw) : null;
 }
 
@@ -1617,6 +1638,8 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   id: number;
   symbol: string;
   premium?: string | number | null;
+  /** Schwab NET_DEBIT limit — prefer long ask − short bid (natural), not display mark. */
+  orderLimitDebit?: string | number | null;
   longStrike?: string | number | null;
   shortStrike?: string | number | null;
   expirationDate?: string | null;
@@ -1642,7 +1665,7 @@ async function maybeAutoPaperOrderFromAlert(alert: {
     .where(eq(optionTrades.id, alert.id))
     .limit(1);
 
-  let fill = Number(alert.premium ?? 0);
+  let fill = Number(alert.orderLimitDebit ?? alert.premium ?? 0);
   if (!Number.isFinite(fill) || fill <= 0) {
     const strat = String(meta?.strategy ?? "").toUpperCase();
     if (strat === "DEBIT_SPREAD") {
@@ -1855,6 +1878,7 @@ async function syncMissingBrokerOrdersForEtDate(etDate: string): Promise<{ date:
       id: alertId,
       symbol: String(a.symbol),
       premium,
+      orderLimitDebit: premium,
       longStrike: a.strikePrice,
       shortStrike: a.shortStrikePrice,
       expirationDate: a.expirationDate,
@@ -2809,9 +2833,10 @@ async function fetchSchwabOptionQuotesBatch(
     for (const { occ, schwab } of chunk) {
       const entry = findSchwabQuotesPayloadEntry(json, schwab);
       const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
-      if (bid == null && ask == null) continue;
+      const mark = extractMarkFromSchwabQuoteNode(entry);
+      if (bid == null && ask == null && mark == null) continue;
       const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-      out.set(occ, { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry), quotedAtMs, brokerQuoteTimeMs });
+      out.set(occ, { bid, ask, mark, quotedAtMs, brokerQuoteTimeMs });
     }
   }
   return out;
@@ -2916,20 +2941,24 @@ async function quoteDebitSpreadForAlert(trade: {
       const naturalNet = debitSpreadNaturalNet(longLegQ, shortLegQ);
       const mid = debitSpreadMidNet(longLegQ, shortLegQ);
       const schwabNet = debitSpreadSchwabNet(longLegQ, shortLegQ);
-      const bookNet = LIVE_SCHWAB_ORDERS_ENABLED ? schwabNet : (schwabNet ?? mid);
-      if (LIVE_SCHWAB_ORDERS_ENABLED && bookNet == null) {
+      const strictMarkNet = debitSpreadSchwabMarkNetStrict(longLegQ, shortLegQ);
+      const orderBookNet = LIVE_SCHWAB_ORDERS_ENABLED ? schwabNet : (schwabNet ?? mid);
+      if (LIVE_SCHWAB_ORDERS_ENABLED && orderBookNet == null) {
         continue;
       }
+      const displayBookNet =
+        LIVE_SCHWAB_ORDERS_ENABLED && strictMarkNet != null ? strictMarkNet : orderBookNet;
+      const naturalForGate = naturalNet ?? orderBookNet;
       const openOk = validateSpreadOpenQuote({
-        naturalNet,
-        midNet: bookNet,
+        naturalNet: naturalForGate,
+        midNet: displayBookNet ?? orderBookNet,
         minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
       });
       if (openOk.ok) {
-        netDebitQuoted = naturalNet;
-        netDebitMid = bookNet;
-        netFillQuoted = bookNet;
-        netMarkQuoted = bookNet;
+        netDebitQuoted = naturalNet ?? orderBookNet;
+        netDebitMid = displayBookNet ?? orderBookNet;
+        netFillQuoted = orderBookNet;
+        netMarkQuoted = displayBookNet ?? orderBookNet;
         usedDebitSpread = true;
         spreadCommitShortK = shortK;
         spreadCommitExpiry = expiry;
@@ -5312,6 +5341,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
             id: row.id,
             symbol,
             premium: spreadEntry,
+            orderLimitDebit: spreadQ.netDebitQuoted ?? spreadQ.netDebitMid ?? spreadEntry,
             longStrike: String(best.strikePrice.toFixed(2)),
             shortStrike:
               spreadQ.spreadCommitShortK != null ? String(spreadQ.spreadCommitShortK.toFixed(2)) : undefined,
@@ -6952,6 +6982,7 @@ async function buildEmitTradeWithExecution(
       id: inserted.id,
       symbol: trade.symbol,
       premium: tradeForInsert.premium ?? displayPremium,
+      orderLimitDebit: netDebitQuoted ?? netDebitMid ?? displayPremium,
       longStrike: trade.strikePrice,
       shortStrike:
         usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK.toFixed(2) : undefined,
@@ -10101,7 +10132,7 @@ async function buildEmitTradeWithExecution(
         GROUP BY 1
         ORDER BY 1 DESC
       `);
-      const stats = Array.isArray((rows as any)?.rows) ? (rows as any).rows : [];
+      const stats = sqlRows(rows);
       res.json({ days, startEt, stats });
     } catch (err) {
       res.status(500).json({ message: "Failed to load backfill stats", error: String(err) });
@@ -10371,6 +10402,16 @@ async function buildEmitTradeWithExecution(
     try {
       await hydrateSchwabTokenMapFromState("default");
       const execUserId = await resolveSchwabExecUserIdAsync();
+      let accountHashOk = false;
+      let accountHashError: string | null = null;
+      if (execUserId > 0) {
+        try {
+          const hash = await resolveSchwabAccountHash(execUserId);
+          accountHashOk = !!hash;
+        } catch (e) {
+          accountHashError = String((e as Error).message ?? e);
+        }
+      }
       res.json({
         brokerMode: BROKER_MODE,
         liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
@@ -10380,6 +10421,8 @@ async function buildEmitTradeWithExecution(
         schwabExecUserIdEnv: process.env.SCHWAB_EXEC_USER_ID ?? null,
         schwabConnectedUsers: schwabTokensByUserId.size,
         schwabAccountHashSet: !!String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim(),
+        schwabAccountHashResolved: accountHashOk,
+        schwabAccountHashError: accountHashError,
       });
     } catch (err) {
       res.status(500).json({ error: String((err as Error).message) });
