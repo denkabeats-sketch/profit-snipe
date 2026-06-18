@@ -16,39 +16,9 @@ export function legMid(
   return (b + a) / 2;
 }
 
-type SpreadLegQuote = { bid?: number | null; ask?: number | null; mark?: number | null } | null | undefined;
+type SpreadLegQuote = { bid?: number | null; ask?: number | null } | null | undefined;
 
-/** Schwab-published leg price (mark when present, else NBBO mid). */
-export function schwabLegPrice(leg: SpreadLegQuote): number | null {
-  if (!leg) return null;
-  const mark = leg.mark != null ? Number(leg.mark) : NaN;
-  if (Number.isFinite(mark) && mark > 0) return mark;
-  return legMid(leg.bid, leg.ask);
-}
-
-/**
- * Vertical debit net from one Schwab quote snapshot — long leg price minus short leg price.
- * Uses Schwab mark per leg when the API provides it (same basis as broker position marks).
- */
-export function debitSpreadSchwabNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  const buy = schwabLegPrice(longLeg);
-  const sell = schwabLegPrice(shortLeg);
-  if (buy == null || sell == null) return null;
-  const net = buy - sell;
-  return net > 0 ? net : null;
-}
-
-/** Schwab spread mark only — both legs must publish mark; no NBBO mid fallback. */
-export function debitSpreadSchwabMarkNetStrict(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  if (!longLeg || !shortLeg) return null;
-  const buy = longLeg.mark != null ? Number(longLeg.mark) : NaN;
-  const sell = shortLeg.mark != null ? Number(shortLeg.mark) : NaN;
-  if (!Number.isFinite(buy) || buy <= 0 || !Number.isFinite(sell) || sell <= 0) return null;
-  const net = buy - sell;
-  return net > 0 ? net : null;
-}
-
-/** Limit at mid when two-sided: long mid − short mid (fallback when Schwab mark absent). */
+/** Long leg of a debit spread — pay the ask (Schwab/TOS natural buy). */
 export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const ask = leg.ask != null ? Number(leg.ask) : NaN;
@@ -82,28 +52,7 @@ export function creditSpreadNaturalNet(soldLeg: SpreadLegQuote, boughtLeg: Sprea
   return net > 0 ? net : null;
 }
 
-/** Schwab order-entry vertical credit price: sold mid − bought mid. */
-export function creditSpreadMidNet(soldLeg: SpreadLegQuote, boughtLeg: SpreadLegQuote): number | null {
-  const sell = legMid(soldLeg?.bid, soldLeg?.ask);
-  const buy = legMid(boughtLeg?.bid, boughtLeg?.ask);
-  if (sell == null || buy == null) return null;
-  const net = sell - buy;
-  return net > 0 ? net : null;
-}
-
-/** Mark-to-market cost to close a credit spread: sold ask − bought bid. */
-export function creditSpreadNaturalMark(soldLeg: SpreadLegQuote, boughtLeg: SpreadLegQuote): number | null {
-  if (!soldLeg || !boughtLeg) return null;
-  const soldAsk = soldLeg.ask != null ? Number(soldLeg.ask) : NaN;
-  const boughtBid = boughtLeg.bid != null ? Number(boughtLeg.bid) : NaN;
-  if (!Number.isFinite(soldAsk) || !Number.isFinite(boughtBid) || soldAsk <= 0 || boughtBid <= 0) {
-    return null;
-  }
-  const mark = soldAsk - boughtBid;
-  return mark > 0 ? mark : 0.01;
-}
-
-/** Limit at mid when two-sided: long mid − short mid (fallback when Schwab mark absent). */
+/** Fair mark for P&L: long mid − short mid (same basis at entry and each reprice tick). */
 export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   const buy = legMid(longLeg?.bid, longLeg?.ask);
   const sell = legMid(shortLeg?.bid, shortLeg?.ask);
@@ -112,7 +61,7 @@ export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQu
   return net > 0 ? net : null;
 }
 
-/** Mark-to-market for an open debit spread: long bid − short ask (exit at bid). */
+/** Mark-to-market for an open debit spread: long bid − short ask (natural exit). */
 export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   if (!longLeg || !shortLeg) return null;
   const longBid = longLeg.bid != null ? Number(longLeg.bid) : NaN;
@@ -122,84 +71,6 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
   }
   const mark = longBid - shortAsk;
   return mark > 0 ? mark : 0.01;
-}
-
-export function spreadLegsTwoSided(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): boolean {
-  const lb = longLeg?.bid != null ? Number(longLeg.bid) : NaN;
-  const la = longLeg?.ask != null ? Number(longLeg.ask) : NaN;
-  const sb = shortLeg?.bid != null ? Number(shortLeg.bid) : NaN;
-  const sa = shortLeg?.ask != null ? Number(shortLeg.ask) : NaN;
-  return (
-    Number.isFinite(lb) && lb > 0 &&
-    Number.isFinite(la) && la > 0 && la >= lb &&
-    Number.isFinite(sb) && sb > 0 &&
-    Number.isFinite(sa) && sa > 0 && sa >= sb
-  );
-}
-
-/** Max wait for passive limit at mid before lifting to ask. */
-export const SPREAD_MID_FILL_MAX_WAIT_MS = 10_000;
-
-export type DebitSpreadFillResult = {
-  fillNet: number;
-  fillKind: "mid" | "natural";
-  midNet: number | null;
-  naturalNet: number | null;
-  markNet: number | null;
-};
-
-/**
- * Entry: limit at spread mid for up to 10s when both legs are two-sided; else pay natural (ask−bid).
- * Exit marks elsewhere use debitSpreadNaturalMark (long bid − short ask).
- */
-export function simulateDebitSpreadEntryFill(
-  longLeg: SpreadLegQuote,
-  shortLeg: SpreadLegQuote,
-): DebitSpreadFillResult | null {
-  const midNet = debitSpreadMidNet(longLeg, shortLeg);
-  const naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
-  const markNet = debitSpreadNaturalMark(longLeg, shortLeg);
-  if (naturalNet == null || naturalNet <= 0) return null;
-
-  if (midNet != null && midNet > 0 && spreadLegsTwoSided(longLeg, shortLeg)) {
-    const skew = spreadNaturalMidSkewPct(naturalNet, midNet);
-    if (skew == null || skew <= SPREAD_MAX_NATURAL_MID_SKEW_PCT) {
-      return { fillNet: midNet, fillKind: "mid", midNet, naturalNet, markNet };
-    }
-  }
-
-  return { fillNet: naturalNet, fillKind: "natural", midNet, naturalNet, markNet };
-}
-
-export type CreditSpreadFillResult = DebitSpreadFillResult;
-
-/**
- * Credit entry: limit at spread mid when two-sided; else natural (short bid − long ask).
- * Exit marks elsewhere use creditSpreadNaturalMark (sold ask − bought bid).
- */
-export function simulateCreditSpreadEntryFill(
-  soldLeg: SpreadLegQuote,
-  boughtLeg: SpreadLegQuote,
-): CreditSpreadFillResult | null {
-  const midNet = creditSpreadMidNet(soldLeg, boughtLeg);
-  const naturalNet = creditSpreadNaturalNet(soldLeg, boughtLeg);
-  const markNet = creditSpreadNaturalMark(soldLeg, boughtLeg);
-  if (naturalNet == null || naturalNet <= 0) return null;
-
-  if (midNet != null && midNet > 0 && spreadLegsTwoSided(soldLeg, boughtLeg)) {
-    const skew = spreadNaturalMidSkewPct(naturalNet, midNet);
-    if (skew == null || Math.abs(skew) <= SPREAD_MAX_NATURAL_MID_SKEW_PCT) {
-      return { fillNet: midNet, fillKind: "mid", midNet, naturalNet, markNet };
-    }
-  }
-
-  return { fillNet: naturalNet, fillKind: "natural", midNet, naturalNet, markNet };
-}
-
-/** Open-position P&L% from entry fill vs live spread mark (credit inverts vs debit). */
-export function spreadDisplayPnlPct(entry: number, current: number, isCredit: boolean): number {
-  if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(current)) return 0;
-  return isCredit ? ((entry - current) / entry) * 100 : ((current - entry) / entry) * 100;
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */

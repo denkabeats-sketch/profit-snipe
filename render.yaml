@@ -23,10 +23,6 @@ services:
         value: https://profit-snipe.onrender.com
       - key: DISABLE_TEST_USER
         value: true
-      - key: BROKER_MODE
-        value: live
-      - key: ALLOW_LIVE_ORDERS
-        value: "true"
     healthCheckPath: /api/health
 
   # PostgreSQL Database
@@ -43,10 +39,7 @@ services:
       - key: POSTGRES_DB
         value: profit_snipe
 
-# - SCHWAB_EXEC_USER_ID: User id with linked Schwab OAuth tokens (required for live orders)
-# - SCHWAB_ACCOUNT_HASH: Schwab account hash (optional; auto-resolved from linked account)
-# - BROKER_MODE: live (default) or paper
-# - ALLOW_LIVE_ORDERS: set false to block real Schwab submissions while keeping live mode
+# Environment variables that need manual configuration
 # Add these in Render dashboard after deployment:
 # - POLYGON_API_KEY: Your Polygon.io API key
 # - STRIPE_SECRET_KEY: From Stripe Dashboard
