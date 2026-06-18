@@ -1111,6 +1111,211 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
   };
 }
 
+type BrokerAlertOrderOutcome =
+  | { mode: "paper" }
+  | { mode: "skipped"; reason: string }
+  | {
+      mode: "live";
+      ok: boolean;
+      rejected: boolean;
+      filled: boolean;
+      orderId: string;
+      status: string;
+      userId: number;
+      detail?: string;
+    };
+
+type SchwabAccountPositionRow = {
+  symbol: string;
+  assetType: string;
+  longQuantity: number;
+  shortQuantity: number;
+};
+
+const SCHWAB_REJECTED_ORDER_STATUSES = new Set([
+  "REJECTED",
+  "CANCELED",
+  "CANCELLED",
+  "EXPIRED",
+  "REPLACED",
+]);
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchSchwabOrderStatus(
+  userId: number,
+  orderId: string,
+): Promise<{ status: string; filled: boolean; rejected: boolean } | null> {
+  if (!orderId || !/^\d+$/.test(orderId)) return null;
+  try {
+    const accountHash = await resolveSchwabAccountHash(userId);
+    const map = getSchwabTokenMap("default");
+    let tokens = await getValidSchwabTokensForUserGlobal(userId);
+    const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders/${encodeURIComponent(orderId)}`;
+    const resp = await safeSchwabFetchWithAuthRetry({
+      userId,
+      appKind: "default",
+      url,
+      token: tokens,
+      tokenUpdate: async (next) => {
+        tokens = next;
+        map.set(userId, next);
+        await saveSchwabTokensForUser(userId, next, "default");
+      },
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { status?: string };
+    const status = String(json?.status ?? "").toUpperCase();
+    if (!status) return null;
+    return {
+      status,
+      filled: status === "FILLED",
+      rejected: SCHWAB_REJECTED_ORDER_STATUSES.has(status),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSchwabAccountPositions(userId: number): Promise<SchwabAccountPositionRow[]> {
+  try {
+    await hydrateSchwabTokenMapFromState("default");
+    const accountHash = await resolveSchwabAccountHash(userId);
+    const map = getSchwabTokenMap("default");
+    let tokens = await getValidSchwabTokensForUserGlobal(userId);
+    const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}?fields=positions`;
+    const resp = await safeSchwabFetchWithAuthRetry({
+      userId,
+      appKind: "default",
+      url,
+      token: tokens,
+      tokenUpdate: async (next) => {
+        tokens = next;
+        map.set(userId, next);
+        await saveSchwabTokensForUser(userId, next, "default");
+      },
+    });
+    if (!resp.ok) return [];
+    const json = (await resp.json()) as {
+      securitiesAccount?: { positions?: unknown[] };
+      positions?: unknown[];
+    };
+    const raw = json?.securitiesAccount?.positions ?? json?.positions ?? [];
+    if (!Array.isArray(raw)) return [];
+    const out: SchwabAccountPositionRow[] = [];
+    for (const row of raw) {
+      const r = row as Record<string, unknown>;
+      const instrument = (r.instrument ?? {}) as Record<string, unknown>;
+      const sym = String(instrument.symbol ?? "").trim();
+      const assetType = String(instrument.assetType ?? "").toUpperCase();
+      if (!sym || assetType !== "OPTION") continue;
+      out.push({
+        symbol: sym,
+        assetType,
+        longQuantity: Number(r.longQuantity ?? 0) || 0,
+        shortQuantity: Number(r.shortQuantity ?? 0) || 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function spreadExistsInSchwabAccount(
+  positions: SchwabAccountPositionRow[],
+  symbol: string,
+  longK: number,
+  shortK: number,
+  expiry: string,
+  optionType: "CALL" | "PUT",
+): boolean {
+  const longOcc = buildOccTicker(symbol, longK, expiry, optionType);
+  const shortOcc = buildOccTicker(symbol, shortK, expiry, optionType);
+  const longSym = occToSchwabOptionSymbol(longOcc);
+  const shortSym = occToSchwabOptionSymbol(shortOcc);
+  if (!longSym || !shortSym) return false;
+  const wantLong = normalizeSchwabSymbolKey(longSym);
+  const wantShort = normalizeSchwabSymbolKey(shortSym);
+  let hasLong = false;
+  let hasShort = false;
+  for (const p of positions) {
+    const key = normalizeSchwabSymbolKey(p.symbol);
+    const net = p.longQuantity - p.shortQuantity;
+    if (key === wantLong && net > 0) hasLong = true;
+    if (key === wantShort && net < 0) hasShort = true;
+  }
+  return hasLong && hasShort;
+}
+
+async function waitForSchwabSpreadInAccount(input: {
+  userId: number;
+  symbol: string;
+  longK: number;
+  shortK: number;
+  expiry: string;
+  optionType: "CALL" | "PUT";
+  maxWaitMs?: number;
+}): Promise<boolean> {
+  const deadline = Date.now() + (input.maxWaitMs ?? 12_000);
+  while (Date.now() < deadline) {
+    const positions = await fetchSchwabAccountPositions(input.userId);
+    if (spreadExistsInSchwabAccount(
+      positions,
+      input.symbol,
+      input.longK,
+      input.shortK,
+      input.expiry,
+      input.optionType,
+    )) {
+      return true;
+    }
+    await sleepMs(1000);
+  }
+  return false;
+}
+
+/** Drop OPEN rows that Schwab account does not hold (phantom paper-booked positions). */
+async function reconcileOpenPositionsWithSchwabAccount(): Promise<number> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return 0;
+  const userId = await resolveSchwabExecUserIdAsync();
+  if (!userId) return 0;
+  const schwabPositions = await fetchSchwabAccountPositions(userId);
+  const openRows = await db
+    .select()
+    .from(backtestPositions)
+    .where(eq(backtestPositions.status, "OPEN"));
+  let voided = 0;
+  const now = new Date();
+  for (const pos of openRows) {
+    const sym = String(pos.symbol ?? "").toUpperCase();
+    const longK = parseFloat(String(pos.strikePrice ?? ""));
+    const shortK = parseFloat(String(pos.shortStrikePrice ?? ""));
+    const expiry = String(pos.expirationDate ?? "").trim();
+    const opt = String(pos.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    const isSpread = String(pos.strategy ?? "").toUpperCase() === "DEBIT_SPREAD" && Number.isFinite(shortK) && shortK > 0;
+    if (!isSpread || !sym || !Number.isFinite(longK) || !expiry) continue;
+    if (spreadExistsInSchwabAccount(schwabPositions, sym, longK, shortK, expiry, opt as "CALL" | "PUT")) {
+      continue;
+    }
+    await storage.updateBacktestPosition(Number(pos.id), {
+      status: "CLOSED",
+      exitReason: "SCHWAB_NO_POSITION",
+      exitTime: now,
+      exitPrice: String(pos.currentPrice ?? pos.entryPrice ?? "0"),
+      pnlPct: "0.00",
+      currentPrice: String(pos.currentPrice ?? pos.entryPrice ?? "0"),
+    });
+    voided++;
+    console.warn(
+      `SCHWAB_PHANTOM_VOID id=${pos.id} symbol=${sym} ${longK}/${shortK} — not in Schwab account, removed from Open Positions`,
+    );
+  }
+  return voided;
+}
+
 function simulateSmartFill(input: {
   side: "BUY" | "SELL";
   orderType: "MARKET" | "LIMIT";
@@ -1360,7 +1565,11 @@ async function recordPaperCloseFromPosition(params: {
   });
 }
 
-async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string; premium?: string | number | null }) {
+async function maybeAutoPaperOrderFromAlert(alert: {
+  id: number;
+  symbol: string;
+  premium?: string | number | null;
+}): Promise<BrokerAlertOrderOutcome> {
   console.warn(
     `BROKER_ORDER_ATTEMPT alert=${alert.id} symbol=${alert.symbol} mode=${BROKER_MODE} live=${LIVE_SCHWAB_ORDERS_ENABLED}`,
   );
@@ -1392,7 +1601,7 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
   }
   if (!Number.isFinite(fill) || fill <= 0) {
     console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=bad_fill premium=${String(alert.premium)}`);
-    return;
+    return { mode: "skipped", reason: "bad_fill" };
   }
 
   const strat = String(meta?.strategy ?? "").toUpperCase();
@@ -1401,13 +1610,13 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
   if (LIVE_SCHWAB_ORDERS_ENABLED) {
     if (!isSpread) {
       console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=single_leg_not_supported`);
-      return;
+      return { mode: "skipped", reason: "single_leg_not_supported" };
     }
     await hydrateSchwabTokenMapFromState("default");
     const userId = await resolveSchwabExecUserIdAsync();
     if (!userId) {
       console.error(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=no_schwab_user set SCHWAB_EXEC_USER_ID`);
-      return;
+      return { mode: "skipped", reason: "no_schwab_user" };
     }
     const longK = parseFloat(String(meta?.strikePrice ?? ""));
     const shortK = parseFloat(String(meta?.shortStrikePrice ?? ""));
@@ -1416,7 +1625,7 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
     const qty = Math.max(1, Number(meta?.contracts ?? 1) || 1);
     if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) {
       console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=missing_spread_legs`);
-      return;
+      return { mode: "skipped", reason: "missing_spread_legs" };
     }
     try {
       const result = await submitSchwabVerticalDebitSpreadOrder({
@@ -1430,6 +1639,20 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
         limitNetDebit: fill,
         sourceAlertId: alert.id,
       });
+      let rejected = !result.ok;
+      let filled = false;
+      let status = result.status;
+      if (result.ok && result.orderId) {
+        for (let i = 0; i < 4; i++) {
+          await sleepMs(750);
+          const polled = await fetchSchwabOrderStatus(userId, result.orderId);
+          if (!polled) continue;
+          status = polled.status;
+          rejected = polled.rejected;
+          filled = polled.filled;
+          if (rejected || filled) break;
+        }
+      }
       await recordBrokerOrder({
         id: result.orderId,
         userId,
@@ -1438,21 +1661,33 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
         quantity: qty,
         orderType: "LIMIT",
         limitPrice: result.limitPrice,
-        status: result.status,
+        status: rejected ? "REJECTED" : filled ? "FILLED" : status,
         fillPrice: result.limitPrice,
         createdAt: new Date().toISOString(),
         sourceAlertId: alert.id,
       });
       console.warn(
-        `SCHWAB_AUTO_ORDER alert=${alert.id} ok=${result.ok} status=${result.status} limit=${result.limitPrice} detail=${result.detail ?? ""}`,
+        `SCHWAB_AUTO_ORDER alert=${alert.id} ok=${result.ok} rejected=${rejected} filled=${filled} status=${status} limit=${result.limitPrice} detail=${result.detail ?? ""}`,
       );
+      return {
+        mode: "live",
+        ok: result.ok && !rejected,
+        rejected,
+        filled,
+        orderId: result.orderId,
+        status,
+        userId,
+        detail: result.detail,
+      };
     } catch (e) {
       console.error(`SCHWAB_AUTO_ORDER_FAIL alert=${alert.id} ${(e as Error).message}`);
+      return { mode: "skipped", reason: `submit_fail:${(e as Error).message}` };
     }
-    return;
   }
 
-  if (BROKER_MODE !== "paper") return;
+  if (BROKER_MODE !== "paper") {
+    return { mode: "skipped", reason: "broker_not_paper_and_live_disabled" };
+  }
 
   const tradeType = String(meta?.tradeType ?? "").toUpperCase();
   const optionType = String(meta?.optionType ?? "").toUpperCase();
@@ -1499,6 +1734,7 @@ async function maybeAutoPaperOrderFromAlert(alert: { id: number; symbol: string;
     aggressive: smartFill.aggressive,
     at: new Date().toISOString(),
   })}`);
+  return { mode: "paper" };
 }
 
 function toPaperOrder(row: any): PaperOrder {
@@ -4930,6 +5166,9 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
         } as any);
         if (row) {
           await maybeAutoPaperOrderFromAlert({ id: row.id, symbol, premium: spreadEntry });
+          if (LIVE_SCHWAB_ORDERS_ENABLED) {
+            continue;
+          }
           const positionExpiry = spreadQ.spreadCommitExpiry ?? best.expirationDate;
           const existsOpen = await db.select({ id: backtestPositions.id })
             .from(backtestPositions)
@@ -6550,7 +6789,7 @@ async function buildEmitTradeWithExecution(
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
     // Real Schwab orders fire on alert commit — never gated behind position UI booking.
-    await maybeAutoPaperOrderFromAlert({
+    const orderOutcome = await maybeAutoPaperOrderFromAlert({
       id: inserted.id,
       symbol: trade.symbol,
       premium: tradeForInsert.premium ?? displayPremium,
@@ -6602,6 +6841,37 @@ async function buildEmitTradeWithExecution(
 
     const positionStrategy = usedDebitSpread ? "DEBIT_SPREAD" : "SINGLE";
     const openBookRow = usedDebitSpread || !liveOpenDebitSpreadOnly();
+
+    let schwabSpreadInAccount = false;
+    if (LIVE_SCHWAB_ORDERS_ENABLED) {
+      if (orderOutcome.mode === "live" && orderOutcome.ok && usedDebitSpread && spreadCommitShortK != null) {
+        const opt = optionType;
+        schwabSpreadInAccount = orderOutcome.filled || await waitForSchwabSpreadInAccount({
+          userId: orderOutcome.userId,
+          symbol: String(trade.symbol),
+          longK: strikeNum,
+          shortK: spreadCommitShortK,
+          expiry: spreadCommitExpiry ?? expiry,
+          optionType: opt,
+          maxWaitMs: 12_000,
+        });
+      }
+      if (!schwabSpreadInAccount) {
+        const why =
+          orderOutcome.mode === "skipped"
+            ? orderOutcome.reason
+            : orderOutcome.mode === "live"
+              ? `order_${orderOutcome.rejected ? "rejected" : orderOutcome.status.toLowerCase()}`
+              : "no_live_order";
+        console.warn(
+          `OPEN_BOOK_SKIP_SCHWAB_FILL alert=${inserted.id} symbol=${trade.symbol} reason=${why} — Open Positions only when spread exists in Schwab account`,
+        );
+      }
+    }
+
+    const canBookOpenPosition =
+      !LIVE_SCHWAB_ORDERS_ENABLED || schwabSpreadInAccount;
+
     if (!openBookRow) {
       console.warn(
         `OPEN_BOOK_SKIP_NEEDS_SPREAD symbol=${trade.symbol} alertId=${inserted.id} debit_only=1 set LIVE_OPEN_DEBIT_SPREAD_ONLY=0 to allow single-leg fallback`,
@@ -6610,6 +6880,8 @@ async function buildEmitTradeWithExecution(
       console.warn(
         `OPEN_BOOK_SKIP_BAD_MARK symbol=${trade.symbol} alertId=${inserted.id} bad_premium=${skipBookPricing} bad_stock=${skipBookStock} rawDebit=${String(rawEntryDebit)} stock=${String(realStockNow)}`,
       );
+    } else if (!canBookOpenPosition) {
+      /* logged above — live mode requires Schwab account position */
     } else {
     void appendTradeToSheet([
       trade.symbol,
@@ -6704,7 +6976,9 @@ async function buildEmitTradeWithExecution(
         msg.includes("BROKER_ORDER_ATTEMPT") ||
         msg.includes("BROKER_CFG") ||
         msg.includes("SCHWAB_ORDER_") ||
-        msg.includes("SCHWAB_AUTO_ORDER")
+        msg.includes("SCHWAB_AUTO_ORDER") ||
+        msg.includes("SCHWAB_PHANTOM_VOID") ||
+        msg.includes("OPEN_BOOK_SKIP_SCHWAB")
       ) {
         originalLog(...args);
       }
@@ -7656,13 +7930,20 @@ async function buildEmitTradeWithExecution(
   // One-time startup: persist short strikes + repair spread entry prices booked at long-leg premium.
   void backfillMissingSpreadShortStrikesFromChain();
   void repairSpreadEntryPricesFromAlerts();
+  void reconcileOpenPositionsWithSchwabAccount();
+
+  let lastSchwabPositionReconcileMs = 0;
 
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
-    if (!isMarketOpen()) return;
     if (backtestMonitorRunning) return;
     backtestMonitorRunning = true;
     try {
+      if (LIVE_SCHWAB_ORDERS_ENABLED && Date.now() - lastSchwabPositionReconcileMs > 45_000) {
+        lastSchwabPositionReconcileMs = Date.now();
+        await reconcileOpenPositionsWithSchwabAccount();
+      }
+      if (!isMarketOpen()) return;
       await updateRealPriceState();
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) {
