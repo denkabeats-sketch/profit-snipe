@@ -61,6 +61,15 @@ import {
   isClosedBarFreshForLiveEmit,
   liveTicksConfirmOrbBreakout,
 } from "@shared/live-emit-guards";
+import {
+  getEtClockParts,
+  getNyseHolidayName,
+  getNyseSessionKindForYmd,
+  isNyseRegularSessionOpen,
+  isNyseTradingDayYmd,
+  previousNyseTradingDayYmd,
+  secondsUntilNyseSessionOpen,
+} from "@shared/nyse-calendar";
 import { mapPool } from "./async-pool";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
@@ -2877,25 +2886,14 @@ function addCalendarDaysToIsoYmd(ymd: string, deltaDays: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
-// Date to fetch ORB bars — use last US trading day on weekends or before 9:30 ET (all math in ET calendar space).
+// Date to fetch ORB bars — use last NYSE trading day (weekends + holidays + before 9:30 ET).
 function getOrbFetchDate(): string {
-  const today = todayET();
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
-  }).formatToParts(new Date());
-  const wk = parts.find((p) => p.type === "weekday")?.value ?? "";
-  const h = parseInt(parts.find((p) => p.type === "hour")?.value ?? "0", 10);
-  const m = parseInt(parts.find((p) => p.type === "minute")?.value ?? "0", 10);
-  const beforeOpen = h < 9 || (h === 9 && m < 30);
-
-  if (wk === "Sat") return addCalendarDaysToIsoYmd(today, -1);
-  if (wk === "Sun") return addCalendarDaysToIsoYmd(today, -2);
-  if (beforeOpen) {
-    if (wk === "Mon") return addCalendarDaysToIsoYmd(today, -3);
-    return addCalendarDaysToIsoYmd(today, -1);
+  const et = getEtClockParts();
+  const beforeOpen = et.totalMinutes < 9 * 60 + 30;
+  if (!isNyseTradingDayYmd(et.ymd) || beforeOpen) {
+    return previousNyseTradingDayYmd(et.ymd);
   }
-  return today;
+  return et.ymd;
 }
 
 // Convert a UTC millisecond timestamp to ET hour/minute, DST-safe.
@@ -5803,26 +5801,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Refresh VIX hourly
   setInterval(fetchVix, 60 * 60_000);
 
-  // Returns true during regular US market hours (9:30–16:00 ET, Mon–Fri)
-  // Uses Intl.DateTimeFormat to reliably extract ET time parts regardless of server timezone.
+  // Returns true during NYSE regular session (9:30–4:00 ET, 1:00 PM on early closes; holidays closed).
   function isMarketOpen(): boolean {
     if (FORCE_MARKET_OPEN) return true;
-    const now = new Date();
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-    const parts = fmt.formatToParts(now);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-    const weekday = get("weekday");
-    const hour = parseInt(get("hour"), 10);
-    const minute = parseInt(get("minute"), 10);
-    if (["Sat", "Sun"].includes(weekday)) return false;
-    const totalMins = hour * 60 + minute;
-    return totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
+    return isNyseRegularSessionOpen();
   }
 
   let lastPnlDisplayTraceEtOpen: boolean | null = null;
@@ -5839,47 +5821,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Market status endpoint — frontend polls this so it always matches server truth
   app.get("/api/market-status", (_req, res) => {
-    const now = new Date();
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    });
-    const parts = fmt.formatToParts(now);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-    const weekday = get("weekday");
-    const hour = parseInt(get("hour"), 10);
-    const minute = parseInt(get("minute"), 10);
-    const second = parseInt(get("second"), 10);
-    const isWeekday = !["Sat", "Sun"].includes(weekday);
-    const totalMins = hour * 60 + minute;
-    const open = isWeekday && totalMins >= 9 * 60 + 30 && totalMins < 16 * 60;
-
-    // Compute seconds until next 9:30 AM ET open
-    let secondsUntilOpen = 0;
-    if (!open) {
-      const currentTotalSecs = hour * 3600 + minute * 60 + second;
-      const openSecs = 9 * 3600 + 30 * 60;
-      const dayOrder = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
-      const dayIdx = dayOrder.indexOf(weekday);
-      if (isWeekday && currentTotalSecs < openSecs) {
-        // Before open today
-        secondsUntilOpen = openSecs - currentTotalSecs;
-      } else {
-        // After close, or weekend — find next weekday open
-        const secsLeftToday = 86400 - currentTotalSecs;
-        let daysAhead = 1;
-        let nextDay = (dayIdx + 1) % 7;
-        while (nextDay === 0 || nextDay === 6) { daysAhead++; nextDay = (dayIdx + daysAhead) % 7; }
-        secondsUntilOpen = secsLeftToday + (daysAhead - 1) * 86400 + openSecs;
-      }
-    }
+    const et = getEtClockParts();
+    const sessionKind = getNyseSessionKindForYmd(et.ymd);
+    const holiday = getNyseHolidayName(et.ymd);
+    const open = isNyseRegularSessionOpen();
+    const secondsUntilOpen = open ? 0 : secondsUntilNyseSessionOpen();
 
     const regime = getMarketRegime();
-    res.json({ open, currentTimeET: `${get("hour")}:${get("minute")} ET`, secondsUntilOpen, regime });
+    res.json({
+      open,
+      sessionKind,
+      holiday,
+      closeTimeET: sessionKind === "early_close" ? "13:00" : "16:00",
+      currentTimeET: `${String(et.hour).padStart(2, "0")}:${String(et.minute).padStart(2, "0")} ET`,
+      secondsUntilOpen,
+      regime,
+    });
   });
 
   // ORB status endpoint — fetch real 30-min bars and calculate actual ORB (pro/premium only)
