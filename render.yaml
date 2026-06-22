@@ -23,6 +23,10 @@ services:
         value: https://profit-snipe.onrender.com
       - key: DISABLE_TEST_USER
         value: true
+      - key: BROKER_MODE
+        value: live
+      - key: ALLOW_LIVE_ORDERS
+        value: "true"
     healthCheckPath: /api/health
 
   # PostgreSQL Database
@@ -53,3 +57,5 @@ services:
 # - GOOGLE_SHEETS_SPREADSHEET_ID: For Sheets logging (optional)
 # - GOOGLE_SHEETS_CLIENT_EMAIL: For Sheets logging (optional)
 # - GOOGLE_SHEETS_PRIVATE_KEY: For Sheets logging (optional)
+# - SCHWAB_EXEC_USER_ID: App user id with linked Schwab OAuth (required for live orders)
+# - SCHWAB_ACCOUNT_HASH: Schwab account hash (optional if auto-resolved from linked account)

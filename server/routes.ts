@@ -853,12 +853,16 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
 }
 type BrokerMode = "paper" | "live";
 const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live" ? "live" : "paper";
-/** Legacy env flag — when true with BROKER_MODE=live, submit real Schwab Trader API orders from alerts. */
+/** Must be the literal string "true" with BROKER_MODE=live to submit real Schwab orders from alerts. */
 const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
-/** Live Schwab order path: BROKER_MODE=live and ALLOW_LIVE_ORDERS not explicitly false. */
-const LIVE_SCHWAB_ORDERS_ENABLED =
-  BROKER_MODE === "live" &&
-  (ALLOW_LIVE_ORDERS || String(process.env.ALLOW_LIVE_ORDERS ?? "").toLowerCase() !== "false");
+/** Live Schwab order path — both env vars required; no implicit enable. */
+const LIVE_SCHWAB_ORDERS_ENABLED = BROKER_MODE === "live" && ALLOW_LIVE_ORDERS;
+
+console.warn(
+  `BROKER_CONFIG mode=${BROKER_MODE} allowLiveOrders=${ALLOW_LIVE_ORDERS} liveSchwabOrdersEnabled=${LIVE_SCHWAB_ORDERS_ENABLED} ` +
+    `schwabExecUserId=${process.env.SCHWAB_EXEC_USER_ID ?? "(unset)"} ` +
+    `schwabAccountHash=${String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim() ? "(set)" : "(unset)"}`,
+);
 
 type PaperOrder = {
   id: string;
@@ -1143,6 +1147,10 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
   const orderIdMatch = location.match(/orders\/(\d+)/i);
   const orderId = orderIdMatch?.[1] ?? "";
   const responseText = await postResp.text().catch(() => "");
+  console.warn(
+    `SCHWAB_API_RESPONSE alert=${input.sourceAlertId} http=${postResp.status} orderId=${orderId || "(none)"} ` +
+      `body=${responseText.slice(0, 500)}`,
+  );
   if (!postResp.ok) {
     console.error(
       `SCHWAB_ORDER_REJECTED alert=${input.sourceAlertId} status=${postResp.status} body=${responseText.slice(0, 500)}`,
@@ -1543,7 +1551,13 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   const strat = String(meta?.strategy ?? "").toUpperCase();
   const isSpread = strat === "DEBIT_SPREAD" || strat === "CREDIT_SPREAD";
 
-  if (LIVE_SCHWAB_ORDERS_ENABLED) {
+  if (BROKER_MODE === "live") {
+    if (!LIVE_SCHWAB_ORDERS_ENABLED) {
+      console.error(
+        `SCHWAB_ORDER_SKIP alert=${alert.id} reason=live_mode_misconfigured set ALLOW_LIVE_ORDERS=true`,
+      );
+      return;
+    }
     if (!isSpread) {
       console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=single_leg_not_supported`);
       return;
@@ -5217,6 +5231,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       service: "profit-snipe",
       alertSystemVersion: ALERT_SYSTEM_VERSION,
       uptimeSec: Math.round(process.uptime()),
+      broker: {
+        mode: BROKER_MODE,
+        allowLiveOrders: ALLOW_LIVE_ORDERS,
+        liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
+        schwabExecUserId: process.env.SCHWAB_EXEC_USER_ID ?? null,
+        schwabAccountHashSet: Boolean(String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim()),
+      },
     });
   });
 
