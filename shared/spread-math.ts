@@ -23,7 +23,7 @@ export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const ask = leg.ask != null ? Number(leg.ask) : NaN;
   if (Number.isFinite(ask) && ask > 0) return ask;
-  return legMid(leg.bid, leg.ask);
+  return null;
 }
 
 /** Short leg of a debit spread — receive the bid (Schwab/TOS natural sell). */
@@ -31,7 +31,7 @@ export function spreadLegSellPrice(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const bid = leg.bid != null ? Number(leg.bid) : NaN;
   if (Number.isFinite(bid) && bid > 0) return bid;
-  return legMid(leg.bid, leg.ask);
+  return null;
 }
 
 /** Vertical debit limit: long ask − short bid (matches broker order entry). */
@@ -70,7 +70,7 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
     return null;
   }
   const mark = longBid - shortAsk;
-  return mark > 0 ? mark : 0.01;
+  return mark > 0 ? mark : null;
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */
