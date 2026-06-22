@@ -6603,7 +6603,7 @@ async function buildEmitTradeWithExecution(
     const positionExpiry =
       usedDebitSpread && spreadCommitExpiry ? spreadCommitExpiry : trade.expirationDate;
 
-    await maybeAutoPaperOrderFromAlert({
+    void maybeAutoPaperOrderFromAlert({
       id: inserted.id,
       symbol: trade.symbol,
       premium: entryPremium,
@@ -6784,8 +6784,37 @@ async function buildEmitTradeWithExecution(
 
         let tctx = await getRankThrottleContext(db, etNow, atMs);
         const execTrade = await buildEmitTradeWithExecution(trade, tctx.dailyCapitalUsed);
+        const spreadResolved =
+          (execTrade as any)._spreadResolved ??
+          (await quoteDebitSpreadForAlert(execTrade as any));
 
-        // Flow gate uses live spread mid (from buildEmitTradeWithExecution), not long-leg scanner ask.
+        if (liveOpenDebitSpreadOnly() && !spreadResolved.usedDebitSpread) {
+          console.warn(
+            `REJECT_REASON symbol=${trade.symbol} reason=spread_quote_required hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
+          );
+          logAlertControlDecision({
+            symbol: trade.symbol,
+            score: ranked.score,
+            label: ranked.label,
+            tradeCost: estimateLiveTradeCapitalUsd(execTrade),
+            dailyCapitalUsed: tctx.dailyCapitalUsed,
+            alertsSentToday: tctx.sentToday,
+            decision: "BLOCKED",
+            reason: "spread_quote_required",
+          });
+          continue;
+        }
+
+        const isDebitSpreadExec = String(execTrade.strategy ?? "").toUpperCase() === "DEBIT_SPREAD";
+        // Emit gate caps apply to mid−mid net (same basis as before natural-net display fix).
+        // Alert/commit still use Schwab natural net on execTrade.premium.
+        const flowGatePremium =
+          isDebitSpreadExec &&
+          spreadResolved.netDebitMid != null &&
+          spreadResolved.netDebitMid > 0
+            ? spreadResolved.netDebitMid
+            : parseFloat(String(execTrade.premium ?? trade.premium ?? 0));
+
         const flowGate = passesLiveQualityEmitGate({
           optionType: execTrade.optionType ?? trade.optionType,
           stockPrice: parseFloat(String(execTrade.stockPrice ?? trade.stockPrice ?? 0)),
@@ -6793,13 +6822,11 @@ async function buildEmitTradeWithExecution(
           openingLow: parseFloat(String(execTrade.openingLow ?? trade.openingLow ?? 0)),
           volume: Number(execTrade.volume ?? trade.volume ?? 0),
           openInterest: Number(execTrade.openInterest ?? trade.openInterest ?? 0),
-          premium: parseFloat(String(execTrade.premium ?? trade.premium ?? 0)),
+          premium: flowGatePremium,
           // Notional/flow gates measure the underlying single-leg flow, not the spread net debit.
-          notionalPremium: parseFloat(String(trade.premium ?? execTrade.premium ?? 0)),
+          notionalPremium: parseFloat(String(trade.premium ?? 0)),
           premiumFloor:
-            String(execTrade.strategy ?? "").toUpperCase() === "DEBIT_SPREAD"
-              ? LIVE_SPREAD_MIN_NET_DEBIT
-              : COND_MIN_PREMIUM,
+            isDebitSpreadExec ? LIVE_SPREAD_MIN_NET_DEBIT : COND_MIN_PREMIUM,
           filterHits: Number(execTrade.filterHits ?? trade.filterHits ?? 0),
           rankScore: ranked.score,
           minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
@@ -6889,27 +6916,6 @@ async function buildEmitTradeWithExecution(
 
         const selDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
         console.warn(`FINAL_SELECTION symbol=${trade.symbol} direction=${selDir} score=${ranked.score}`);
-
-        const spreadResolved =
-          (execTrade as any)._spreadResolved ??
-          (await quoteDebitSpreadForAlert(execTrade as any));
-        if (liveOpenDebitSpreadOnly() && !spreadResolved.usedDebitSpread) {
-          console.warn(
-            `REJECT_REASON symbol=${trade.symbol} reason=spread_quote_required hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
-          );
-          logAlertControlDecision({
-            symbol: trade.symbol,
-            score: ranked.score,
-            label: ranked.label,
-            tradeCost: ev.tradeCost,
-            dailyCapitalUsed: tctx.dailyCapitalUsed,
-            alertsSentToday: tctx.sentToday,
-            decision: "BLOCKED",
-            reason: "spread_quote_required",
-          });
-          releaseDailyCapitalReservation(etNow, ev.tradeCost);
-          continue;
-        }
 
         try {
           const committed = await commitLiveRankedAlert(
