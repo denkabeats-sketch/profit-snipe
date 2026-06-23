@@ -511,8 +511,8 @@ type SchwabOAuthEnv = {
 };
 const schwabTokensByUserId = new Map<number, SchwabTokenSet>();
 const schwabPaperTokensByUserId = new Map<number, SchwabTokenSet>();
-/** Cached trader account hash per user — avoids repeat accountNumbers calls on every order. */
-const schwabAccountHashByUserId = new Map<number, string>();
+/** Cached trader account hash per user+app — avoids repeat accountNumbers calls on every order. */
+const schwabAccountHashByUserId = new Map<string, string>();
 const pendingSchwabStates = new Map<string, { userId: number; createdAt: number; app: SchwabAppKind }>();
 
 // Schwab token hardening: refresh a bit early to avoid "mid-request" 401s.
@@ -529,6 +529,38 @@ const SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS = Math.max(
 const schwabTokenRefreshInFlight = new Map<string, Promise<SchwabTokenSet>>();
 function schwabRefreshLockKey(userId: number, app: SchwabAppKind): string {
   return `${app}:${userId}`;
+}
+
+function maskSchwabClientId(clientId: string): string {
+  const id = String(clientId ?? "").trim();
+  if (!id) return "(unset)";
+  return id.length <= 12 ? id : `${id.slice(0, 8)}...${id.slice(-4)}`;
+}
+
+function schwabOrderTrace(step: string, fields: Record<string, unknown>): void {
+  console.warn(`SCHWAB_ORDER_TRACE ${step} ${JSON.stringify(fields)}`);
+}
+
+/** Trader API (accountNumbers, orders) — separate from Market Data default app. */
+function resolveSchwabTraderAppKind(): SchwabAppKind {
+  const raw = String(process.env.SCHWAB_TRADER_APP ?? process.env.SCHWAB_ORDER_APP ?? "paper").trim().toLowerCase();
+  return raw === "default" ? "default" : "paper";
+}
+
+function schwabAccountHashCacheKey(userId: number, app: SchwabAppKind): string {
+  return `${app}:${userId}`;
+}
+
+function schwabTraderCredentialTrace(app: SchwabAppKind, userId: number, endpoint: string): void {
+  const cfg = getSchwabOAuthEnv(app);
+  schwabOrderTrace("TRADER_CREDENTIALS", {
+    userId,
+    oauthApp: app,
+    clientId: maskSchwabClientId(cfg.clientId),
+    redirectUri: cfg.redirectUri,
+    tokenSource: `${schwabTokenStatePrefix(app)}${userId}`,
+    endpoint,
+  });
 }
 
 async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKind): Promise<SchwabTokenSet> {
@@ -567,35 +599,8 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
       };
     }
   }
-  
-  // Fallback: try client credentials flow if refresh token is not available or fails
-  console.warn("⚠️ No valid refresh token available, attempting client credentials flow");
-  const clientBody = new URLSearchParams({
-    grant_type: "client_credentials",
-  });
-  const enc = (v: string) => encodeURIComponent(v);
-  const basicRaw = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-  const basicEncoded = Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString("base64");
-  const clientAttempts: Array<{ headers: Record<string, string>; body: string }> = [
-    { headers: { Authorization: `Basic ${basicRaw}`, "Content-Type": "application/x-www-form-urlencoded" }, body: clientBody.toString() },
-    { headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" }, body: clientBody.toString() },
-    { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${clientBody.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
-  ];
-  for (const a of clientAttempts) {
-    const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
-    if (!resp.ok) continue;
-    const json = await resp.json() as any;
-    const accessToken = String(json?.access_token ?? "");
-    const expiresInSec = Number(json?.expires_in ?? 1800);
-    if (!accessToken) continue;
-    return {
-      accessToken,
-      refreshToken: old.refreshToken || "placeholder_refresh_token_here",
-      expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
-      scope: typeof json?.scope === "string" ? json.scope : old.scope,
-    };
-  }
-  throw new Error("Schwab token refresh failed");
+
+  throw new Error(`Schwab token refresh failed for app=${app}`);
 }
 
 async function refreshSchwabTokensTopLevelLocked(
@@ -921,6 +926,7 @@ async function getValidSchwabTokensForUserGlobal(
   app: SchwabAppKind = "default",
 ): Promise<SchwabTokenSet> {
   if (schwabTokensByUserId.size === 0 && app === "default") await hydrateSchwabTokenMapFromState("default");
+  if (schwabPaperTokensByUserId.size === 0 && app === "paper") await hydrateSchwabTokenMapFromState("paper");
   const map = getSchwabTokenMap(app);
   let current = map.get(userId);
   if (!current) {
@@ -941,40 +947,91 @@ async function getValidSchwabTokensForUserGlobal(
 async function resolveSchwabExecUserIdAsync(): Promise<number> {
   const envRaw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
   if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
-  await hydrateSchwabTokenMapFromState("default");
-  for (const userId of schwabTokensByUserId.keys()) {
+  const traderApp = resolveSchwabTraderAppKind();
+  await hydrateSchwabTokenMapFromState(traderApp);
+  const map = getSchwabTokenMap(traderApp);
+  for (const userId of map.keys()) {
     if (Number.isFinite(userId) && userId > 0) return userId;
   }
   return 0;
 }
 
-async function resolveSchwabAccountHash(userId: number, app: SchwabAppKind = "default"): Promise<string> {
-  const fromEnv = String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim();
-  if (fromEnv) return fromEnv;
-  const cached = schwabAccountHashByUserId.get(userId);
-  if (cached) return cached;
-  const map = getSchwabTokenMap(app);
-  let tokens = map.get(userId) ?? (await getValidSchwabTokensForUserGlobal(userId, app));
-  const url = `${SCHWAB_API_BASE}/accounts/accountNumbers`;
-  const resp = await safeSchwabFetchWithAuthRetry({
+async function resolveSchwabAccountHash(
+  userId: number,
+  app: SchwabAppKind = resolveSchwabTraderAppKind(),
+  sourceAlertId?: number,
+): Promise<string> {
+  const clientId = getSchwabOAuthEnv(app).clientId;
+  const redirectUri = getSchwabOAuthEnv(app).redirectUri;
+  schwabOrderTrace("ENTER resolveSchwabAccountHash", {
+    alertId: sourceAlertId ?? null,
     userId,
-    appKind: app,
-    url,
-    token: tokens,
-    tokenUpdate: async (next) => {
-      tokens = next;
-      map.set(userId, next);
-      await saveSchwabTokensForUser(userId, next, app);
-    },
+    oauthApp: app,
+    clientId: maskSchwabClientId(clientId),
+    redirectUri,
+    tokenSource: `${schwabTokenStatePrefix(app)}${userId}`,
+  });
+  const fromEnv = String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim();
+  if (fromEnv) {
+    schwabOrderTrace("resolveSchwabAccountHash env hash", {
+      alertId: sourceAlertId ?? null,
+      userId,
+      oauthApp: app,
+      accountHash: `${fromEnv.slice(0, 8)}...`,
+    });
+    return fromEnv;
+  }
+  const cacheKey = schwabAccountHashCacheKey(userId, app);
+  const cached = schwabAccountHashByUserId.get(cacheKey);
+  if (cached) {
+    schwabOrderTrace("resolveSchwabAccountHash cache hit", {
+      alertId: sourceAlertId ?? null,
+      userId,
+      oauthApp: app,
+      accountHash: `${cached.slice(0, 8)}...`,
+    });
+    return cached;
+  }
+  const url = `${SCHWAB_API_BASE}/accounts/accountNumbers`;
+  schwabTraderCredentialTrace(app, userId, "GET /accounts/accountNumbers");
+  schwabOrderTrace("BEFORE accountNumbers request", {
+    alertId: sourceAlertId ?? null,
+    userId,
+    oauthApp: app,
+    clientId: maskSchwabClientId(clientId),
+    redirectUri,
+    requestUrl: url,
+  });
+  const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url });
+  const text = await resp.text().catch(() => "");
+  schwabOrderTrace("AFTER accountNumbers request", {
+    alertId: sourceAlertId ?? null,
+    userId,
+    oauthApp: app,
+    clientId: maskSchwabClientId(clientId),
+    redirectUri,
+    requestUrl: url,
+    httpStatus: resp.status,
+    responseBody: text.slice(0, 500),
   });
   if (!resp.ok) {
-    const text = await resp.text().catch(() => "");
     throw new Error(`Schwab accountNumbers failed (${resp.status}): ${text.slice(0, 300)}`);
   }
-  const rows = (await resp.json()) as Array<{ hashValue?: string; accountNumber?: string }>;
+  let rows: Array<{ hashValue?: string; accountNumber?: string }> = [];
+  try {
+    rows = text ? JSON.parse(text) : [];
+  } catch {
+    throw new Error(`Schwab accountNumbers invalid JSON: ${text.slice(0, 200)}`);
+  }
   const hash = rows?.[0]?.hashValue;
   if (!hash) throw new Error("No Schwab account hash — link Schwab and set SCHWAB_ACCOUNT_HASH if needed");
-  schwabAccountHashByUserId.set(userId, hash);
+  schwabAccountHashByUserId.set(cacheKey, hash);
+  schwabOrderTrace("resolveSchwabAccountHash resolved", {
+    alertId: sourceAlertId ?? null,
+    userId,
+    oauthApp: app,
+    accountHash: `${hash.slice(0, 8)}...`,
+  });
   return hash;
 }
 
@@ -984,6 +1041,7 @@ async function schwabTraderFetchWithAuthRetry(input: {
   url: string;
   init?: RequestInit;
 }): Promise<globalThis.Response> {
+  schwabTraderCredentialTrace(input.appKind, input.userId, input.init?.method ? `${input.init.method} ${input.url}` : `GET ${input.url}`);
   const map = getSchwabTokenMap(input.appKind);
   let tokens = await getValidSchwabTokensForUserGlobal(input.userId, input.appKind);
 
@@ -1084,21 +1142,10 @@ async function fetchSchwabOrderStatus(
 ): Promise<{ status: string; filled: boolean; rejected: boolean } | null> {
   if (!orderId || !/^\d+$/.test(orderId)) return null;
   try {
-    const accountHash = await resolveSchwabAccountHash(userId);
-    const map = getSchwabTokenMap("default");
-    let tokens = await getValidSchwabTokensForUserGlobal(userId);
+    const app = resolveSchwabTraderAppKind();
+    const accountHash = await resolveSchwabAccountHash(userId, app);
     const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders/${encodeURIComponent(orderId)}`;
-    const resp = await safeSchwabFetchWithAuthRetry({
-      userId,
-      appKind: "default",
-      url,
-      token: tokens,
-      tokenUpdate: async (next) => {
-        tokens = next;
-        map.set(userId, next);
-        await saveSchwabTokensForUser(userId, next, "default");
-      },
-    });
+    const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url });
     if (!resp.ok) return null;
     const json = (await resp.json()) as { status?: string };
     const status = String(json?.status ?? "").toUpperCase();
@@ -1124,15 +1171,30 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
   limitNetDebit: number;
   sourceAlertId: number;
 }): Promise<SchwabOrderSubmitResult> {
-  const app: SchwabAppKind = "default";
+  const app = resolveSchwabTraderAppKind();
   const userId = input.userId;
-  const accountHash = await resolveSchwabAccountHash(userId, app);
+  const cfg = getSchwabOAuthEnv(app);
+  schwabOrderTrace("ENTER submitSchwabVerticalDebitSpreadOrder", {
+    alertId: input.sourceAlertId,
+    userId,
+    oauthApp: app,
+    clientId: maskSchwabClientId(cfg.clientId),
+    redirectUri: cfg.redirectUri,
+    tokenSource: `${schwabTokenStatePrefix(app)}${userId}`,
+    symbol: input.symbol,
+  });
+  const accountHash = await resolveSchwabAccountHash(userId, app, input.sourceAlertId);
   const body = buildSchwabVerticalDebitSpreadOrder(input);
   const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
-  console.warn(
-    `SCHWAB_ORDER_SUBMIT alert=${input.sourceAlertId} symbol=${input.symbol} ${input.optionType} ` +
-      `${input.longStrike}/${input.shortStrike} qty=${body.orderLegCollection[0].quantity} limit=${body.price}`,
-  );
+  schwabOrderTrace("BEFORE Schwab order POST", {
+    alertId: input.sourceAlertId,
+    userId,
+    oauthApp: app,
+    clientId: maskSchwabClientId(cfg.clientId),
+    redirectUri: cfg.redirectUri,
+    accountHash: `${accountHash.slice(0, 8)}...`,
+    requestUrl: url,
+  });
   const postResp = await schwabTraderFetchWithAuthRetry({
     userId,
     appKind: app,
@@ -1147,10 +1209,18 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
   const orderIdMatch = location.match(/orders\/(\d+)/i);
   const orderId = orderIdMatch?.[1] ?? "";
   const responseText = await postResp.text().catch(() => "");
-  console.warn(
-    `SCHWAB_API_RESPONSE alert=${input.sourceAlertId} http=${postResp.status} orderId=${orderId || "(none)"} ` +
-      `body=${responseText.slice(0, 500)}`,
-  );
+  schwabOrderTrace("AFTER Schwab order POST", {
+    alertId: input.sourceAlertId,
+    userId,
+    oauthApp: app,
+    clientId: maskSchwabClientId(cfg.clientId),
+    redirectUri: cfg.redirectUri,
+    accountHash: `${accountHash.slice(0, 8)}...`,
+    requestUrl: url,
+    httpStatus: postResp.status,
+    orderId: orderId || null,
+    responseBody: responseText.slice(0, 500),
+  });
   if (!postResp.ok) {
     console.error(
       `SCHWAB_ORDER_REJECTED alert=${input.sourceAlertId} status=${postResp.status} body=${responseText.slice(0, 500)}`,
@@ -1514,6 +1584,12 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   optionType?: string | null;
   contracts?: number | null;
 }): Promise<void> {
+  schwabOrderTrace("ENTER maybeAutoPaperOrderFromAlert", {
+    alertId: alert.id,
+    symbol: alert.symbol,
+    mode: BROKER_MODE,
+    liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
+  });
   console.warn(
     `BROKER_ORDER_ATTEMPT alert=${alert.id} symbol=${alert.symbol} mode=${BROKER_MODE} live=${LIVE_SCHWAB_ORDERS_ENABLED}`,
   );
@@ -1562,7 +1638,7 @@ async function maybeAutoPaperOrderFromAlert(alert: {
       console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=single_leg_not_supported`);
       return;
     }
-    await hydrateSchwabTokenMapFromState("default");
+    await hydrateSchwabTokenMapFromState(resolveSchwabTraderAppKind());
     const userId = await resolveSchwabExecUserIdAsync();
     if (!userId) {
       console.error(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=no_schwab_user set SCHWAB_EXEC_USER_ID`);
