@@ -862,6 +862,11 @@ const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLow
 const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
 /** Live Schwab order path — both env vars required; no implicit enable. */
 const LIVE_SCHWAB_ORDERS_ENABLED = BROKER_MODE === "live" && ALLOW_LIVE_ORDERS;
+/** Live broker contract count — defaults to 1; alert book sizing must not flow to Schwab. */
+const SCHWAB_ORDER_CONTRACTS = Math.max(
+  1,
+  Math.min(30, Math.floor(Number(process.env.SCHWAB_ORDER_CONTRACTS ?? 1) || 1)),
+);
 
 const SCHWAB_TRADER_APP_KIND = resolveSchwabTraderAppKind();
 const SCHWAB_TRADER_OAUTH = getSchwabOAuthEnv(SCHWAB_TRADER_APP_KIND);
@@ -871,7 +876,7 @@ console.warn(
     `schwabExecUserId=${process.env.SCHWAB_EXEC_USER_ID ?? "(unset)"} ` +
     `schwabAccountHash=${String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim() ? "(set)" : "(unset)"} ` +
     `schwabTraderApp=${SCHWAB_TRADER_APP_KIND} schwabTraderClientId=${maskSchwabClientId(SCHWAB_TRADER_OAUTH.clientId)} ` +
-    `schwabTraderRedirect=${SCHWAB_TRADER_OAUTH.redirectUri || "(unset)"}`,
+    `schwabTraderRedirect=${SCHWAB_TRADER_OAUTH.redirectUri || "(unset)"} schwabOrderContracts=${SCHWAB_ORDER_CONTRACTS}`,
 );
 
 type PaperOrder = {
@@ -1095,7 +1100,7 @@ function buildSchwabVerticalDebitSpreadOrder(input: {
   if (!symLong || !symShort) {
     throw new Error(`Invalid spread OCC legs ${occLong} / ${occShort}`);
   }
-  const qty = Math.max(1, Math.min(30, Math.round(input.quantity)));
+  const qty = Math.max(1, Math.min(SCHWAB_ORDER_CONTRACTS, Math.round(input.quantity)));
   const price = schwabOrderPrice(input.limitNetDebit);
   const putSpread = input.optionType === "PUT";
   const buyLeg = {
@@ -1662,7 +1667,13 @@ async function maybeAutoPaperOrderFromAlert(alert: {
     const shortK = parseFloat(String(alert.shortStrike ?? meta?.shortStrikePrice ?? ""));
     const expiry = String(alert.expirationDate ?? meta?.expirationDate ?? "").trim();
     const opt = String(alert.optionType ?? meta?.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
-    const qty = Math.max(1, Number(alert.contracts ?? meta?.contracts ?? 1) || 1);
+    const alertBookQty = Math.max(1, Number(alert.contracts ?? meta?.contracts ?? 1) || 1);
+    const qty = SCHWAB_ORDER_CONTRACTS;
+    if (alertBookQty !== qty) {
+      console.warn(
+        `SCHWAB_ORDER_QTY alert=${alert.id} broker=${qty} alert_book=${alertBookQty} (live broker uses SCHWAB_ORDER_CONTRACTS, not alert sizing)`,
+      );
+    }
     if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) {
       console.warn(
         `SCHWAB_ORDER_SKIP alert=${alert.id} reason=missing_spread_legs long=${longK} short=${shortK} expiry=${expiry} strat=${strat}`,
@@ -5331,6 +5342,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         schwabTraderClientId: maskSchwabClientId(SCHWAB_TRADER_OAUTH.clientId),
         schwabTraderRedirectUri: SCHWAB_TRADER_OAUTH.redirectUri || null,
         schwabTraderTokenKeyPrefix: schwabTokenStatePrefix(SCHWAB_TRADER_APP_KIND),
+        schwabOrderContracts: SCHWAB_ORDER_CONTRACTS,
       },
     });
   });

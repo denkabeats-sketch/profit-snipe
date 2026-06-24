@@ -61,4 +61,5 @@ services:
 # - GOOGLE_SHEETS_PRIVATE_KEY: For Sheets logging (optional)
 # - SCHWAB_EXEC_USER_ID: App user id with linked Schwab OAuth (required for live orders)
 # - SCHWAB_TRADER_APP: paper (trading app) or default — must match Accounts & Trading enabled app
+# - SCHWAB_ORDER_CONTRACTS: live broker qty per alert (default 1 — do not use alert book sizing)
 # - SCHWAB_ACCOUNT_HASH: Schwab account hash (optional if auto-resolved from linked account)
