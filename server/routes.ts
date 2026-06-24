@@ -1276,6 +1276,288 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
   };
 }
 
+/** One close attempt per alert — prevents stop/trail monitor from spamming Schwab. */
+const schwabCloseSubmittedAlertIds = new Set<number>();
+const schwabCloseInFlightByAlertId = new Map<number, Promise<void>>();
+
+async function hydrateSchwabCloseSubmittedAlertIds(): Promise<void> {
+  try {
+    const rows = await db
+      .select({ sourceAlertId: brokerPaperOrders.sourceAlertId })
+      .from(brokerPaperOrders);
+    const counts = new Map<number, number>();
+    for (const r of rows) {
+      const id = Number(r.sourceAlertId);
+      if (!Number.isFinite(id) || id <= 0) continue;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    for (const [id, cnt] of counts) {
+      if (cnt >= 2) schwabCloseSubmittedAlertIds.add(id);
+    }
+  } catch (e) {
+    console.error("hydrateSchwabCloseSubmittedAlertIds failed:", e);
+  }
+}
+
+function buildSchwabVerticalDebitSpreadCloseOrder(input: {
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+  quantity: number;
+  limitNetCredit: number;
+}) {
+  const opt = input.optionType;
+  const occLong = buildOccTicker(input.symbol, input.longStrike, input.expirationDate, opt);
+  const occShort = buildOccTicker(input.symbol, input.shortStrike, input.expirationDate, opt);
+  const symLong = occToSchwabOptionSymbol(occLong);
+  const symShort = occToSchwabOptionSymbol(occShort);
+  if (!symLong || !symShort) {
+    throw new Error(`Invalid spread OCC legs ${occLong} / ${occShort}`);
+  }
+  const qty = Math.max(1, Math.min(SCHWAB_ORDER_CONTRACTS, Math.round(input.quantity)));
+  const price = schwabOrderPrice(Math.max(0.01, input.limitNetCredit));
+  const putSpread = input.optionType === "PUT";
+  const closeLongLeg = {
+    orderLegType: "OPTION",
+    legId: putSpread ? 2 : 1,
+    instruction: "SELL_TO_CLOSE",
+    quantity: qty,
+    positionEffect: "CLOSING",
+    instrument: { symbol: symLong, assetType: "OPTION" },
+  };
+  const closeShortLeg = {
+    orderLegType: "OPTION",
+    legId: putSpread ? 1 : 2,
+    instruction: "BUY_TO_CLOSE",
+    quantity: qty,
+    positionEffect: "CLOSING",
+    instrument: { symbol: symShort, assetType: "OPTION" },
+  };
+  return {
+    orderType: "NET_CREDIT",
+    session: "NORMAL",
+    duration: "DAY",
+    price,
+    orderStrategyType: "SINGLE",
+    complexOrderStrategyType: "VERTICAL",
+    orderLegCollection: putSpread ? [closeShortLeg, closeLongLeg] : [closeLongLeg, closeShortLeg],
+  };
+}
+
+async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
+  userId: number;
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+  quantity: number;
+  limitNetCredit: number;
+  sourceAlertId: number;
+  exitReason: string;
+}): Promise<SchwabOrderSubmitResult> {
+  const app = resolveSchwabTraderAppKind();
+  const userId = input.userId;
+  const cfg = getSchwabOAuthEnv(app);
+  const accountHash = await resolveSchwabAccountHash(userId, app, input.sourceAlertId);
+  const body = buildSchwabVerticalDebitSpreadCloseOrder(input);
+  const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
+  console.warn(
+    `SCHWAB_CLOSE_SUBMIT alert=${input.sourceAlertId} reason=${input.exitReason} symbol=${input.symbol} ${input.optionType} ` +
+      `${input.longStrike}/${input.shortStrike} qty=${body.orderLegCollection[0].quantity} limit=${body.price}`,
+  );
+  const postResp = await schwabTraderFetchWithAuthRetry({
+    userId,
+    appKind: app,
+    url,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  });
+  const location = postResp.headers.get("location") ?? "";
+  const orderIdMatch = location.match(/orders\/(\d+)/i);
+  const orderId = orderIdMatch?.[1] ?? "";
+  const responseText = await postResp.text().catch(() => "");
+  console.warn(
+    `SCHWAB_CLOSE_API_RESPONSE alert=${input.sourceAlertId} http=${postResp.status} orderId=${orderId || "(none)"} ` +
+      `body=${responseText.slice(0, 500)}`,
+  );
+  if (!postResp.ok) {
+    console.error(
+      `SCHWAB_CLOSE_REJECTED alert=${input.sourceAlertId} status=${postResp.status} body=${responseText.slice(0, 500)}`,
+    );
+    return {
+      ok: false,
+      orderId,
+      status: "REJECTED",
+      limitPrice: body.price,
+      detail: responseText.slice(0, 500),
+    };
+  }
+  if (!orderId) {
+    console.error(
+      `SCHWAB_CLOSE_ACCEPTED_NO_ID alert=${input.sourceAlertId} status=${postResp.status} location=${location}`,
+    );
+    return {
+      ok: false,
+      orderId: "",
+      status: "SUBMITTED_NO_ID",
+      limitPrice: body.price,
+      detail: responseText.slice(0, 200) || location,
+    };
+  }
+  console.warn(
+    `SCHWAB_CLOSE_ACCEPTED alert=${input.sourceAlertId} orderId=${orderId} status=${postResp.status} reason=${input.exitReason}`,
+  );
+  return {
+    ok: true,
+    orderId,
+    status: postResp.status === 201 ? "WORKING" : "SUBMITTED",
+    limitPrice: body.price,
+    detail: responseText.slice(0, 200) || location,
+  };
+}
+
+async function submitLiveSchwabCloseFromPosition(input: {
+  sourceAlertId: number;
+  positionId: number;
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+  limitNetCredit: number;
+  exitReason: string;
+  quantity?: number;
+}): Promise<void> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  const alertId = Number(input.sourceAlertId);
+  if (!Number.isFinite(alertId) || alertId <= 0) return;
+  if (schwabCloseSubmittedAlertIds.has(alertId)) return;
+
+  const existing = schwabCloseInFlightByAlertId.get(alertId);
+  if (existing) {
+    await existing.catch(() => {});
+    return;
+  }
+
+  const job = (async () => {
+    if (
+      !Number.isFinite(input.longStrike) ||
+      !Number.isFinite(input.shortStrike) ||
+      input.shortStrike <= 0 ||
+      !input.expirationDate
+    ) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=missing_spread_legs`,
+      );
+      return;
+    }
+
+    const brokerRows = await db
+      .select()
+      .from(brokerPaperOrders)
+      .where(eq(brokerPaperOrders.sourceAlertId, alertId))
+      .orderBy(asc(brokerPaperOrders.createdAt))
+      .limit(5);
+    if (brokerRows.length >= 2) {
+      schwabCloseSubmittedAlertIds.add(alertId);
+      return;
+    }
+    const openRow = brokerRows[0];
+    if (!openRow || !/^\d+$/.test(String(openRow.id))) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=no_schwab_open_order`,
+      );
+      return;
+    }
+    if (String(openRow.status ?? "").toUpperCase() === "REJECTED") {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=open_order_rejected`,
+      );
+      return;
+    }
+
+    schwabCloseSubmittedAlertIds.add(alertId);
+
+    const userId = await resolveSchwabExecUserIdAsync();
+    if (!userId) {
+      console.error(`SCHWAB_CLOSE_SKIP alert=${alertId} reason=no_schwab_user`);
+      return;
+    }
+
+    const qty = Math.max(
+      1,
+      Math.min(
+        SCHWAB_ORDER_CONTRACTS,
+        Number(input.quantity ?? openRow.quantity ?? SCHWAB_ORDER_CONTRACTS) || 1,
+      ),
+    );
+
+    try {
+      const result = await submitSchwabVerticalDebitSpreadCloseOrder({
+        userId,
+        symbol: input.symbol,
+        optionType: input.optionType,
+        longStrike: input.longStrike,
+        shortStrike: input.shortStrike,
+        expirationDate: input.expirationDate,
+        quantity: qty,
+        limitNetCredit: input.limitNetCredit,
+        sourceAlertId: alertId,
+        exitReason: input.exitReason,
+      });
+      if (result.orderId) {
+        await recordPaperOrder({
+          id: result.orderId,
+          userId,
+          symbol: input.symbol,
+          side: "SELL",
+          quantity: qty,
+          orderType: "LIMIT",
+          limitPrice: result.limitPrice,
+          status: result.ok ? result.status : "REJECTED",
+          fillPrice: result.limitPrice,
+          createdAt: new Date().toISOString(),
+          sourceAlertId: alertId,
+        });
+        if (result.ok) {
+          void (async () => {
+            for (let i = 0; i < 4; i++) {
+              await new Promise<void>((r) => setTimeout(r, 1000));
+              const polled = await fetchSchwabOrderStatus(userId, result.orderId);
+              if (!polled) continue;
+              if (polled.rejected || polled.filled) {
+                await db
+                  .update(brokerPaperOrders)
+                  .set({ status: polled.rejected ? "REJECTED" : "FILLED" })
+                  .where(eq(brokerPaperOrders.id, result.orderId));
+                console.warn(
+                  `SCHWAB_CLOSE_POLL alert=${alertId} orderId=${result.orderId} status=${polled.status}`,
+                );
+                break;
+              }
+            }
+          })();
+        }
+      }
+    } catch (e) {
+      console.error(`SCHWAB_CLOSE_FAIL alert=${alertId} position=${input.positionId} ${(e as Error).message}`);
+    }
+  })();
+
+  schwabCloseInFlightByAlertId.set(alertId, job);
+  try {
+    await job;
+  } finally {
+    if (schwabCloseInFlightByAlertId.get(alertId) === job) schwabCloseInFlightByAlertId.delete(alertId);
+  }
+}
+
 function simulateSmartFill(input: {
   side: "BUY" | "SELL";
   orderType: "MARKET" | "LIMIT";
@@ -5295,6 +5577,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     )
   `);
   await ensureRuntimeStateTable();
+  void hydrateSchwabCloseSubmittedAlertIds();
 
   // Schwab token proactively refresh loop (keeps long-running scanners stable).
   // Refreshes only when tokens are within `SCHWAB_TOKEN_REFRESH_BUFFER_MS` of expiry.
@@ -7546,6 +7829,87 @@ async function buildEmitTradeWithExecution(
   void backfillMissingSpreadShortStrikesFromChain();
   void repairSpreadEntryPricesFromAlerts();
 
+  async function closePositionWithBrokerExit(params: {
+    pos: {
+      id: number;
+      alertId: number;
+      symbol: string;
+      strategy?: string | null;
+      strikePrice: string | null;
+      shortStrikePrice?: string | null;
+      expirationDate: string | null;
+      optionType: string | null;
+      entryPrice: string | null;
+      entryTime: Date | null;
+    };
+    exitStr: string;
+    pnlStr: string;
+    exitReason: string;
+    exitPremium: number;
+    now: Date;
+    triggerLog: string;
+    consoleLog?: string;
+  }): Promise<void> {
+    const { pos, exitStr, pnlStr, exitReason, exitPremium, now, triggerLog, consoleLog } = params;
+    console.warn(triggerLog);
+
+    const alertId = Number(pos.alertId ?? 0);
+    const strat = String(pos.strategy ?? "").toUpperCase();
+    const shortMem = liveDebitSpreadShortKByPositionId.get(Number(pos.id));
+    const hasShortDb = pos.shortStrikePrice != null && String(pos.shortStrikePrice).trim() !== "";
+    const isDebitSpread = strat === "DEBIT_SPREAD" || hasShortDb || shortMem != null;
+    const longK = parseFloat(String(pos.strikePrice ?? ""));
+    const shortK = parseFloat(String(pos.shortStrikePrice ?? "")) || shortMem || NaN;
+    const opt = String(pos.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+    const expiry = String(pos.expirationDate ?? "").trim();
+
+    if (LIVE_SCHWAB_ORDERS_ENABLED && isDebitSpread) {
+      await submitLiveSchwabCloseFromPosition({
+        sourceAlertId: alertId,
+        positionId: Number(pos.id),
+        symbol: String(pos.symbol),
+        optionType: opt as "CALL" | "PUT",
+        longStrike: longK,
+        shortStrike: shortK,
+        expirationDate: expiry,
+        limitNetCredit: Math.max(0.01, exitPremium),
+        exitReason,
+      });
+    } else if (!LIVE_SCHWAB_ORDERS_ENABLED) {
+      await recordPaperCloseFromPosition({
+        sourceAlertId: alertId,
+        symbol: String(pos.symbol),
+        exitPremium,
+      });
+    }
+
+    delete peakPnlByPosId[pos.id];
+    liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
+    spreadPnlBasisMidByPositionId.delete(Number(pos.id));
+
+    await storage.updateBacktestPosition(pos.id, {
+      currentPrice: exitStr,
+      exitPrice: exitStr,
+      exitTime: now,
+      exitReason,
+      pnlPct: pnlStr,
+      status: "CLOSED",
+    });
+    void fillExitOnSheet({
+      symbol: pos.symbol,
+      expiration: pos.expirationDate as string,
+      strike: pos.strikePrice as string,
+      entryPrice: pos.entryPrice as string,
+      entryTime: (pos.entryTime as any)?.toString() ?? "",
+      exitPrice: exitStr,
+      exitTime: now.toISOString(),
+      pnlPct: pnlStr,
+      optionType: pos.optionType as string,
+      alertId: pos.alertId ?? null,
+    });
+    if (consoleLog) console.log(consoleLog);
+  }
+
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (!isMarketOpen()) return;
@@ -7598,22 +7962,14 @@ async function buildEmitTradeWithExecution(
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
         if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
-          delete peakPnlByPosId[pos.id];
-          liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
-          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: "0.00",
-            exitPrice: "0.00",
-            exitTime: now,
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr: "0.00",
+            pnlStr: "0.00",
             exitReason: "EXPIRED",
-            pnlPct: "0.00",
-            status: "CLOSED",
-          });
-          await recordPaperCloseFromPosition({
-            sourceAlertId: Number(pos.alertId ?? 0),
-            symbol: String(pos.symbol),
-            // close leg marker for expired contracts
             exitPremium: 0.01,
+            now,
+            triggerLog: `POSITION_EXPIRED id=${pos.id} symbol=${pos.symbol}`,
           });
           continue;
         }
@@ -7655,11 +8011,6 @@ async function buildEmitTradeWithExecution(
         // ride past the configured stop (−50% default). The booked P&L is still clamped to the stop
         // below so a single transient mark cannot record worse than the intended risk.
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
-          delete peakPnlByPosId[pos.id];
-          liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
-          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
-          // Align live bookkeeping with simulateIntradayExit: clamp booked stop to POSITION_STOP_LOSS_PCT so
-          // transient marks / stale quotes cannot record worse than configured risk (-50 default).
           const entryPremStop = parseFloat(String(pos.entryPrice ?? ""));
           const bookedPnlPct = Number.isFinite(entryPremStop) && entryPremStop > 0
             ? Math.max(STOP_LOSS_PCT, pnlPct)
@@ -7672,160 +8023,79 @@ async function buildEmitTradeWithExecution(
             : currentPremium;
           const exitStr = clampExitPremium.toFixed(2);
           const pnlStr = bookedPnlPct.toFixed(2);
-          console.warn(
-            `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
-          );
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: exitStr,
-            exitPrice: exitStr,
-            exitTime: now,
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr,
+            pnlStr,
             exitReason: "STOP_LOSS",
-            pnlPct: pnlStr,
-            status: "CLOSED",
-          });
-          void fillExitOnSheet({
-            symbol: pos.symbol,
-            expiration: pos.expirationDate as string,
-            strike: pos.strikePrice as string,
-            entryPrice: pos.entryPrice as string,
-            entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: exitStr,
-            exitTime: now.toISOString(),
-            pnlPct: pnlStr,
-            optionType: pos.optionType as string,
-            alertId: pos.alertId ?? null,
-          });
-          await recordPaperCloseFromPosition({
-            sourceAlertId: Number(pos.alertId ?? 0),
-            symbol: String(pos.symbol),
             exitPremium: Number(clampExitPremium),
+            now,
+            triggerLog:
+              `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
+            consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
-          console.log(`🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`);
         } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
-          delete peakPnlByPosId[pos.id];
-          liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
-          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const minTp = minTpPct;
           const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
-          console.warn(
-            `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct.toFixed(2)} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-          );
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: bankStr,
-            exitPrice: bankStr,
-            exitTime: now,
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr: bankStr,
+            pnlStr: tgtPct.toFixed(2),
             exitReason: "PROFIT_TARGET",
-            pnlPct: tgtPct.toFixed(2),
-            status: "CLOSED",
-          });
-          void fillExitOnSheet({
-            symbol: pos.symbol,
-            expiration: pos.expirationDate as string,
-            strike: pos.strikePrice as string,
-            entryPrice: pos.entryPrice as string,
-            entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: bankStr,
-            exitTime: now.toISOString(),
-            pnlPct: tgtPct.toFixed(2),
-            optionType: pos.optionType as string,
-            alertId: pos.alertId ?? null,
-          });
-          await recordPaperCloseFromPosition({
-            sourceAlertId: Number(pos.alertId ?? 0),
-            symbol: String(pos.symbol),
             exitPremium: Number(bankPx),
+            now,
+            triggerLog:
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct.toFixed(2)} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${tgtPct.toFixed(1)}% booked (trail from peak ${peak.toFixed(1)}%)`,
           });
-          console.log(`✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${tgtPct.toFixed(1)}% booked (trail from peak ${peak.toFixed(1)}%)`);
         } else if (
           !inTrailingRegime &&
           peak + EPS >= preTrailBankPct &&
           peak + EPS < trailArmPct &&
           pnlPct <= preTrailBankPct + EPS
         ) {
-          delete peakPnlByPosId[pos.id];
-          liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
-          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const tgtPct = preTrailBankPct;
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
-          console.warn(
-            `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-          );
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: bankStr,
-            exitPrice: bankStr,
-            exitTime: now,
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr: bankStr,
+            pnlStr: tgtPct.toFixed(2),
             exitReason: "PROFIT_TARGET",
-            pnlPct: tgtPct.toFixed(2),
-            status: "CLOSED",
-          });
-          void fillExitOnSheet({
-            symbol: pos.symbol,
-            expiration: pos.expirationDate as string,
-            strike: pos.strikePrice as string,
-            entryPrice: pos.entryPrice as string,
-            entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: bankStr,
-            exitTime: now.toISOString(),
-            pnlPct: tgtPct.toFixed(2),
-            optionType: pos.optionType as string,
-            alertId: pos.alertId ?? null,
-          });
-          await recordPaperCloseFromPosition({
-            sourceAlertId: Number(pos.alertId ?? 0),
-            symbol: String(pos.symbol),
             exitPremium: Number(bankPx),
+            now,
+            triggerLog:
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`,
           });
-          console.log(`✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`);
         } else if (
           !inTrailingRegime &&
           exitCfg.fixedTakeProfitPct != null &&
           peak + EPS >= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) &&
           pnlPct <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS
         ) {
-          delete peakPnlByPosId[pos.id];
-          liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
-          spreadPnlBasisMidByPositionId.delete(Number(pos.id));
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const tgtPct = Math.max(minTpPct, exitCfg.fixedTakeProfitPct);
           const bankPx =
             Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
           const bankStr = bankPx.toFixed(2);
-          console.warn(
-            `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-          );
-          await storage.updateBacktestPosition(pos.id, {
-            currentPrice: bankStr,
-            exitPrice: bankStr,
-            exitTime: now,
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr: bankStr,
+            pnlStr: tgtPct.toFixed(2),
             exitReason: "PROFIT_TARGET",
-            pnlPct: tgtPct.toFixed(2),
-            status: "CLOSED",
-          });
-          void fillExitOnSheet({
-            symbol: pos.symbol,
-            expiration: pos.expirationDate as string,
-            strike: pos.strikePrice as string,
-            entryPrice: pos.entryPrice as string,
-            entryTime: (pos.entryTime as any)?.toString() ?? "",
-            exitPrice: bankStr,
-            exitTime: now.toISOString(),
-            pnlPct: tgtPct.toFixed(2),
-            optionType: pos.optionType as string,
-            alertId: pos.alertId ?? null,
-          });
-          await recordPaperCloseFromPosition({
-            sourceAlertId: Number(pos.alertId ?? 0),
-            symbol: String(pos.symbol),
             exitPremium: Number(bankPx),
+            now,
+            triggerLog:
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`,
           });
-          console.log(`✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`);
         } else {
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
