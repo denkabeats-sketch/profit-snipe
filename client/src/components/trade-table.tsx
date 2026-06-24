@@ -8,7 +8,6 @@ import {
   contractPassesVolOiFilter,
   COND_NOTIONAL_MIN,
   COND_BLOCK_MIN,
-  alertFilterHitCount,
 } from "@shared/scanner-filters";
 import { Zap, Star, StarOff, Lock } from "lucide-react";
 import { useWatchlist } from "@/hooks/use-watchlist";
@@ -126,23 +125,11 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const isCall    = String(trade.optionType ?? "").toUpperCase() === "CALL";
 
                 // 5-condition scoring — UI thresholds mirror server COND_* values
-                const cOrb        = stockPrice > 0 && orbHigh > 0 && orbLow > 0 && (isCall ? stockPrice > orbHigh : stockPrice < orbLow);
+                const cOrb        = isCall ? stockPrice > orbHigh : stockPrice < orbLow;
                 const cGamma      = gamma >= COND_GAMMA_MIN;
                 const cVolOI      = contractPassesVolOiFilter({ volume, openInterest: oi });
                 const cNotional   = (volume * premium * 100) >= COND_NOTIONAL_MIN;
                 const cBlock      = volume >= COND_BLOCK_MIN;
-                const persistedHits = trade.filterHits != null && trade.filterHits !== undefined ? Number(trade.filterHits) : null;
-                const totalHits =
-                  persistedHits != null && Number.isFinite(persistedHits)
-                    ? persistedHits
-                    : alertFilterHitCount({
-                        orbBreakout: cOrb,
-                        gamma,
-                        volume,
-                        openInterest: oi,
-                        premium,
-                      });
-                const allFive     = totalHits === 5;
 
                 const BADGES = [
                   { key: "ORB",  pass: cOrb,      color: "text-orange-400 border-orange-400/40 bg-orange-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
@@ -151,6 +138,8 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                   { key: "$$$",  pass: cNotional, color: "text-green-400  border-green-400/40  bg-green-400/10",   dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
                   { key: "BLK",  pass: cBlock,    color: "text-purple-400 border-purple-400/40 bg-purple-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
                 ] as const;
+                const totalHits = BADGES.filter((b) => b.pass).length;
+                const allFive     = totalHits === 5;
 
                 return (
                   <tr

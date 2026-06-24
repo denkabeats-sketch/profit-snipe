@@ -10,7 +10,6 @@ import {
   COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_MULTIPLE,
   contractPassesVolOiFilter,
-  alertFilterHitCount,
 } from "@shared/scanner-filters";
 import { creditSpreadMetrics, debitSpreadMetrics, spreadWidthUsd, legMid, spreadLegBuyPrice, spreadLegSellPrice, debitSpreadNaturalNet, creditSpreadNaturalNet } from "@shared/spread-math";
 import { 
@@ -855,16 +854,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               },
             ] as const;
 
-            const persistedHits = t.filterHits != null && t.filterHits !== undefined ? Number(t.filterHits) : NaN;
-            const passCount = Number.isFinite(persistedHits)
-              ? persistedHits
-              : alertFilterHitCount({
-                  orbBreakout: orbPassAtAlert,
-                  gamma,
-                  volume,
-                  openInterest: oi,
-                  premium: prem,
-                });
+            const passCount = conditions.filter((c) => c.pass).length;
 
             const colorMap: Record<string, string> = {
               orange: "text-orange-400 border-orange-400/30 bg-orange-400/5",
