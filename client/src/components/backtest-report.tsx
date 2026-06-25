@@ -290,10 +290,9 @@ function toEtYmdFromValue(value: string | Date | null | undefined): string | nul
 
 function sessionDateForPositionPnlClient(p: BacktestPosition): string | null {
   const status = String(p.status ?? "").toUpperCase();
-  if (status === "CLOSED") {
-    const exitYmd = toEtYmdFromValue(p.exitTime as string | Date | null | undefined);
-    if (exitYmd) return exitYmd;
-  }
+  if (status !== "CLOSED") return null;
+  const exitYmd = toEtYmdFromValue(p.exitTime as string | Date | null | undefined);
+  if (exitYmd) return exitYmd;
   const entryYmd = String(p.tradeDate ?? "").trim();
   if (entryYmd) return entryYmd;
   return toEtYmdFromValue(p.entryTime as string | Date | null | undefined);
@@ -732,7 +731,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         Capital by session date (ET)
                       </h3>
                       <p className="text-[10px] text-muted-foreground mt-0.5">
-                        Invested = entry debit on that session. P&amp;L = realized on close session (ET) plus open marks on entry session.
+                        Invested = entry debit that session. P&amp;L = realized only, on the ET session the position closed (open trades show $0 until closed).
                       </p>
                     </div>
                     <div className="overflow-x-auto max-h-40 overflow-y-auto">

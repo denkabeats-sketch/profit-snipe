@@ -3542,7 +3542,7 @@ function toEtYmd(value: string | Date | null | undefined): string | null {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-/** Session row for $ P&L: closed → exit day ET; open → entry session (tradeDate). */
+/** Session row for $ P&L: only closed trades, on exit day ET (never entry-day unrealized). */
 function sessionDateForPositionPnl(p: {
   status?: string | null;
   tradeDate?: string | null;
@@ -3550,13 +3550,10 @@ function sessionDateForPositionPnl(p: {
   entryTime?: string | Date | null;
 }): string | null {
   const status = String(p.status ?? "").toUpperCase();
-  if (status === "CLOSED") {
-    const exitYmd = toEtYmd(p.exitTime);
-    if (exitYmd) return exitYmd;
-  }
-  const entryYmd = String(p.tradeDate ?? "").trim();
-  if (entryYmd) return entryYmd;
-  return toEtYmd(p.entryTime);
+  if (status !== "CLOSED") return null;
+  const exitYmd = toEtYmd(p.exitTime);
+  if (exitYmd) return exitYmd;
+  return String(p.tradeDate ?? "").trim() || toEtYmd(p.entryTime);
 }
 
 function etDateOffset(daysOffset: number): string {
