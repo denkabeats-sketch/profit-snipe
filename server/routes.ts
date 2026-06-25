@@ -3524,6 +3524,41 @@ function todayET(): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+/** Calendar session date (YYYY-MM-DD) in America/New_York for a timestamp. */
+function toEtYmd(value: string | Date | null | undefined): string | null {
+  if (value == null || value === "") return null;
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(d);
+  const yyyy = parts.find((p) => p.type === "year")?.value;
+  const mm = parts.find((p) => p.type === "month")?.value;
+  const dd = parts.find((p) => p.type === "day")?.value;
+  if (!yyyy || !mm || !dd) return null;
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/** Session row for $ P&L: closed → exit day ET; open → entry session (tradeDate). */
+function sessionDateForPositionPnl(p: {
+  status?: string | null;
+  tradeDate?: string | null;
+  exitTime?: string | Date | null;
+  entryTime?: string | Date | null;
+}): string | null {
+  const status = String(p.status ?? "").toUpperCase();
+  if (status === "CLOSED") {
+    const exitYmd = toEtYmd(p.exitTime);
+    if (exitYmd) return exitYmd;
+  }
+  const entryYmd = String(p.tradeDate ?? "").trim();
+  if (entryYmd) return entryYmd;
+  return toEtYmd(p.entryTime);
+}
+
 function etDateOffset(daysOffset: number): string {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
@@ -3620,10 +3655,15 @@ function summarizeTodayBacktest(positions: any[]) {
   const investedByTradeDate: Record<string, number> = {};
   const pnlByTradeDate: Record<string, number> = {};
   for (const p of positions) {
-    const d = String(p.tradeDate ?? "").trim();
-    if (!d) continue;
-    investedByTradeDate[d] = (investedByTradeDate[d] ?? 0) + investAtEntry(p);
-    pnlByTradeDate[d] = (pnlByTradeDate[d] ?? 0) + dollarPnl(p);
+    const entrySession =
+      String(p.tradeDate ?? "").trim() || toEtYmd(p.entryTime) || "";
+    if (entrySession) {
+      investedByTradeDate[entrySession] =
+        (investedByTradeDate[entrySession] ?? 0) + investAtEntry(p);
+    }
+    const pnlSession = sessionDateForPositionPnl(p);
+    if (!pnlSession) continue;
+    pnlByTradeDate[pnlSession] = (pnlByTradeDate[pnlSession] ?? 0) + dollarPnl(p);
   }
 
   return {

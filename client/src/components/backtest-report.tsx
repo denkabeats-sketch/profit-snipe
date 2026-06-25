@@ -271,6 +271,34 @@ function etDateOffset(daysOffset: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
+function toEtYmdFromValue(value: string | Date | null | undefined): string | null {
+  if (value == null || value === "") return null;
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(d);
+  const yyyy = parts.find((p) => p.type === "year")?.value;
+  const mm = parts.find((p) => p.type === "month")?.value;
+  const dd = parts.find((p) => p.type === "day")?.value;
+  if (!yyyy || !mm || !dd) return null;
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function sessionDateForPositionPnlClient(p: BacktestPosition): string | null {
+  const status = String(p.status ?? "").toUpperCase();
+  if (status === "CLOSED") {
+    const exitYmd = toEtYmdFromValue(p.exitTime as string | Date | null | undefined);
+    if (exitYmd) return exitYmd;
+  }
+  const entryYmd = String(p.tradeDate ?? "").trim();
+  if (entryYmd) return entryYmd;
+  return toEtYmdFromValue(p.entryTime as string | Date | null | undefined);
+}
+
 export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = false }: Props) {
   const [tab, setTab] = useState<"live" | "schwab">("live");
   const [selectedDate, setSelectedDate] = useState<string>(etDateOffset(0));
@@ -450,10 +478,15 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const investedByTradeDateClient: Record<string, number> = {};
   const pnlByTradeDateClient: Record<string, number> = {};
   for (const p of positions) {
-    const d = String(p.tradeDate ?? "").trim();
-    if (!d) continue;
-    investedByTradeDateClient[d] = (investedByTradeDateClient[d] ?? 0) + debitOneContract(p.entryPrice);
-    pnlByTradeDateClient[d] = (pnlByTradeDateClient[d] ?? 0) + dollarPnl(p);
+    const entrySession =
+      String(p.tradeDate ?? "").trim() || toEtYmdFromValue(p.entryTime as string | Date | null | undefined) || "";
+    if (entrySession) {
+      investedByTradeDateClient[entrySession] =
+        (investedByTradeDateClient[entrySession] ?? 0) + debitOneContract(p.entryPrice);
+    }
+    const pnlSession = sessionDateForPositionPnlClient(p);
+    if (!pnlSession) continue;
+    pnlByTradeDateClient[pnlSession] = (pnlByTradeDateClient[pnlSession] ?? 0) + dollarPnl(p);
   }
   const displayFallback: BacktestTodaySummary = {
     total: positions.length,
@@ -498,10 +531,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
         : displayFallback.pnlByTradeDate,
   };
 
-  const investedDayRows = Object.entries(display.investedByTradeDate ?? {})
-    .map(([date, invested]) => ({
+  const investedDayRows = [...new Set([
+    ...Object.keys(display.investedByTradeDate ?? {}),
+    ...Object.keys(display.pnlByTradeDate ?? {}),
+  ])]
+    .map((date) => ({
       date,
-      invested,
+      invested: display.investedByTradeDate?.[date] ?? 0,
       pnl: display.pnlByTradeDate?.[date] ?? 0,
       count: positions.filter((p) => String(p.tradeDate) === date).length,
     }))
@@ -696,7 +732,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         Capital by session date (ET)
                       </h3>
                       <p className="text-[10px] text-muted-foreground mt-0.5">
-                        Capital deployed and net P&amp;L per session (1 contract per alert). P&amp;L includes closed trades plus open positions marked at current premium.
+                        Invested = entry debit on that session. P&amp;L = realized on close session (ET) plus open marks on entry session.
                       </p>
                     </div>
                     <div className="overflow-x-auto max-h-40 overflow-y-auto">
