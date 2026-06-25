@@ -53,8 +53,10 @@ export const SYMBOLS = [
   "COST", "NKE",
   // Industrials / healthcare
   "HON", "JNJ", "UNH",
-  // Broad market & index ETFs
-  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX", "SPCX",
+  // Broad market & index ETFs / proxies
+  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
+  // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
+  "SPCX",
   // Sector / thematic ETFs
   "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "GDX", "HYG", "EEM",
   // High-momentum / growth
@@ -111,7 +113,8 @@ const ENTRY_DTE         = 30;      // 30-day options — more time value, far le
 // Minimum ORB range per symbol — lower = more qualifying days = more trades
 const SYM_MIN_ORB: Record<string, number> = {
   // ETFs: tight ORB is normal
-  SPY:  0.0005, QQQ:  0.0005,
+  SPY:  0.0005, QQQ:  0.0005, IWM: 0.0005, DIA: 0.0005,
+  SPCX: 0.0025,
   // Stable mega-caps: override to very low to unlock more trade days
   JNJ:  0.0008, MCD:  0.0008, V:    0.0008, COST: 0.0008, MA:    0.0008,
   MSFT: 0.0008, AAPL: 0.0008, AMZN: 0.0008, GOOGL:0.0008, TXN:   0.0008,
@@ -130,7 +133,8 @@ const SYM_MIN_ORB: Record<string, number> = {
 
 // Maximum ORB range — allow wider ORBs on volatile stocks
 const SYM_MAX_ORB: Record<string, number> = {
-  SPY:  0.0120, QQQ:  0.0100,
+  SPY:  0.0120, QQQ:  0.0100, IWM: 0.0150, DIA: 0.0120,
+  SPCX: 0.0400,
   TSLA: 0.0300, NVDA: 0.0250, COIN: 0.0350, PLTR: 0.0300,
   MU:   0.0250, SHOP: 0.0350, DIS:  0.0300, AMD:  0.0280,
   META: 0.0200, RCL:  0.0250, NFLX: 0.0700,
@@ -157,6 +161,7 @@ const SYM_CALL_THRESH: Record<string, number> = {
   // 🔴 weak volatile — TIGHT for quality (original 67.9% WR)
   PLTR: 0.0050, ARM: 0.0050, NOW: 0.0040, ABNB: 0.0050,
   SNOW: 0.0040, PANW: 0.0040, CRWD: 0.0050, TSLA: 0.0050,
+  SPCX: 0.0050,
 };
 
 // PUT breakout threshold — same selective logic as CALL
@@ -175,6 +180,7 @@ const SYM_PUT_THRESH: Record<string, number> = {
   // 🔴 weak volatile — TIGHT for quality (original 67.9% WR)
   PLTR: 0.0050, ARM: 0.0050, NOW: 0.0040, ABNB: 0.0050,
   SNOW: 0.0040, PANW: 0.0040, CRWD: 0.0050, TSLA: 0.0050,
+  SPCX: 0.0050,
 };
 
 // Max hold days — faster unlock = more total trades possible

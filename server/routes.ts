@@ -99,8 +99,10 @@ const SYMBOLS = [
   "COST", "NKE",
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
-  // Broad market & index ETFs
-  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX", "SPCX",
+  // Broad market & index ETFs / proxies
+  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
+  // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
+  "SPCX",
   // Sector / thematic ETFs
   "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "GDX", "HYG", "EEM",
   // High-momentum / growth
@@ -422,6 +424,7 @@ const FORCE_MARKET_OPEN = process.env.FORCE_MARKET_OPEN === "true";
 const IV_MULTIPLIER: Record<string, number> = {
   // ETFs (lowest IV — great for alert flow)
   SPY: 1.00, QQQ: 1.15, IWM: 1.25, GLD: 0.80, XLE: 1.20, XLF: 1.10,
+  SPCX: 3.50,
   // Mega-cap tech
   AAPL: 1.25, MSFT: 1.20, GOOGL: 1.30, AMZN: 1.35, META: 1.50, NVDA: 2.20, AVGO: 1.80, ORCL: 1.40,
   // Growth/semis
