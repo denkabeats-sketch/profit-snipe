@@ -94,19 +94,22 @@ const SYMBOLS = [
   // Software / cloud
   "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
   // Semiconductors
-  "MU", "QCOM", "TXN", "AMD", "AVGO",
+  "MU", "QCOM", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
   // Consumer / retail
   "COST", "NKE",
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
-  // ETFs
-  "SPY", "QQQ",
+  // Broad market & index ETFs
+  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX", "SPCX",
+  // Sector / thematic ETFs
+  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "GDX", "HYG", "EEM",
   // High-momentum / growth
-  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB",
+  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB", "MSTR",
+  "HOOD", "RDDT", "SOFI", "RBLX", "RKLB", "HIMS",
   // Entertainment / media
   "NFLX",
   // Cybersecurity
-  "CRWD",
+  "CRWD", "PANW",
   // Other
   "ARM", "PYPL",
 ];
