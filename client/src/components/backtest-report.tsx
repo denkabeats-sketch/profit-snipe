@@ -39,6 +39,8 @@ interface BacktestTodaySummary {
   investedOpenDollar: number;
   investedClosedDollar: number;
   investedByTradeDate: Record<string, number>;
+  /** Net $ P&L per session date (closed realized + open mark-to-market). */
+  pnlByTradeDate: Record<string, number>;
 }
 
 interface BrokerOrderWithAlert {
@@ -209,6 +211,17 @@ function debitOneContract(entryPremium: number | string | null | undefined): num
 
 function formatInvested(n: number): string {
   return `$${Math.round(n).toLocaleString("en-US")}`;
+}
+
+function formatPnlDollar(n: number): string {
+  const rounded = Math.round(n);
+  return `${rounded >= 0 ? "+" : "−"}$${Math.abs(rounded).toLocaleString("en-US")}`;
+}
+
+function pnlDollarColor(n: number): string {
+  if (n > 0) return "text-emerald-400";
+  if (n < 0) return "text-red-400";
+  return "text-muted-foreground";
 }
 
 function etDateOffset(daysOffset: number): string {
@@ -406,10 +419,12 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const grossLossesDollar = lossTrades.reduce((s, p) => s + Math.abs(Math.min(0, dollarPnl(p))), 0);
   const profitFactor = grossLossesDollar > 0 ? grossGainsDollar / grossLossesDollar : wins > 0 ? Infinity : 0;
   const investedByTradeDateClient: Record<string, number> = {};
+  const pnlByTradeDateClient: Record<string, number> = {};
   for (const p of positions) {
     const d = String(p.tradeDate ?? "").trim();
     if (!d) continue;
     investedByTradeDateClient[d] = (investedByTradeDateClient[d] ?? 0) + debitOneContract(p.entryPrice);
+    pnlByTradeDateClient[d] = (pnlByTradeDateClient[d] ?? 0) + dollarPnl(p);
   }
   const displayFallback: BacktestTodaySummary = {
     total: positions.length,
@@ -435,6 +450,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     investedOpenDollar: openPos.reduce((s, p) => s + debitOneContract(p.entryPrice), 0),
     investedClosedDollar: closed.reduce((s, p) => s + debitOneContract(p.entryPrice), 0),
     investedByTradeDate: investedByTradeDateClient,
+    pnlByTradeDate: pnlByTradeDateClient,
   };
   const s = summary as Partial<BacktestTodaySummary> | undefined;
   const display: BacktestTodaySummary = {
@@ -447,12 +463,17 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       s?.investedByTradeDate && Object.keys(s.investedByTradeDate).length > 0
         ? s.investedByTradeDate
         : displayFallback.investedByTradeDate,
+    pnlByTradeDate:
+      s?.pnlByTradeDate && Object.keys(s.pnlByTradeDate).length > 0
+        ? s.pnlByTradeDate
+        : displayFallback.pnlByTradeDate,
   };
 
   const investedDayRows = Object.entries(display.investedByTradeDate ?? {})
     .map(([date, invested]) => ({
       date,
       invested,
+      pnl: display.pnlByTradeDate?.[date] ?? 0,
       count: positions.filter((p) => String(p.tradeDate) === date).length,
     }))
     .sort((a, b) => b.date.localeCompare(a.date));
@@ -643,7 +664,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         Capital by session date (ET)
                       </h3>
                       <p className="text-[10px] text-muted-foreground mt-0.5">
-                        Total option debit per day (premium × 100 × 1 contract per alert). Use max column to size Schwab buying power for auto-trades.
+                        Capital deployed and net P&amp;L per session (1 contract per alert). P&amp;L includes closed trades plus open positions marked at current premium.
                       </p>
                     </div>
                     <div className="overflow-x-auto max-h-40 overflow-y-auto">
@@ -653,6 +674,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             <th className="text-left px-3 py-1.5 font-medium">Trade date</th>
                             <th className="text-right px-3 py-1.5 font-medium">Alerts</th>
                             <th className="text-right px-3 py-1.5 font-medium">Total invested</th>
+                            <th className="text-right px-3 py-1.5 font-medium">P&amp;L</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -661,6 +683,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               <td className="px-3 py-1.5 font-mono">{row.date}</td>
                               <td className="px-3 py-1.5 text-right text-muted-foreground">{row.count}</td>
                               <td className="px-3 py-1.5 text-right font-mono font-bold text-sky-400">{formatInvested(row.invested)}</td>
+                              <td className={`px-3 py-1.5 text-right font-mono font-bold ${pnlDollarColor(row.pnl)}`}>
+                                {formatPnlDollar(row.pnl)}
+                              </td>
                             </tr>
                           ))}
                         </tbody>

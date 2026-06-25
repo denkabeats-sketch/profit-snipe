@@ -32,6 +32,7 @@ interface BacktestResult {
   totalDollarPnl: number;
   totalInvestedDollar?: number;
   investedByDate?: Record<string, number>;
+  pnlByDate?: Record<string, number>;
   symbolsProcessed: number;
   dateRange: { from: string; to: string };
   monthsBack: number;
@@ -50,6 +51,17 @@ function debitOneContract(entryPremium: number): number {
 
 function formatInvested(n: number): string {
   return `$${Math.round(n).toLocaleString("en-US")}`;
+}
+
+function formatPnlDollar(n: number): string {
+  const rounded = Math.round(n);
+  return `${rounded >= 0 ? "+" : "−"}$${Math.abs(rounded).toLocaleString("en-US")}`;
+}
+
+function pnlDollarColor(n: number): string {
+  if (n > 0) return "text-emerald-400";
+  if (n < 0) return "text-red-400";
+  return "text-muted-foreground";
 }
 
 function pnlColor(pnl: number) {
@@ -134,11 +146,18 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
           }, {} as Record<string, number>))
     : {};
   const investedDayRowsHist = Object.entries(investedByDateHist)
-    .map(([date, invested]) => ({
-      date,
-      invested,
-      count: result?.trades.filter((t) => t.date === date).length ?? 0,
-    }))
+    .map(([date, invested]) => {
+      const dayTrades = result?.trades.filter((t) => t.date === date) ?? [];
+      const pnl =
+        result?.pnlByDate?.[date] ??
+        dayTrades.reduce((s, t) => s + (t.pnlPct / 100) * t.entryPrice * 100, 0);
+      return {
+        date,
+        invested,
+        pnl,
+        count: dayTrades.length,
+      };
+    })
     .sort((a, b) => b.date.localeCompare(a.date));
 
   return (
@@ -270,6 +289,7 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                         <th className="text-left px-3 py-1.5">Date</th>
                         <th className="text-right px-3 py-1.5">Signals</th>
                         <th className="text-right px-3 py-1.5">Invested</th>
+                        <th className="text-right px-3 py-1.5">P&amp;L</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -278,6 +298,9 @@ export function HistoricalBacktest({ open, onOpenChange }: Props) {
                           <td className="px-3 py-1.5 font-mono">{row.date}</td>
                           <td className="px-3 py-1.5 text-right text-muted-foreground">{row.count}</td>
                           <td className="px-3 py-1.5 text-right font-mono text-sky-400 font-bold">{formatInvested(row.invested)}</td>
+                          <td className={`px-3 py-1.5 text-right font-mono font-bold ${pnlDollarColor(row.pnl)}`}>
+                            {formatPnlDollar(row.pnl)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

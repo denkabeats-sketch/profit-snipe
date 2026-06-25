@@ -3616,10 +3616,12 @@ function summarizeTodayBacktest(positions: any[]) {
   const investedOpenDollar = openPos.reduce((s, p) => s + investAtEntry(p), 0);
   const investedClosedDollar = closed.reduce((s, p) => s + investAtEntry(p), 0);
   const investedByTradeDate: Record<string, number> = {};
+  const pnlByTradeDate: Record<string, number> = {};
   for (const p of positions) {
     const d = String(p.tradeDate ?? "").trim();
     if (!d) continue;
     investedByTradeDate[d] = (investedByTradeDate[d] ?? 0) + investAtEntry(p);
+    pnlByTradeDate[d] = (pnlByTradeDate[d] ?? 0) + dollarPnl(p);
   }
 
   return {
@@ -3646,6 +3648,7 @@ function summarizeTodayBacktest(positions: any[]) {
     investedOpenDollar,
     investedClosedDollar,
     investedByTradeDate,
+    pnlByTradeDate,
   };
 }
 

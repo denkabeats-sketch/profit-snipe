@@ -428,6 +428,7 @@ export interface HistoricalBacktestResult {
   totalDollarPnl:number;
   totalInvestedDollar:number;
   investedByDate: Record<string, number>;
+  pnlByDate: Record<string, number>;
   symbolsProcessed:number;
   dateRange:{from:string;to:string};
   monthsBack:number;
@@ -486,10 +487,12 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
   const totalDollarPnl = effectiveTrades.reduce((s,t) => s + (t.pnlPct/100) * t.entryPrice * 100, 0);
   const totalInvestedDollar = effectiveTrades.reduce((s, t) => s + t.entryPrice * 100, 0);
   const investedByDate: Record<string, number> = {};
+  const pnlByDate: Record<string, number> = {};
   for (const t of effectiveTrades) {
     const d = String(t.date ?? "").trim();
     if (!d) continue;
     investedByDate[d] = (investedByDate[d] ?? 0) + t.entryPrice * 100;
+    pnlByDate[d] = (pnlByDate[d] ?? 0) + (t.pnlPct / 100) * t.entryPrice * 100;
   }
 
   // ── Per-symbol breakdown ──────────────────────────────────────────────────
@@ -536,6 +539,7 @@ function buildResult(allTrades:HistoricalTrade[], symbolsProcessed:number, fromS
     winRate, avgWinPct, avgLossPct, profitFactor, totalDollarPnl,
     totalInvestedDollar,
     investedByDate,
+    pnlByDate,
     symbolsProcessed,
     dateRange: { from: fromStr, to: toStr },
     monthsBack,
