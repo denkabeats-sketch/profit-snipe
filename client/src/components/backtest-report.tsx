@@ -123,6 +123,26 @@ function formatTimeET(value: string | Date | null | undefined): string {
   });
 }
 
+/** Entry/exit timestamps for backtest rows — always America/New_York. */
+function formatDateTimeET(value: string | Date | null | undefined): string {
+  if (!value) return "—";
+  const d = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(d.getTime())) return "—";
+  const date = d.toLocaleDateString("en-US", {
+    timeZone: "America/New_York",
+    month: "short",
+    day: "numeric",
+  });
+  const time = d.toLocaleTimeString("en-US", {
+    timeZone: "America/New_York",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+  return `${date} ${time} ET`;
+}
+
 /** Expiration as stored: YYYY-MM-DD from the chain (no TZ shift). Weekday shows that weeklies are normal. */
 function formatExp(value: string | null | undefined): string {
   if (!value) return "—";
@@ -715,7 +735,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                       </div>
                     </div>
                     <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[840px] text-xs">
+                      <table className="w-full min-w-[980px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
                             <th className="text-left px-3 py-2">Symbol</th>
@@ -728,6 +748,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               Strikes
                             </th>
                             <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
+                            <th className="text-right px-3 py-2" title="Position opened (Eastern Time)">Opened (ET)</th>
                             <th className="text-right px-3 py-2">Entry</th>
                             <th className="text-right px-3 py-2" title="Debit at entry: premium × 100 (1 contract)">Invested</th>
                             <th className="text-right px-3 py-2">Current</th>
@@ -750,6 +771,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 <td className="px-3 py-2 text-muted-foreground">{strategyLabel[p.strategy] ?? p.strategy}</td>
                                 <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
                                 <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
+                                <td className="px-3 py-2 text-right font-mono text-muted-foreground whitespace-nowrap" title={String(p.entryTime ?? "")}>
+                                  {formatDateTimeET(p.entryTime)}
+                                </td>
                                 <td className="px-3 py-2 text-right font-mono">${entry.toFixed(2)}</td>
                                 <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(inv)}</td>
                                 <td className="px-3 py-2 text-right font-mono">
@@ -792,7 +816,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         </div>
                       </div>
                       <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                        <table className="w-full min-w-[940px] text-xs">
+                        <table className="w-full min-w-[1120px] text-xs">
                           <thead className="bg-card/80 text-muted-foreground">
                             <tr>
                               <th className="text-left px-3 py-2">Symbol</th>
@@ -804,9 +828,11 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                 Strikes
                               </th>
                               <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
+                              <th className="text-right px-3 py-2" title="Position opened (Eastern Time)">Opened (ET)</th>
                               <th className="text-right px-3 py-2">Entry</th>
                               <th className="text-right px-3 py-2" title="premium × 100">Invested</th>
                               <th className="text-right px-3 py-2">Exit</th>
+                              <th className="text-right px-3 py-2" title="Position closed (Eastern Time)">Closed (ET)</th>
                               <th className="text-right px-3 py-2">P&L%</th>
                               <th className="text-right px-3 py-2">Result</th>
                             </tr>
@@ -821,9 +847,15 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                                   <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
                                   <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
                                   <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
+                                  <td className="px-3 py-2 text-right font-mono text-muted-foreground whitespace-nowrap" title={String(p.entryTime ?? "")}>
+                                    {formatDateTimeET(p.entryTime)}
+                                  </td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
                                   <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(p.entryPrice))}</td>
                                   <td className="px-3 py-2 text-right font-mono">${parseFloat(p.exitPrice as string ?? p.entryPrice as string).toFixed(2)}</td>
+                                  <td className="px-3 py-2 text-right font-mono text-muted-foreground whitespace-nowrap" title={String(p.exitTime ?? "")}>
+                                    {formatDateTimeET(p.exitTime)}
+                                  </td>
                                   <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
                                   <td className="px-3 py-2 text-right">{exitBadge(p.exitReason, pnl)}</td>
                                 </tr>
@@ -832,13 +864,13 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           </tbody>
                           <tfoot className="bg-muted/20 text-muted-foreground">
                             <tr className="border-t border-border font-semibold">
-                              <td colSpan={5} className="px-3 py-2 text-right">
+                              <td colSpan={6} className="px-3 py-2 text-right">
                                 {strategyLabel[strat] ?? strat} · subtotal
                               </td>
                               <td className="px-3 py-2 text-right font-mono text-sky-400">
                                 {formatInvested(stratPos.reduce((s, p) => s + debitOneContract(p.entryPrice), 0))}
                               </td>
-                              <td colSpan={3} className="px-3 py-2" />
+                              <td colSpan={4} className="px-3 py-2" />
                             </tr>
                           </tfoot>
                         </table>
