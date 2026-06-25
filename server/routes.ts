@@ -547,6 +547,11 @@ function resolveSchwabTraderAppKind(): SchwabAppKind {
   return raw === "default" ? "default" : "paper";
 }
 
+/** Market Data (quotes, chains, pricehistory) — always SCHWAB_CLIENT_ID; never paper. */
+function resolveSchwabMarketDataAppKind(): "default" {
+  return "default";
+}
+
 function schwabAccountHashCacheKey(userId: number, app: SchwabAppKind): string {
   return `${app}:${userId}`;
 }
@@ -677,26 +682,21 @@ async function safeSchwabFetchWithAuthRetry(params: {
   return resp;
 }
 
+/** Market-data bearer only — default app (SCHWAB_CLIENT_ID), never SCHWAB_PAPER_CLIENT_ID. */
 async function getAnyValidSchwabAccessToken(): Promise<string | null> {
-  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
-  if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
-  const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
-    { app: "default", map: schwabTokensByUserId },
-    { app: "paper", map: schwabPaperTokensByUserId },
-  ];
-  for (const src of sources) {
-    for (const [userId, tok] of Array.from(src.map.entries())) {
-      try {
-        let active = tok;
-        if (Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) {
-          active = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "precall");
-          src.map.set(userId, active);
-          await saveSchwabTokensForUser(userId, active, src.app);
-        }
-        if (active.accessToken) return active.accessToken;
-      } catch {
-        continue;
+  const app: SchwabAppKind = resolveSchwabMarketDataAppKind();
+  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(app);
+  for (const [userId, tok] of Array.from(schwabTokensByUserId.entries())) {
+    try {
+      let active = tok;
+      if (Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) {
+        active = await refreshSchwabTokensTopLevelLocked(userId, app, tok, "precall");
+        schwabTokensByUserId.set(userId, active);
+        await saveSchwabTokensForUser(userId, active, app);
       }
+      if (active.accessToken) return active.accessToken;
+    } catch {
+      continue;
     }
   }
   return null;
@@ -705,19 +705,9 @@ async function getAnyValidSchwabAccessToken(): Promise<string | null> {
 async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null> {
   await ensureRuntimeStateTable();
   const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
-  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
-  if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
-
-  const candidates: Array<{ userId: number; appKind: SchwabAppKind; tok: SchwabTokenSet }> = [];
-  for (const [userId, tok] of schwabTokensByUserId.entries()) {
-    candidates.push({ userId, appKind: "default", tok });
-  }
-  for (const [userId, tok] of schwabPaperTokensByUserId.entries()) {
-    candidates.push({ userId, appKind: "paper", tok });
-  }
-
-  // Prefer default/live app tokens first for market-data calls; paper as fallback.
-  candidates.sort((a, b) => (a.appKind === b.appKind ? 0 : a.appKind === "default" ? -1 : 1));
+  const appKind = resolveSchwabMarketDataAppKind();
+  const mdOAuth = getSchwabOAuthEnv(appKind);
+  if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(appKind);
 
   let attempts = 0;
   let oks = 0;
@@ -725,17 +715,17 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
     pathAndQuery.includes("/marketdata/v1/quotes") ||
     pathAndQuery.includes("/marketdata/v1/chains") ||
     pathAndQuery.includes("/marketdata/v1/pricehistory");
-  for (const c of candidates) {
+  for (const [userId, tok] of schwabTokensByUserId.entries()) {
     attempts++;
     try {
       const resp = await safeSchwabFetchWithAuthRetry({
-        userId: c.userId,
-        appKind: c.appKind,
+        userId,
+        appKind,
         url,
-        token: c.tok,
+        token: tok,
         tokenUpdate: async (next) => {
-          getSchwabTokenMap(c.appKind).set(c.userId, next);
-          await saveSchwabTokensForUser(c.userId, next, c.appKind);
+          schwabTokensByUserId.set(userId, next);
+          await saveSchwabTokensForUser(userId, next, appKind);
         },
       });
       const text = await resp.text();
@@ -760,7 +750,10 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
         oks++;
         if (!schwabFirstSuccessfulFetchLogged) {
           schwabFirstSuccessfulFetchLogged = true;
-          console.log(`✅ Schwab first successful data fetch path=${pathAndQuery} at=${new Date().toISOString()}`);
+          console.warn(
+            `✅ Schwab first successful market-data fetch oauthApp=${appKind} clientId=${maskSchwabClientId(mdOAuth.clientId)} ` +
+              `path=${pathAndQuery} at=${new Date().toISOString()}`,
+          );
         }
         return json;
       }
@@ -769,7 +762,10 @@ async function fetchSchwabJsonAnyUser(pathAndQuery: string): Promise<any | null>
     }
   }
   if (isDebugPath) {
-    console.warn(`⚠️ Schwab fetch empty for ${pathAndQuery} (candidates=${candidates.length}, attempts=${attempts}, ok=${oks})`);
+    console.warn(
+      `⚠️ Schwab market-data fetch empty path=${pathAndQuery} oauthApp=${appKind} ` +
+        `clientId=${maskSchwabClientId(mdOAuth.clientId)} candidates=${schwabTokensByUserId.size} attempts=${attempts} ok=${oks}`,
+    );
   }
   return null;
 }
@@ -870,11 +866,14 @@ const SCHWAB_ORDER_CONTRACTS = Math.max(
 
 const SCHWAB_TRADER_APP_KIND = resolveSchwabTraderAppKind();
 const SCHWAB_TRADER_OAUTH = getSchwabOAuthEnv(SCHWAB_TRADER_APP_KIND);
+const SCHWAB_MARKETDATA_APP_KIND = resolveSchwabMarketDataAppKind();
+const SCHWAB_MARKETDATA_OAUTH = getSchwabOAuthEnv(SCHWAB_MARKETDATA_APP_KIND);
 
 console.warn(
   `BROKER_CONFIG mode=${BROKER_MODE} allowLiveOrders=${ALLOW_LIVE_ORDERS} liveSchwabOrdersEnabled=${LIVE_SCHWAB_ORDERS_ENABLED} ` +
     `schwabExecUserId=${process.env.SCHWAB_EXEC_USER_ID ?? "(unset)"} ` +
     `schwabAccountHash=${String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim() ? "(set)" : "(unset)"} ` +
+    `schwabMarketDataApp=${SCHWAB_MARKETDATA_APP_KIND} schwabMarketDataClientId=${maskSchwabClientId(SCHWAB_MARKETDATA_OAUTH.clientId)} ` +
     `schwabTraderApp=${SCHWAB_TRADER_APP_KIND} schwabTraderClientId=${maskSchwabClientId(SCHWAB_TRADER_OAUTH.clientId)} ` +
     `schwabTraderRedirect=${SCHWAB_TRADER_OAUTH.redirectUri || "(unset)"} schwabOrderContracts=${SCHWAB_ORDER_CONTRACTS}`,
 );
@@ -5624,6 +5623,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
         schwabExecUserId: process.env.SCHWAB_EXEC_USER_ID ?? null,
         schwabAccountHashSet: Boolean(String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim()),
+        schwabMarketDataApp: SCHWAB_MARKETDATA_APP_KIND,
+        schwabMarketDataClientId: maskSchwabClientId(SCHWAB_MARKETDATA_OAUTH.clientId),
+        schwabMarketDataTokenKeyPrefix: schwabTokenStatePrefix(SCHWAB_MARKETDATA_APP_KIND),
         schwabTraderApp: SCHWAB_TRADER_APP_KIND,
         schwabTraderClientId: maskSchwabClientId(SCHWAB_TRADER_OAUTH.clientId),
         schwabTraderRedirectUri: SCHWAB_TRADER_OAUTH.redirectUri || null,
@@ -5918,19 +5920,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }
 
   async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null; mark: number | null } | null> {
-    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
-    if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
-    if (schwabTokensByUserId.size === 0 && schwabPaperTokensByUserId.size === 0) return null;
+    const app: SchwabAppKind = resolveSchwabMarketDataAppKind();
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(app);
+    if (schwabTokensByUserId.size === 0) return null;
     const schwabSymbol = occToSchwabOptionSymbol(occTicker);
     if (!schwabSymbol) return null;
 
-    const sources: Array<{ app: SchwabAppKind; userId: number; tok: SchwabTokenSet }> = [
-      ...Array.from(schwabTokensByUserId.entries()).map(([userId, tok]) => ({ app: "default" as const, userId, tok })),
-      ...Array.from(schwabPaperTokensByUserId.entries()).map(([userId, tok]) => ({ app: "paper" as const, userId, tok })),
-    ];
-
-    for (const source of sources) {
-      const { app, userId, tok } = source;
+    for (const [userId, tok] of schwabTokensByUserId.entries()) {
       const map = getSchwabTokenMap(app);
       let tokens = tok;
       try {
@@ -5970,26 +5966,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const unique = [...new Set(occTickers.map((t) => String(t ?? "").trim()).filter(Boolean))];
     if (unique.length === 0) return out;
 
-    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("default");
-    if (schwabPaperTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState("paper");
-    if (schwabTokensByUserId.size === 0 && schwabPaperTokensByUserId.size === 0) return out;
+    const app: SchwabAppKind = resolveSchwabMarketDataAppKind();
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(app);
+    if (schwabTokensByUserId.size === 0) return out;
 
     const pairs = unique
       .map((occ) => ({ occ, schwab: occToSchwabOptionSymbol(occ) }))
       .filter((p): p is { occ: string; schwab: string } => !!p.schwab);
-
-    const sources: Array<{ app: SchwabAppKind; userId: number; tok: SchwabTokenSet }> = [
-      ...Array.from(schwabTokensByUserId.entries()).map(([userId, tok]) => ({ app: "default" as const, userId, tok })),
-      ...Array.from(schwabPaperTokensByUserId.entries()).map(([userId, tok]) => ({ app: "paper" as const, userId, tok })),
-    ];
 
     const CHUNK = 24;
     for (let i = 0; i < pairs.length; i += CHUNK) {
       const chunk = pairs.slice(i, i + CHUNK);
       const quotedAtMs = Date.now();
       let filled = false;
-      for (const source of sources) {
-        const { app, userId, tok } = source;
+      for (const [userId, tok] of schwabTokensByUserId.entries()) {
         const map = getSchwabTokenMap(app);
         let tokens = tok;
         try {
@@ -9298,16 +9288,13 @@ async function buildEmitTradeWithExecution(
     userId: number,
     pathAndQuery: string,
   ): Promise<any | null> => {
-    const candidates: Array<{ userId: number; appKind: "default" | "paper" }> = [];
+    const appKind = resolveSchwabMarketDataAppKind();
+    const candidates: Array<{ userId: number; appKind: "default" }> = [];
     if (Number.isFinite(userId) && userId > 0) {
-      candidates.push({ userId, appKind: "default" }, { userId, appKind: "paper" });
+      candidates.push({ userId, appKind });
     }
 
-    const seen = new Set<string>();
     for (const c of candidates) {
-      const key = `${c.userId}:${c.appKind}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
       try {
         const tokens = await getValidSchwabTokensForUser(c.userId, c.appKind);
         const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
@@ -10134,7 +10121,10 @@ async function buildEmitTradeWithExecution(
         SCHWAB_AUTH_BASE: process.env.SCHWAB_AUTH_BASE ? "SET" : "MISSING",
         SCHWAB_TOKEN_URL: process.env.SCHWAB_TOKEN_URL ? "SET" : "MISSING",
         SCHWAB_API_BASE: process.env.SCHWAB_API_BASE ? "SET" : "MISSING",
-        SCHWAB_MARKETDATA_BASE: process.env.SCHWAB_MARKETDATA_BASE ? "SET" : "MISSING"
+        SCHWAB_MARKETDATA_BASE: process.env.SCHWAB_MARKETDATA_BASE ? "SET" : "MISSING",
+        schwabMarketDataApp: SCHWAB_MARKETDATA_APP_KIND,
+        schwabMarketDataClientId: maskSchwabClientId(SCHWAB_MARKETDATA_OAUTH.clientId),
+        schwabMarketDataUsesPaperClient: false,
       };
       
       console.log("Schwab env status:", envStatus);

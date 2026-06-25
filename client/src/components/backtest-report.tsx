@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { TrendingUp, TrendingDown, Clock, CheckCircle, BarChart2, Play, Loader2, History, Trash2 } from "lucide-react";
@@ -91,12 +91,17 @@ function pnlDisplay(pnl: number): string {
 }
 
 function exitBadge(reason: string | null, pnl?: number) {
+  const pill =
+    "inline-flex items-center justify-center whitespace-nowrap rounded px-2 py-0.5 text-[10px] font-bold tracking-wide border shrink-0 min-w-[3.5rem]";
   if (reason === "PROFIT_TARGET" && pnl !== undefined && pnl <= 0)
-    return <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-muted/30 text-muted-foreground border border-border/50">EOD FLAT</span>;
-  if (reason === "PROFIT_TARGET") return <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">PROFIT TARGET</span>;
-  if (reason === "STOP_LOSS") return <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/30">STOP LOSS</span>;
-  if (reason === "VOID") return <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-muted/40 text-muted-foreground border border-border/40">VOID</span>;
-  return <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 border border-yellow-500/30">OPEN</span>;
+    return <span className={`${pill} bg-muted/30 text-muted-foreground border-border/50`} title="End of day flat">EOD</span>;
+  if (reason === "PROFIT_TARGET")
+    return <span className={`${pill} bg-emerald-500/20 text-emerald-400 border-emerald-500/30`} title="Profit target">TARGET</span>;
+  if (reason === "STOP_LOSS")
+    return <span className={`${pill} bg-red-500/20 text-red-400 border-red-500/30`} title="Stop loss">STOP</span>;
+  if (reason === "VOID")
+    return <span className={`${pill} bg-muted/40 text-muted-foreground border-border/40`} title="Void">VOID</span>;
+  return <span className={`${pill} bg-yellow-500/20 text-yellow-400 border-yellow-500/30`} title="Open">OPEN</span>;
 }
 
 function StatCards({ cards }: { cards: { label: string; value: string; sub?: string; color: string }[] }) {
@@ -143,6 +148,30 @@ function formatDateTimeET(value: string | Date | null | undefined): string {
     hour12: true,
   });
   return `${date} ${time} ET`;
+}
+
+/** Compact two-line ET stamp for dense tables (date + time). */
+function formatCompactDateTimeET(value: string | Date | null | undefined): ReactNode {
+  if (!value) return "—";
+  const d = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(d.getTime())) return "—";
+  const date = d.toLocaleDateString("en-US", {
+    timeZone: "America/New_York",
+    month: "short",
+    day: "numeric",
+  });
+  const time = d.toLocaleTimeString("en-US", {
+    timeZone: "America/New_York",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+  return (
+    <span className="inline-flex flex-col items-end leading-tight tabular-nums" title={formatDateTimeET(value)}>
+      <span>{date}</span>
+      <span className="text-[10px] text-muted-foreground/80">{time}</span>
+    </span>
+  );
 }
 
 /** Expiration as stored: YYYY-MM-DD from the chain (no TZ shift). Weekday shows that weeklies are normal. */
@@ -547,7 +576,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[calc(100vw-1rem)] sm:w-[calc(100vw-2rem)] max-w-6xl sm:max-h-[90vh] max-h-[95vh] overflow-y-auto bg-background border-border p-3 sm:p-6">
+      <DialogContent className="w-[calc(100vw-1rem)] sm:w-[calc(100vw-2rem)] max-w-6xl max-h-[95vh] sm:max-h-[90vh] p-0 gap-0 overflow-hidden flex flex-col bg-background border-border shadow-2xl">
+        <div className="shrink-0 px-3 sm:px-6 pt-3 sm:pt-6 pb-3 border-b border-border/40 space-y-3">
         <DialogHeader>
           <DialogTitle className="font-display text-base sm:text-xl flex items-center gap-2 pr-8">
             <BarChart2 className="w-5 h-5 text-primary" />
@@ -624,7 +654,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             </div>
           )}
         </div>
+        </div>
 
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4">
         {/* ── LIVE TAB ─────────────────────────────────────────────────────── */}
         {tab === "live" && (
           <>
@@ -748,37 +780,32 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 )}
 
                 {openPos.length > 0 && (
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <h3 className="font-display font-semibold text-sm text-yellow-400 flex items-center gap-2">
+                  <div className="mt-2">
+                    <div className="flex items-center justify-between mb-2 gap-2">
+                      <h3 className="font-display font-semibold text-sm text-yellow-400 flex items-center gap-2 shrink-0">
                         <Clock className="w-4 h-4" /> Open Positions ({openPos.length})
                       </h3>
-                      <div className="flex items-center gap-3 text-xs">
+                      <div className="flex items-center gap-3 text-xs shrink-0">
                         <span className="flex items-center gap-1 text-emerald-400 font-bold">▲ {display.openUp} up <span className="font-normal text-emerald-400/70">avg +{display.avgOpenUp.toFixed(1)}%</span></span>
                         <span className="text-border">|</span>
                         <span className="flex items-center gap-1 text-red-400 font-bold">▼ {display.openDown} down <span className="font-normal text-red-400/70">avg {display.avgOpenDown.toFixed(1)}%</span></span>
                       </div>
                     </div>
-                    <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                      <table className="w-full min-w-[980px] text-xs">
+                    <div className="rounded-xl border border-border overflow-x-auto max-w-full">
+                      <table className="w-full min-w-[920px] text-xs">
                         <thead className="bg-card/80 text-muted-foreground">
                           <tr>
-                            <th className="text-left px-3 py-2">Symbol</th>
-                            <th className="text-left px-3 py-2">Dir</th>
-                            <th className="text-left px-3 py-2">Strategy</th>
-                            <th
-                              className="text-right px-3 py-2"
-                              title="Long strike; spreads show long / short (from book)."
-                            >
-                              Strikes
-                            </th>
-                            <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
-                            <th className="text-right px-3 py-2" title="Position opened (Eastern Time)">Opened (ET)</th>
-                            <th className="text-right px-3 py-2">Entry</th>
-                            <th className="text-right px-3 py-2" title="Debit at entry: premium × 100 (1 contract)">Invested</th>
-                            <th className="text-right px-3 py-2">Current</th>
-                            <th className="text-right px-3 py-2">P&L%</th>
-                            <th className="text-right px-3 py-2">Status</th>
+                            <th className="text-left px-2 py-2">Symbol</th>
+                            <th className="text-left px-2 py-2">Dir</th>
+                            <th className="text-left px-2 py-2">Strategy</th>
+                            <th className="text-right px-2 py-2" title="Long strike; spreads show long / short (from book).">Strikes</th>
+                            <th className="text-right px-2 py-2" title={expTitle()}>Exp</th>
+                            <th className="text-right px-2 py-2">Opened</th>
+                            <th className="text-right px-2 py-2">Entry</th>
+                            <th className="text-right px-2 py-2">Invested</th>
+                            <th className="text-right px-2 py-2">Current</th>
+                            <th className="text-right px-2 py-2">P&L%</th>
+                            <th className="text-right px-2 py-2 w-[4.5rem]">Status</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -791,29 +818,22 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                             const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
                             return (
                               <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
-                                <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
-                                <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
-                                <td className="px-3 py-2 text-muted-foreground">{strategyLabel[p.strategy] ?? p.strategy}</td>
-                                <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
-                                <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
-                                <td className="px-3 py-2 text-right font-mono text-muted-foreground whitespace-nowrap" title={String(p.entryTime ?? "")}>
-                                  {formatDateTimeET(p.entryTime)}
-                                </td>
-                                <td className="px-3 py-2 text-right font-mono">${entry.toFixed(2)}</td>
-                                <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(inv)}</td>
-                                <td className="px-3 py-2 text-right font-mono">
+                                <td className="px-2 py-2 font-display font-bold text-white">{p.symbol}</td>
+                                <td className="px-2 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
+                                <td className="px-2 py-2 text-muted-foreground truncate max-w-[6rem]" title={strategyLabel[p.strategy] ?? p.strategy}>{strategyLabel[p.strategy] ?? p.strategy}</td>
+                                <td className="px-2 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
+                                <td className="px-2 py-2 text-right font-mono text-[11px]">{formatExp(p.expirationDate)}</td>
+                                <td className="px-2 py-2 text-right">{formatCompactDateTimeET(p.entryTime)}</td>
+                                <td className="px-2 py-2 text-right font-mono">${entry.toFixed(2)}</td>
+                                <td className="px-2 py-2 text-right font-mono text-sky-400/90">{formatInvested(inv)}</td>
+                                <td className="px-2 py-2 text-right font-mono whitespace-nowrap">
                                   ${current.toFixed(2)}
                                   {isFlatFromEntry && (
-                                    <span
-                                      className="ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[9px] font-mono bg-muted/40 text-muted-foreground"
-                                      title="Waiting for live Schwab spread quote; entry shows natural debit, P&amp;L uses mid−mid mark."
-                                    >
-                                      FLAT
-                                    </span>
+                                    <span className="ml-1 inline-flex rounded-full px-1.5 py-0.5 text-[9px] font-mono bg-muted/40 text-muted-foreground" title="Waiting for live quote">FLAT</span>
                                   )}
                                 </td>
-                                <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
-                                <td className="px-3 py-2 text-right">{exitBadge(null)}</td>
+                                <td className={`px-2 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
+                                <td className="px-2 py-2 text-right">{exitBadge(null)}</td>
                               </tr>
                             );
                           })}
@@ -823,7 +843,9 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                   </div>
                 )}
 
-                {closed.length > 0 && Object.entries(byStrategy).map(([strat, stratPos]) => {
+                {closed.length > 0 && (
+                  <div className="flex flex-col gap-6 mt-6">
+                {Object.entries(byStrategy).map(([strat, stratPos]) => {
                   const stratWins   = stratPos.filter(p => p.exitReason === "PROFIT_TARGET").length;
                   const stratLosses = stratPos.filter(p => p.exitReason === "STOP_LOSS").length;
                   const stratPnl    = stratPos.reduce((s, p) => s + parseFloat(p.pnlPct as string ?? "0"), 0);
@@ -840,26 +862,21 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           <span className={`font-bold ${stratAvg >= 0 ? "text-emerald-400" : "text-red-400"}`}>avg {stratAvg >= 0 ? "+" : ""}{stratAvg.toFixed(1)}%</span>
                         </div>
                       </div>
-                      <div className="rounded-xl border border-border overflow-x-auto overflow-y-hidden">
-                        <table className="w-full min-w-[1120px] text-xs">
+                      <div className="rounded-xl border border-border overflow-x-auto max-w-full">
+                        <table className="w-full min-w-[980px] text-xs">
                           <thead className="bg-card/80 text-muted-foreground">
                             <tr>
-                              <th className="text-left px-3 py-2">Symbol</th>
-                              <th className="text-left px-3 py-2">Dir</th>
-                              <th
-                                className="text-right px-3 py-2"
-                                title="Long strike; spreads show long / short (from book)."
-                              >
-                                Strikes
-                              </th>
-                              <th className="text-right px-3 py-2" title={expTitle()}>Exp</th>
-                              <th className="text-right px-3 py-2" title="Position opened (Eastern Time)">Opened (ET)</th>
-                              <th className="text-right px-3 py-2">Entry</th>
-                              <th className="text-right px-3 py-2" title="premium × 100">Invested</th>
-                              <th className="text-right px-3 py-2">Exit</th>
-                              <th className="text-right px-3 py-2" title="Position closed (Eastern Time)">Closed (ET)</th>
-                              <th className="text-right px-3 py-2">P&L%</th>
-                              <th className="text-right px-3 py-2">Result</th>
+                              <th className="text-left px-2 py-2">Symbol</th>
+                              <th className="text-left px-2 py-2">Dir</th>
+                              <th className="text-right px-2 py-2" title="Long strike; spreads show long / short (from book).">Strikes</th>
+                              <th className="text-right px-2 py-2" title={expTitle()}>Exp</th>
+                              <th className="text-right px-2 py-2">Opened</th>
+                              <th className="text-right px-2 py-2">Entry</th>
+                              <th className="text-right px-2 py-2">Invested</th>
+                              <th className="text-right px-2 py-2">Exit</th>
+                              <th className="text-right px-2 py-2">Closed</th>
+                              <th className="text-right px-2 py-2">P&L%</th>
+                              <th className="text-right px-2 py-2 w-[4.5rem]">Result</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -868,34 +885,30 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                               const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
                               return (
                                 <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
-                                  <td className="px-3 py-2 font-display font-bold text-white">{p.symbol}</td>
-                                  <td className="px-3 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
-                                  <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
-                                  <td className="px-3 py-2 text-right font-mono">{formatExp(p.expirationDate)}</td>
-                                  <td className="px-3 py-2 text-right font-mono text-muted-foreground whitespace-nowrap" title={String(p.entryTime ?? "")}>
-                                    {formatDateTimeET(p.entryTime)}
-                                  </td>
-                                  <td className="px-3 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
-                                  <td className="px-3 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(p.entryPrice))}</td>
-                                  <td className="px-3 py-2 text-right font-mono">${parseFloat(p.exitPrice as string ?? p.entryPrice as string).toFixed(2)}</td>
-                                  <td className="px-3 py-2 text-right font-mono text-muted-foreground whitespace-nowrap" title={String(p.exitTime ?? "")}>
-                                    {formatDateTimeET(p.exitTime)}
-                                  </td>
-                                  <td className={`px-3 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
-                                  <td className="px-3 py-2 text-right">{exitBadge(p.exitReason, pnl)}</td>
+                                  <td className="px-2 py-2 font-display font-bold text-white">{p.symbol}</td>
+                                  <td className="px-2 py-2"><span className={displayDir === "CALL" ? "text-emerald-400 font-bold" : displayDir === "PUT" ? "text-red-400 font-bold" : "text-muted-foreground"}>{displayDir}</span></td>
+                                  <td className="px-2 py-2 text-right font-mono whitespace-nowrap">{displayPositionStrikes(p)}</td>
+                                  <td className="px-2 py-2 text-right font-mono text-[11px]">{formatExp(p.expirationDate)}</td>
+                                  <td className="px-2 py-2 text-right">{formatCompactDateTimeET(p.entryTime)}</td>
+                                  <td className="px-2 py-2 text-right font-mono">${parseFloat(p.entryPrice as string).toFixed(2)}</td>
+                                  <td className="px-2 py-2 text-right font-mono text-sky-400/90">{formatInvested(debitOneContract(p.entryPrice))}</td>
+                                  <td className="px-2 py-2 text-right font-mono">${parseFloat(p.exitPrice as string ?? p.entryPrice as string).toFixed(2)}</td>
+                                  <td className="px-2 py-2 text-right">{formatCompactDateTimeET(p.exitTime)}</td>
+                                  <td className={`px-2 py-2 text-right font-mono font-bold ${pnlColor(pnl)}`}>{pnlDisplay(pnl)}</td>
+                                  <td className="px-2 py-2 text-right">{exitBadge(p.exitReason, pnl)}</td>
                                 </tr>
                               );
                             })}
                           </tbody>
                           <tfoot className="bg-muted/20 text-muted-foreground">
                             <tr className="border-t border-border font-semibold">
-                              <td colSpan={6} className="px-3 py-2 text-right">
+                              <td colSpan={6} className="px-2 py-2 text-right">
                                 {strategyLabel[strat] ?? strat} · subtotal
                               </td>
-                              <td className="px-3 py-2 text-right font-mono text-sky-400">
+                              <td className="px-2 py-2 text-right font-mono text-sky-400">
                                 {formatInvested(stratPos.reduce((s, p) => s + debitOneContract(p.entryPrice), 0))}
                               </td>
-                              <td colSpan={4} className="px-3 py-2" />
+                              <td colSpan={4} className="px-2 py-2" />
                             </tr>
                           </tfoot>
                         </table>
@@ -903,6 +916,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                     </div>
                   );
                 })}
+                  </div>
+                )}
 
                 <p className="text-[10px] text-muted-foreground/50 text-center">
                   Unified run tracking: positions remain open until profit target, stop-loss, or manual reset. No fixed 5-day auto-close window.
@@ -1031,6 +1046,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
             </div>
           </div>
         )}
+        </div>
       </DialogContent>
     </Dialog>
   );
