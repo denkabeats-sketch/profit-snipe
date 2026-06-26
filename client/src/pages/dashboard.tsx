@@ -372,12 +372,7 @@ export function Dashboard() {
                     <Link href="/pricing" className="text-primary text-[10px] font-bold uppercase tracking-wide">Upgrade →</Link>
                   </li>
                   )}
-                  <li className="flex items-start gap-1.5"><span className="text-yellow-400 font-bold mt-0.5">γ</span> Gamma ≥ 0.006</li>
-                  <li className="flex items-start gap-1.5"><span className="text-blue-400 font-bold mt-0.5">V/OI</span> Vol ≥ 1000 and volume strictly greater than open interest</li>
-                  <li className="flex items-start gap-1.5"><span className="text-green-400 font-bold mt-0.5">$$$</span> Notional ≥ $90k</li>
-                  <li className="flex items-start gap-1.5"><span className="text-purple-400 font-bold mt-0.5">BLK</span> Block ≥ 175 contracts</li>
                 </ul>
-                <p className="text-[10px] text-muted-foreground/60 mt-2">Requires all 5 of 5 filters (ORB, Gamma, V/OI, $$$, BLK) to fire.</p>
               </div>
             </div>
           </div>
