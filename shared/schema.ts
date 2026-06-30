@@ -47,6 +47,24 @@ export const optionTrades = pgTable("option_trades", {
   expectedPrice: numeric("expected_price"), // Expected price for slippage calculation
   /** Snapshotted at alert generation (3–5); avoids live price ORB drift vs table. */
   filterHits: integer("filter_hits"),
+  /** Single-leg premium used for notional filter at emit (not spread net debit). */
+  scanLegPremium: numeric("scan_leg_premium"),
+  /** Volume after book-depth enrichment at emit. */
+  scanVolume: integer("scan_volume"),
+  /** Open interest used by scanner at emit. */
+  scanOpenInterest: integer("scan_open_interest"),
+  /** Gamma used by scanner at emit. */
+  scanGamma: numeric("scan_gamma"),
+  /** Notional (scan_volume × scan_leg_premium × 100) at emit. */
+  scanNotionalUsd: numeric("scan_notional_usd"),
+  /** Per-filter boolean results at emit. */
+  filterOrb: boolean("filter_orb"),
+  filterGamma: boolean("filter_gamma"),
+  filterVolOi: boolean("filter_vol_oi"),
+  filterNotional: boolean("filter_notional"),
+  filterBlock: boolean("filter_block"),
+  /** JSON snapshot of computeLiveSignalScore inputs at emit. */
+  rankInputsJson: text("rank_inputs_json"),
   /** Live rank layer only (0–100); null for legacy / backfilled rows. */
   rankScore: integer("rank_score"),
   rankLabel: text("rank_label"), // A+ | A | B

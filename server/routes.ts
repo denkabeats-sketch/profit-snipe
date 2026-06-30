@@ -48,6 +48,9 @@ import {
   conditionsMet,
   contractPassesVolOiFilter,
   alertFilterHitCount,
+  buildAlertFilterSnapshot,
+  alertSnapshotToDbColumns,
+  type AlertFilterSnapshot,
   contractFlowPickScore,
   pickBestFlowContract,
   passesLiveQualityEmitGate,
@@ -4604,6 +4607,8 @@ type ScannerQualifiedTrade = {
   filterHits: number;
   /** Closed 5m bar end (ms) that triggered this signal — dedupe + freshness. */
   breakoutBarEndMs: number;
+  /** Immutable filter snapshot at qualification (single-leg premium, enriched volume, booleans). */
+  emitSnapshot: AlertFilterSnapshot;
 };
 
 /** Qualify every active symbol each tick when possible; emits flow fans out from this list. */
@@ -4996,13 +5001,14 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       sigDelta++;
       return { trade: null, b, sigDelta };
     }
-    const finalHits = alertFilterHitCount({
+    const emitSnapshot = buildAlertFilterSnapshot({
       orbBreakout: true,
       gamma: selectedBest.gamma,
       volume: selectedBest.volume,
       openInterest: selectedBest.openInterest,
       premium: selectedBest.premium,
     });
+    const finalHits = emitSnapshot.filterHits;
 
     const originalCandidate = [...contracts]
       .sort((a, b) => Math.abs(a.strikePrice - S) - Math.abs(b.strikePrice - S))[0] ?? null;
@@ -5041,6 +5047,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       openingLow:        orbLow.toFixed(2),
       filterHits:        finalHits,
       breakoutBarEndMs,
+      emitSnapshot,
     };
     return { trade: row, b, sigDelta };
   };
@@ -5378,13 +5385,14 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
       }
 
       // Final safety gate for backfill too: require strict 5/5 total filters.
-      const finalHits = alertFilterHitCount({
-        orbBreakout: true,
-        gamma: best.gamma,
-        volume: best.volume,
-        openInterest: best.openInterest,
-        premium: best.premium,
-      });
+        const emitSnapshot = buildAlertFilterSnapshot({
+          orbBreakout: true,
+          gamma: best.gamma,
+          volume: best.volume,
+          openInterest: best.openInterest,
+          premium: best.premium,
+        });
+        const finalHits = emitSnapshot.filterHits;
       if (finalHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
         const failed = failedScannerConditions(best);
         console.warn(
@@ -5486,7 +5494,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           stockPrice: String(S.toFixed(2)),
           openingHigh: String(orbH.toFixed(2)),
           openingLow: String(orbL.toFixed(2)),
-          filterHits: finalHits,
+          ...alertSnapshotToDbColumns(emitSnapshot),
           timestamp: new Date(barEnd),
         } as any);
         if (row) {
@@ -5605,6 +5613,39 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS spread_net_debit numeric`).catch((e) => {
     console.warn("Could not ensure option_trades.spread_net_debit column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_leg_premium numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_leg_premium column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_volume integer`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_volume column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_open_interest integer`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_open_interest column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_gamma numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_gamma column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_notional_usd numeric`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_notional_usd column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_orb boolean`).catch((e) => {
+    console.warn("Could not ensure option_trades.filter_orb column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_gamma boolean`).catch((e) => {
+    console.warn("Could not ensure option_trades.filter_gamma column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_vol_oi boolean`).catch((e) => {
+    console.warn("Could not ensure option_trades.filter_vol_oi column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_notional boolean`).catch((e) => {
+    console.warn("Could not ensure option_trades.filter_notional column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS filter_block boolean`).catch((e) => {
+    console.warn("Could not ensure option_trades.filter_block column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS rank_inputs_json text`).catch((e) => {
+    console.warn("Could not ensure option_trades.rank_inputs_json column:", String(e));
   });
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS broker_paper_orders (
@@ -6981,11 +7022,14 @@ async function buildEmitTradeWithExecution(
       }
     }
 
-    const { _spreadResolved: _omitSpread, ...tradeForDb } = tradeForInsert as Record<string, unknown>;
+    const { _spreadResolved: _omitSpread, emitSnapshot: snap, rankInputs, ...tradeForDb } =
+      tradeForInsert as Record<string, unknown>;
 
     const liveEmittedAt = new Date();
     const inserted = await storage.insertTrade({
       ...(tradeForDb as typeof tradeForInsert),
+      ...(snap ? alertSnapshotToDbColumns(snap as AlertFilterSnapshot) : {}),
+      rankInputsJson: rankInputs != null ? JSON.stringify(rankInputs) : undefined,
       rankScore,
       rankLabel,
       timestamp: liveEmittedAt,
@@ -7365,7 +7409,22 @@ async function buildEmitTradeWithExecution(
 
         try {
           const committed = await commitLiveRankedAlert(
-            execTrade as any,
+            {
+              ...execTrade,
+              emitSnapshot: trade.emitSnapshot,
+              rankInputs: {
+                gamma: parseFloat(String(trade.gamma)),
+                volume: Number(trade.volume),
+                openInterest: Number(trade.openInterest),
+                premium: parseFloat(String(trade.premium)),
+                filterHits: Number(trade.filterHits),
+                stockPrice: parseFloat(String(trade.stockPrice)),
+                openingHigh: parseFloat(String(trade.openingHigh)),
+                openingLow: parseFloat(String(trade.openingLow)),
+                optionType: String(trade.optionType),
+                atMs,
+              },
+            } as any,
             ranked.score,
             ranked.label,
             (execTrade.filterHits || 5) < 5,

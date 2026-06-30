@@ -378,6 +378,71 @@ export function contractFlowPickScore(input: {
   return hitScore * 0.35 + notionalScore * 0.35 + volOiScore * 0.3;
 }
 
+/** Emit-time snapshot of every filter input and boolean result (immutable audit record). */
+export type AlertFilterSnapshot = {
+  scanLegPremium: number;
+  scanVolume: number;
+  scanOpenInterest: number;
+  scanGamma: number;
+  scanNotionalUsd: number;
+  filterOrb: boolean;
+  filterGamma: boolean;
+  filterVolOi: boolean;
+  filterNotional: boolean;
+  filterBlock: boolean;
+  filterHits: number;
+};
+
+export function buildAlertFilterSnapshot(input: {
+  orbBreakout: boolean;
+  gamma: number;
+  volume: number;
+  openInterest: number;
+  premium: number;
+}): AlertFilterSnapshot {
+  const v = input.volume ?? 0;
+  const oi = input.openInterest ?? 0;
+  const prem = input.premium ?? 0;
+  const gamma = input.gamma ?? 0;
+  const notional = v * prem * 100;
+  const filterOrb = input.orbBreakout;
+  const filterGamma = gamma >= COND_GAMMA_MIN;
+  const filterVolOi = contractPassesVolOiFilter({ volume: v, openInterest: oi });
+  const filterNotional = notional >= COND_NOTIONAL_MIN;
+  const filterBlock = v >= COND_BLOCK_MIN;
+  const filterHits = [filterOrb, filterGamma, filterVolOi, filterNotional, filterBlock].filter(Boolean).length;
+  return {
+    scanLegPremium: prem,
+    scanVolume: v,
+    scanOpenInterest: oi,
+    scanGamma: gamma,
+    scanNotionalUsd: notional,
+    filterOrb,
+    filterGamma,
+    filterVolOi,
+    filterNotional,
+    filterBlock,
+    filterHits,
+  };
+}
+
+/** Map emit snapshot to option_trades insert columns (strings for numeric fields). */
+export function alertSnapshotToDbColumns(snapshot: AlertFilterSnapshot) {
+  return {
+    scanLegPremium: snapshot.scanLegPremium.toFixed(4),
+    scanVolume: snapshot.scanVolume,
+    scanOpenInterest: snapshot.scanOpenInterest,
+    scanGamma: snapshot.scanGamma.toFixed(4),
+    scanNotionalUsd: snapshot.scanNotionalUsd.toFixed(2),
+    filterOrb: snapshot.filterOrb,
+    filterGamma: snapshot.filterGamma,
+    filterVolOi: snapshot.filterVolOi,
+    filterNotional: snapshot.filterNotional,
+    filterBlock: snapshot.filterBlock,
+    filterHits: snapshot.filterHits,
+  };
+}
+
 /** Five-filter count for UI + scanner (ORB + gamma + V/OI + notional + block). */
 export function alertFilterHitCount(input: {
   orbBreakout: boolean;
@@ -386,15 +451,5 @@ export function alertFilterHitCount(input: {
   openInterest: number;
   premium: number;
 }): number {
-  const v = input.volume ?? 0;
-  const oi = input.openInterest ?? 0;
-  const prem = input.premium ?? 0;
-  const notional = v * prem * 100;
-  return [
-    input.orbBreakout,
-    input.gamma >= COND_GAMMA_MIN,
-    contractPassesVolOiFilter({ volume: v, openInterest: oi }),
-    notional >= COND_NOTIONAL_MIN,
-    v >= COND_BLOCK_MIN,
-  ].filter(Boolean).length;
+  return buildAlertFilterSnapshot(input).filterHits;
 }
