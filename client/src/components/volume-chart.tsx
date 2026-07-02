@@ -149,8 +149,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
           : "",
         _: String(Date.now()),
       });
-      const res = await fetch(`/api/options-chain?${params}`, { cache: "no-store" });
-      if (!res.ok) return null;
+      const res = await apiRequest("GET", `/api/options-chain?${params}`);
       return res.json();
     },
   });
