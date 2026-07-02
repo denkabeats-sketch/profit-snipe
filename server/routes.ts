@@ -3067,22 +3067,6 @@ async function fetchSchwabOptionQuotesBatch(
   return out;
 }
 
-/** Single OCC option quote via default Schwab market-data app (fetchSchwabJsonAnyUser). */
-async function fetchSchwabOptionQuoteAnyUser(
-  occTicker: string,
-): Promise<{ bid: number | null; ask: number | null; mark: number | null } | null> {
-  const schwabSymbol = occToSchwabOptionSymbol(occTicker);
-  if (!schwabSymbol) return null;
-  const json = await fetchSchwabJsonAnyUser(
-    `/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`,
-  );
-  if (!json) return null;
-  const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
-  const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
-  if (bid == null && ask == null) return null;
-  return { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry) };
-}
-
 /** Quote debit spread for alert emit + commit + backfill. */
 async function quoteDebitSpreadForAlert(trade: {
   symbol: string;
@@ -5683,32 +5667,31 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Schwab token proactively refresh loop (keeps long-running scanners stable).
   // Refreshes only when tokens are within `SCHWAB_TOKEN_REFRESH_BUFFER_MS` of expiry.
-  const runSchwabBackgroundTokenRefresh = async (): Promise<void> => {
-    try {
-      await hydrateSchwabTokenMapFromState("default");
-      await hydrateSchwabTokenMapFromState("paper");
-      const now = Date.now();
-      const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
-        { app: "default", map: schwabTokensByUserId },
-        { app: "paper", map: schwabPaperTokensByUserId },
-      ];
-      for (const src of sources) {
-        for (const [userId, tok] of src.map.entries()) {
-          if (!tok.refreshToken) continue;
-          if (now < tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) continue;
-          const refreshed = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "background");
-          src.map.set(userId, refreshed);
-          await saveSchwabTokensForUser(userId, refreshed, src.app);
-          await sleep(120);
-        }
-      }
-    } catch (err) {
-      console.error("Schwab background token refresh failed:", err);
-    }
-  };
-  void runSchwabBackgroundTokenRefresh();
   setInterval(() => {
-    void runSchwabBackgroundTokenRefresh();
+    // Fire-and-forget, but we still log failures.
+    void (async () => {
+      try {
+        await hydrateSchwabTokenMapFromState("default");
+        await hydrateSchwabTokenMapFromState("paper");
+        const now = Date.now();
+        const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
+          { app: "default", map: schwabTokensByUserId },
+          { app: "paper", map: schwabPaperTokensByUserId },
+        ];
+        for (const src of sources) {
+          for (const [userId, tok] of src.map.entries()) {
+            if (!tok.refreshToken) continue;
+            if (now < tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) continue;
+            const refreshed = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "background");
+            src.map.set(userId, refreshed);
+            await saveSchwabTokensForUser(userId, refreshed, src.app);
+            await sleep(120);
+          }
+        }
+      } catch (err) {
+        console.error("Schwab background token refresh failed:", err);
+      }
+    })();
   }, SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS);
 
   /** Render/proxy liveness — no DB, no auth; avoids false 502 when app is up but heavy routes time out. */
@@ -5982,6 +5965,142 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     map.set(userId, refreshed);
     await saveSchwabTokensForUser(userId, refreshed, app);
     return refreshed;
+  }
+
+  function occToSchwabOptionSymbol(occTicker: string): string | null {
+    // OCC input: O:SPY260331C00648000 -> Schwab symbol: "SPY   260331C00648000"
+    const m = String(occTicker ?? "").trim().match(/^O:([A-Z]+)(\d{6}[CP]\d{8})$/i);
+    if (!m) return null;
+    const root = m[1].toUpperCase().padEnd(6, " ");
+    return `${root}${m[2]}`;
+  }
+
+  function normalizeSchwabSymbolKey(s: string): string {
+    return String(s ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+  }
+
+  function findSchwabQuotesPayloadEntry(json: any, schwabSymbol: string): any {
+    if (!json || typeof json !== "object") return null;
+    const want = normalizeSchwabSymbolKey(schwabSymbol);
+    for (const [k, v] of Object.entries(json)) {
+      if (k === "errors" || k === "error" || k === "message") continue;
+      if (normalizeSchwabSymbolKey(k) === want) return v;
+    }
+    for (const [k, v] of Object.entries(json)) {
+      if (k === "errors" || k === "error") continue;
+      return v;
+    }
+    return null;
+  }
+
+  function extractBidAskFromSchwabQuoteNode(node: any): { bid: number | null; ask: number | null } {
+    if (!node || typeof node !== "object") return { bid: null, ask: null };
+    const q = node.quote ?? node.regular ?? node.extended ?? node;
+    const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bid_price ?? q.bestBidPrice);
+    const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.ask_price ?? q.bestAskPrice);
+    const outBid = Number.isFinite(bid) && bid > 0 ? bid : null;
+    const outAsk = Number.isFinite(ask) && ask > 0 ? ask : null;
+    return { bid: outBid, ask: outAsk };
+  }
+
+  async function fetchSchwabOptionQuoteAnyUser(occTicker: string): Promise<{ bid: number | null; ask: number | null; mark: number | null } | null> {
+    const app: SchwabAppKind = resolveSchwabMarketDataAppKind();
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(app);
+    if (schwabTokensByUserId.size === 0) return null;
+    const schwabSymbol = occToSchwabOptionSymbol(occTicker);
+    if (!schwabSymbol) return null;
+
+    for (const [userId, tok] of schwabTokensByUserId.entries()) {
+      const map = getSchwabTokenMap(app);
+      let tokens = tok;
+      try {
+        const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(schwabSymbol)}`;
+        const resp = await safeSchwabFetchWithAuthRetry({
+          userId,
+          appKind: app,
+          url: qUrl,
+          token: tokens,
+          tokenUpdate: async (next) => {
+            tokens = next;
+            map.set(userId, next);
+            await saveSchwabTokensForUser(userId, next, app);
+          },
+        });
+        if (!resp.ok) continue;
+
+        const json = await resp.json() as any;
+        const entry = findSchwabQuotesPayloadEntry(json, schwabSymbol);
+        const { bid: outBid, ask: outAsk } = extractBidAskFromSchwabQuoteNode(entry);
+        if (outBid == null && outAsk == null) continue;
+        return { bid: outBid, ask: outAsk, mark: extractMarkFromSchwabQuoteNode(entry) };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
+
+  /** Batch Schwab option NBBO — single API round-trip so all legs share the same snapshot. */
+  async function fetchSchwabOptionQuotesBatch(
+    occTickers: string[],
+  ): Promise<Map<string, SchwabLegQuote>> {
+    const out = new Map<string, SchwabLegQuote>();
+    const unique = [...new Set(occTickers.map((t) => String(t ?? "").trim()).filter(Boolean))];
+    if (unique.length === 0) return out;
+
+    const app: SchwabAppKind = resolveSchwabMarketDataAppKind();
+    if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(app);
+    if (schwabTokensByUserId.size === 0) return out;
+
+    const pairs = unique
+      .map((occ) => ({ occ, schwab: occToSchwabOptionSymbol(occ) }))
+      .filter((p): p is { occ: string; schwab: string } => !!p.schwab);
+
+    const CHUNK = 24;
+    for (let i = 0; i < pairs.length; i += CHUNK) {
+      const chunk = pairs.slice(i, i + CHUNK);
+      const quotedAtMs = Date.now();
+      let filled = false;
+      for (const [userId, tok] of schwabTokensByUserId.entries()) {
+        const map = getSchwabTokenMap(app);
+        let tokens = tok;
+        try {
+          const symbols = chunk.map((p) => p.schwab).join(",");
+          const qUrl = `${SCHWAB_MARKETDATA_BASE}/marketdata/v1/quotes?symbols=${encodeURIComponent(symbols)}`;
+          const resp = await safeSchwabFetchWithAuthRetry({
+            userId,
+            appKind: app,
+            url: qUrl,
+            token: tokens,
+            tokenUpdate: async (next) => {
+              tokens = next;
+              map.set(userId, next);
+              await saveSchwabTokensForUser(userId, next, app);
+            },
+          });
+          if (!resp.ok) continue;
+          const json = (await resp.json()) as any;
+          for (const { occ, schwab } of chunk) {
+            const entry = findSchwabQuotesPayloadEntry(json, schwab);
+            const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
+            if (bid == null && ask == null) continue;
+            const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
+            out.set(occ, { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry), quotedAtMs, brokerQuoteTimeMs });
+          }
+          filled = true;
+          break;
+        } catch {
+          continue;
+        }
+      }
+      if (!filled && chunk.length === 1) {
+        const single = await fetchSchwabOptionQuoteAnyUser(chunk[0].occ);
+        if (single) out.set(chunk[0].occ, { ...single, mark: single.mark ?? null, quotedAtMs, brokerQuoteTimeMs: null });
+      }
+    }
+    return out;
   }
 
   async function ensureFreshSpotPrice(symbol: string): Promise<number | null> {
@@ -6928,23 +7047,6 @@ async function buildEmitTradeWithExecution(
       lastEmitBarEndByCooldownKey.set(cooldownKey, barEndMs);
     }
 
-    // Live broker order from validated alert spread — not gated on backtest book open.
-    if (usedDebitSpread && spreadOpen?.ok && spreadCommitShortK != null) {
-      const orderDebit = spreadOpen.naturalNet.toFixed(4);
-      const positionExpiryForOrder = spreadCommitExpiry ?? trade.expirationDate;
-      void maybeAutoPaperOrderFromAlert({
-        id: inserted.id,
-        symbol: trade.symbol,
-        premium: orderDebit,
-        orderLimitDebit: orderDebit,
-        longStrike: trade.strikePrice,
-        shortStrike: spreadCommitShortK,
-        expirationDate: positionExpiryForOrder,
-        optionType: trade.optionType,
-        contracts: contractQty,
-      });
-    }
-
     const direction = "LONG";
     const livePrices = await fetchLivePrices();
     let realStockNow = livePrices[trade.symbol];
@@ -6990,6 +7092,18 @@ async function buildEmitTradeWithExecution(
     } else {
     const positionExpiry =
       usedDebitSpread && spreadCommitExpiry ? spreadCommitExpiry : trade.expirationDate;
+
+    void maybeAutoPaperOrderFromAlert({
+      id: inserted.id,
+      symbol: trade.symbol,
+      premium: entryPremium,
+      orderLimitDebit: entryPremium,
+      longStrike: trade.strikePrice,
+      shortStrike: usedDebitSpread && spreadCommitShortK != null ? spreadCommitShortK : undefined,
+      expirationDate: positionExpiry,
+      optionType: trade.optionType,
+      contracts: contractQty,
+    });
 
     void appendTradeToSheet([
       trade.symbol,
