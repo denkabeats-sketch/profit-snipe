@@ -43,6 +43,8 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
     highNotional: notional >= COND_NOTIONAL_MIN,
     blockTrade: contractPassesBlockFilter({
       bookDepth: trade.scanBookDepth != null ? Number(trade.scanBookDepth) : 0,
+      bookDepthSampled: trade.scanBookDepthSampled === true,
+      volume,
     }),
   };
 }
