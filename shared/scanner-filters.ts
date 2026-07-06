@@ -32,14 +32,16 @@ export const COND_BLOCK_MIN = 175;
 /** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
-/** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
+/** Emit flow band: $150k floor + $150k cap (blocks thin prints and oversized mega-flow). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
-export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
+export const LIVE_EMIT_NOTIONAL_MAX = 150_000;
+/** @deprecated Use LIVE_EMIT_NOTIONAL_MAX — kept for scripts referencing sweet-spot name. */
+export const LIVE_EMIT_NOTIONAL_SWEET_MAX = LIVE_EMIT_NOTIONAL_MAX;
 
 /** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
 export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
-/** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
-export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
+/** Block blow-off extensions >0.75% ORB — losers avg higher ORB ext in recent closed book. */
+export const LIVE_MAX_ORB_EXTENSION_PCT = 0.75;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
@@ -241,6 +243,9 @@ export function passesLiveQualityEmitGate(input: {
   if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
   }
+  if (notional > LIVE_EMIT_NOTIONAL_MAX) {
+    return { ok: false, reason: "notional_above_sweet" };
+  }
   if (prem < premFloor) {
     return { ok: false, reason: "premium_too_low" };
   }
@@ -284,8 +289,7 @@ export function passesLiveFlowQualityGate(input: {
 
 export function contractInEmitSweetSpot(input: { volume: number; premium: number }): boolean {
   const n = contractNotionalUsd(input);
-  // Min notional only — mega-block hedges blocked by passesLiveAntiHedgeGate above $450k.
-  return n >= LIVE_EMIT_NOTIONAL_MIN;
+  return n >= LIVE_EMIT_NOTIONAL_MIN && n <= LIVE_EMIT_NOTIONAL_MAX;
 }
 
 /** Prefer contracts that clear the $$$ filter when the chain has any. */
