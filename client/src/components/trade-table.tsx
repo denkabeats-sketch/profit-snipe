@@ -44,6 +44,9 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
       symbol: t.symbol ?? t.ticker ?? "",
       optionType: t.optionType ?? t.option_type ?? "",
       rankScore: t.rankScore ?? t.rank_score ?? t.rank ?? null,
+      filterHits: t.filterHits ?? t.filter_hits ?? null,
+      scanNotionalUsd: t.scanNotionalUsd ?? t.scan_notional_usd ?? null,
+      scanLegPremium: t.scanLegPremium ?? t.scan_leg_premium ?? null,
       openInterest: t.openInterest ?? t.open_interest ?? t.oi ?? 0,
       impliedVolatility: t.impliedVolatility ?? t.implied_volatility ?? t.iv ?? 0,
       timestamp: t.timestamp ?? t.created_at ?? t.createdAt ?? new Date().toISOString(),
@@ -118,7 +121,17 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                     ? spreadDebit
                     : premium;
                 const contracts = Math.max(1, Number(trade.contracts ?? 1) || 1);
-                const notional  = volume * displayPrem * 100;
+                const notionalPrem =
+                  trade.scanLegPremium != null && Number(trade.scanLegPremium) > 0
+                    ? Number(trade.scanLegPremium)
+                    : premium;
+                const notionalFromScan =
+                  trade.scanNotionalUsd != null && Number(trade.scanNotionalUsd) > 0
+                    ? Number(trade.scanNotionalUsd)
+                    : NaN;
+                const notional = Number.isFinite(notionalFromScan)
+                  ? notionalFromScan
+                  : volume * notionalPrem * 100;
                 const stockPrice  = Number(trade.stockPrice);
                 const orbHigh   = Number(trade.openingHigh);
                 const orbLow    = Number(trade.openingLow);
@@ -128,7 +141,7 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const cOrb        = isCall ? stockPrice > orbHigh : stockPrice < orbLow;
                 const cGamma      = gamma >= COND_GAMMA_MIN;
                 const cVolOI      = contractPassesVolOiFilter({ volume, openInterest: oi });
-                const cNotional   = (volume * premium * 100) >= COND_NOTIONAL_MIN;
+                const cNotional   = notional >= COND_NOTIONAL_MIN;
                 const cBlock      = volume >= COND_BLOCK_MIN;
 
                 const BADGES = [
@@ -138,7 +151,11 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                   { key: "$$$",  pass: cNotional, color: "text-green-400  border-green-400/40  bg-green-400/10",   dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
                   { key: "BLK",  pass: cBlock,    color: "text-purple-400 border-purple-400/40 bg-purple-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
                 ] as const;
-                const totalHits = BADGES.filter((b) => b.pass).length;
+                const serverHits =
+                  trade.filterHits != null && Number.isFinite(Number(trade.filterHits))
+                    ? Number(trade.filterHits)
+                    : null;
+                const totalHits = serverHits ?? BADGES.filter((b) => b.pass).length;
                 const allFive     = totalHits === 5;
 
                 return (

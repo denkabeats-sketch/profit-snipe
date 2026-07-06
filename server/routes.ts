@@ -6806,6 +6806,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Prevent overlapping scanner runs (setInterval does not await async work).
   let scannerTickRunning = false;
   let backtestMonitorRunning = false;
+  /** When the 1s backtest monitor last finished — display reads DB marks if fresh (avoids duplicate Schwab fetches). */
+  let lastBacktestMonitorTickAt = 0;
   /** Process memory only: position id → short strike for internal spread marks (no DB column). */
   const liveDebitSpreadShortKByPositionId = new Map<number, number>();
   /** Natural net debit at entry (long ask − short bid) — P&L % denominator for debit spreads. */
@@ -7829,12 +7831,17 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
+      let naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
       if (naturalNet == null || !(naturalNet > 0)) {
-        console.warn(
-          `SPREAD_NATURAL_NET_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} longAsk=${longLeg?.ask ?? "-"} shortBid=${shortLeg?.bid ?? "-"}`,
-        );
-        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        const midNet = debitSpreadMidNet(longLeg, shortLeg);
+        if (midNet != null && midNet > 0) {
+          naturalNet = midNet;
+        } else {
+          console.warn(
+            `SPREAD_NATURAL_NET_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} longAsk=${longLeg?.ask ?? "-"} shortBid=${shortLeg?.bid ?? "-"}`,
+          );
+          return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        }
       }
 
       const spreadQuotesFresh =
@@ -7882,8 +7889,18 @@ async function buildEmitTradeWithExecution(
     // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
     const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
-    // Long single-leg: natural exit = bid (what you'd receive to close).
-    const livePrice = qSingle?.bid != null && qSingle.bid > 0 ? qSingle.bid : null;
+    // Long single-leg: natural exit = bid (what you'd receive to close); mid/mark fallback keeps UI moving.
+    const livePrice =
+      qSingle?.bid != null && qSingle.bid > 0
+        ? qSingle.bid
+        : qSingle?.mark != null && qSingle.mark > 0
+          ? qSingle.mark
+          : qSingle?.bid != null &&
+              qSingle?.ask != null &&
+              qSingle.bid > 0 &&
+              qSingle.ask > 0
+            ? (qSingle.bid + qSingle.ask) / 2
+            : null;
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
@@ -8011,7 +8028,7 @@ async function buildEmitTradeWithExecution(
     if (backtestMonitorRunning) return;
     backtestMonitorRunning = true;
     try {
-      await updateRealPriceState();
+      // Scanner tick already calls updateRealPriceState every 5s — skip here so this loop stays ~1s.
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) {
         // No open positions — drop any leftover peak entries from prior closes.
@@ -8073,6 +8090,7 @@ async function buildEmitTradeWithExecution(
           quoteBatch,
         );
         if (!fromLive) {
+          // Keep last stored mark — do not zero P&L when a quote blips missing.
           continue;
         }
         // LIVE TRADING SYSTEM: risk management must act on the live mark in real time. We never
@@ -8207,6 +8225,7 @@ async function buildEmitTradeWithExecution(
       console.error("Backtest monitor error:", err);
     } finally {
       backtestMonitorRunning = false;
+      lastBacktestMonitorTickAt = Date.now();
     }
     // 1s reprice cadence for real-time PnL. The backtestMonitorRunning guard skips overlapping
     // ticks if a cycle runs long, so this never stacks Schwab option-quote fetches. This monitor is
@@ -8221,6 +8240,13 @@ async function buildEmitTradeWithExecution(
     const filtered = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
     const allowLive = isMarketOpen();
     tracePnlDisplaySession(allowLive);
+
+    // Monitor writes fresh marks every 1s — serve DB on read to avoid doubling Schwab calls (rate-limit freeze).
+    if (allowLive && Date.now() - lastBacktestMonitorTickAt < 2_500) {
+      return filtered.map((p) =>
+        String(p.status) === "CLOSED" ? normalizeClosedPositionDisplayPnl(p) : p,
+      );
+    }
 
     const openLive = filtered.filter(
       (p) =>

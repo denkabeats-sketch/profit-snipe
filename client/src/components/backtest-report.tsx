@@ -319,7 +319,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       return data;
     },
     // 1s real-time refresh: the server monitor writes fresh marks every 1s, so this only reads the DB.
-    refetchInterval: open && tab === "live" ? 1_000 : false,
+    refetchInterval: open ? 1_000 : false,
     enabled: open,
   });
 
@@ -329,8 +329,8 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
       const res = await apiRequest("GET", `/api/backtest/today-summary?scope=all`);
       return res.json();
     },
-    refetchInterval: open && tab === "live" ? 1_000 : false,
-    enabled: open && tab === "live",
+    refetchInterval: open ? 1_000 : false,
+    enabled: open,
   });
 
   const { data: brokerOrdersResp } = useQuery<{ mode: string; total: number; orders: BrokerOrderWithAlert[] }>({
