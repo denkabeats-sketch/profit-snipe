@@ -27,7 +27,18 @@ export const LIVE_HIGH_RANK_NOTIONAL_MIN = 380_000;
 /** CALL ORB extension gate only applies when flow is large enough to behave like a mega-print. */
 export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
+/** BLK badge: min OPTIONS_BOOK stack (max bid/ask depth). Not chain tape volume (see V/OI). */
 export const COND_BLOCK_MIN = 175;
+
+export function resolveBookDepth(bookDepth?: number | null): number {
+  const n = Number(bookDepth ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** True when Schwab order book shows institutional-sized resting liquidity at the strike. */
+export function contractPassesBlockFilter(input: { bookDepth?: number | null }): boolean {
+  return resolveBookDepth(input.bookDepth) >= COND_BLOCK_MIN;
+}
 
 /** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
@@ -389,6 +400,8 @@ export type AlertFilterSnapshot = {
   scanOpenInterest: number;
   scanGamma: number;
   scanNotionalUsd: number;
+  /** Max bid/ask stack from OPTIONS_BOOK at emit (contracts). */
+  scanBookDepth: number;
   filterOrb: boolean;
   filterGamma: boolean;
   filterVolOi: boolean;
@@ -403,17 +416,19 @@ export function buildAlertFilterSnapshot(input: {
   volume: number;
   openInterest: number;
   premium: number;
+  bookDepth?: number | null;
 }): AlertFilterSnapshot {
   const v = input.volume ?? 0;
   const oi = input.openInterest ?? 0;
   const prem = input.premium ?? 0;
   const gamma = input.gamma ?? 0;
+  const bookDepth = resolveBookDepth(input.bookDepth);
   const notional = v * prem * 100;
   const filterOrb = input.orbBreakout;
   const filterGamma = gamma >= COND_GAMMA_MIN;
   const filterVolOi = contractPassesVolOiFilter({ volume: v, openInterest: oi });
   const filterNotional = notional >= COND_NOTIONAL_MIN;
-  const filterBlock = v >= COND_BLOCK_MIN;
+  const filterBlock = contractPassesBlockFilter({ bookDepth });
   const filterHits = [filterOrb, filterGamma, filterVolOi, filterNotional, filterBlock].filter(Boolean).length;
   return {
     scanLegPremium: prem,
@@ -421,6 +436,7 @@ export function buildAlertFilterSnapshot(input: {
     scanOpenInterest: oi,
     scanGamma: gamma,
     scanNotionalUsd: notional,
+    scanBookDepth: bookDepth,
     filterOrb,
     filterGamma,
     filterVolOi,
@@ -438,6 +454,7 @@ export function alertSnapshotToDbColumns(snapshot: AlertFilterSnapshot) {
     scanOpenInterest: snapshot.scanOpenInterest,
     scanGamma: snapshot.scanGamma.toFixed(4),
     scanNotionalUsd: snapshot.scanNotionalUsd.toFixed(2),
+    scanBookDepth: snapshot.scanBookDepth,
     filterOrb: snapshot.filterOrb,
     filterGamma: snapshot.filterGamma,
     filterVolOi: snapshot.filterVolOi,
@@ -454,6 +471,7 @@ export function alertFilterHitCount(input: {
   volume: number;
   openInterest: number;
   premium: number;
+  bookDepth?: number | null;
 }): number {
   return buildAlertFilterSnapshot(input).filterHits;
 }

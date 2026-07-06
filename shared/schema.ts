@@ -49,8 +49,10 @@ export const optionTrades = pgTable("option_trades", {
   filterHits: integer("filter_hits"),
   /** Single-leg premium used for notional filter at emit (not spread net debit). */
   scanLegPremium: numeric("scan_leg_premium"),
-  /** Volume after book-depth enrichment at emit. */
+  /** Chain tape volume at emit (not OPTIONS_BOOK depth). */
   scanVolume: integer("scan_volume"),
+  /** Max bid/ask stack from OPTIONS_BOOK at emit (contracts). */
+  scanBookDepth: integer("scan_book_depth"),
   /** Open interest used by scanner at emit. */
   scanOpenInterest: integer("scan_open_interest"),
   /** Gamma used by scanner at emit. */
