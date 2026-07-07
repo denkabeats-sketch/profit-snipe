@@ -5,7 +5,7 @@ import { desc, eq, and } from "drizzle-orm";
 import { optionTradeIsVisible } from "./option-trade-visible";
 import { notifyTradeFeedPersisted } from "./trade-feed-sync";
 import { recordTradeInserted } from "./trades-feed-diagnostics";
-import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, contractPassesBlockFilter } from "@shared/scanner-filters";
+import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN } from "@shared/scanner-filters";
 
 const ALERT_MIN_FILTER_HITS = 3;
 
@@ -41,11 +41,7 @@ function getFilterFlags(trade: typeof optionTrades.$inferInsert) {
     highGamma: gamma >= COND_GAMMA_MIN,
     highVolOI: contractPassesVolOiFilter({ volume, openInterest }),
     highNotional: notional >= COND_NOTIONAL_MIN,
-    blockTrade: contractPassesBlockFilter({
-      bookDepth: trade.scanBookDepth != null ? Number(trade.scanBookDepth) : 0,
-      bookDepthSampled: trade.scanBookDepthSampled === true,
-      volume,
-    }),
+    blockTrade: volume >= COND_BLOCK_MIN,
   };
 }
 
