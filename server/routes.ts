@@ -4477,6 +4477,9 @@ const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerCycleAt = 0;
+let lastScanQualifiedCount = 0;
+let lastScanQualifiedSyms = "none";
+let lastScanPaceBlocked = false;
 /** Rotates which symbol is processed first each scan so `SYMBOLS` order does not always favor the front of the list. */
 let scannerSymbolOrderRotation = 0;
 /** When admin archives alerts via /api/trades/clear — used to block stale/synthetic bar replay. */
@@ -7233,13 +7236,15 @@ async function buildEmitTradeWithExecution(
               .map((t) => `${String(t.symbol ?? "").toUpperCase()}_${String(t.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C"}`)
               .join(",");
       console.warn(`SCAN_QUALIFIED count=${qualifiedTrades.length} syms=${symDirFull}`);
+      lastScanQualifiedCount = qualifiedTrades.length;
+      lastScanQualifiedSyms = symDirFull;
 
       const paceCtx = await getRankThrottleContext(db, etNow, Date.now());
       const paceNow = Date.now();
-      if (
+      lastScanPaceBlocked =
         qualifiedTrades.length > 0 &&
-        isRankedAlertSpacingBlocked(paceCtx.lastAlertAtMs, paceNow, paceCtx.dailyCapitalUsed)
-      ) {
+        isRankedAlertSpacingBlocked(paceCtx.lastAlertAtMs, paceNow, paceCtx.dailyCapitalUsed);
+      if (lastScanPaceBlocked) {
         const since = paceCtx.lastAlertAtMs != null ? paceNow - paceCtx.lastAlertAtMs : 0;
         console.warn(
           `SCAN_PACE_WAIT ms_since_last=${since} need=${minMsBetweenRankedAlerts(paceCtx.dailyCapitalUsed)} capital=$${paceCtx.dailyCapitalUsed.toFixed(0)} target=$${MIN_CAPITAL_TARGET_USD}`,
@@ -10155,18 +10160,42 @@ async function buildEmitTradeWithExecution(
   });
 
   // Debug endpoint to check scanner state
-  app.get("/api/debug/scanner", (req, res) => {
+  app.get("/api/debug/scanner", async (_req, res) => {
     try {
       const now = new Date();
       const etNow = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
       const minutesSinceOpen = getMarketMinutesSinceOpen();
       const isMarketOpenNow = isMarketOpen();
+      const etDate = todayET();
       
       const orbLocked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
       const activeForScanning = SYMBOLS.filter((s) => getOrbBoundsForScanner(s) != null).length;
       const pricedSymbols = Object.keys(livePrices).length;
       const connectedSchwab =
         schwabTokensByUserId.size + schwabPaperTokensByUserId.size;
+
+      let emitPipeline: Record<string, unknown> = {};
+      try {
+        const [paceCtx, openBook] = await Promise.all([
+          getRankThrottleContext(db, etDate, Date.now()),
+          storage.getOpenBacktestPositions(),
+        ]);
+        emitPipeline = {
+          lastScanQualifiedCount,
+          lastScanQualifiedSyms,
+          lastScanPaceBlocked,
+          marketRegime: getMarketRegime(),
+          alertsSentToday: paceCtx.sentToday,
+          dailyCapitalUsedUsd: Math.round(paceCtx.dailyCapitalUsed),
+          dailyCapitalLimitUsd: getDailyCapitalLimitUsd(),
+          dailyAlertCapBlocked: paceCtx.dailyBlocked,
+          openPositions: openBook.length,
+          msSinceLastAlert:
+            paceCtx.lastAlertAtMs != null ? Date.now() - paceCtx.lastAlertAtMs : null,
+        };
+      } catch (e) {
+        emitPipeline = { error: String(e) };
+      }
       
       const scannerState = {
         timestamp: now.toISOString(),
@@ -10174,6 +10203,7 @@ async function buildEmitTradeWithExecution(
         minutesSinceMarketOpen: minutesSinceOpen,
         isMarketOpen: isMarketOpenNow,
         connectedSchwabUsers: connectedSchwab,
+        deployCommit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
         symbols: {
           total: SYMBOLS.length,
           withPrices: pricedSymbols,
@@ -10186,6 +10216,7 @@ async function buildEmitTradeWithExecution(
           canScan: activeForScanning > 0,
         },
         last_scan_cycle_at: lastScannerCycleAt,
+        emitPipeline,
       };
       
       console.log("SCANNER DEBUG:", JSON.stringify(scannerState, null, 2));
