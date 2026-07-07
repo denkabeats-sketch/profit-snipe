@@ -40,21 +40,21 @@ export function contractPassesBlockFilter(input: {
   bookDepth?: number | null;
   /** Set when OPTIONS_BOOK was sampled for this contract (0 depth = thin book, not "unknown"). */
   bookDepthSampled?: boolean;
-  /** Tape fallback when book was not sampled — avoids choking emits if book stream skips. */
+  /** Tape fallback when book stack is thin — book depth is never merged into volume for V/OI. */
   volume?: number | null;
 }): boolean {
   const depth = resolveBookDepth(input.bookDepth);
-  if (input.bookDepthSampled) {
-    return depth >= COND_BLOCK_MIN;
-  }
-  return Number(input.volume ?? 0) >= COND_BLOCK_MIN;
+  const vol = Number(input.volume ?? 0);
+  if (input.bookDepthSampled && depth >= COND_BLOCK_MIN) return true;
+  return vol >= COND_BLOCK_MIN;
 }
 
 /** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
-/** Emit flow band: $150k floor + $150k cap (blocks thin prints and oversized mega-flow). */
+/** $$$ badge floor — not a hard emit band (see contractInEmitSweetSpot / emit gate). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
+/** Hard cap: backtest "$150k max only" — reject oversized mega-flow losers above this. */
 export const LIVE_EMIT_NOTIONAL_MAX = 150_000;
 /** @deprecated Use LIVE_EMIT_NOTIONAL_MAX — kept for scripts referencing sweet-spot name. */
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = LIVE_EMIT_NOTIONAL_MAX;
@@ -261,9 +261,6 @@ export function passesLiveQualityEmitGate(input: {
   if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
     return { ok: false, reason: "insufficient_filters" };
   }
-  if (notional < LIVE_EMIT_NOTIONAL_MIN) {
-    return { ok: false, reason: "thin_notional" };
-  }
   if (notional > LIVE_EMIT_NOTIONAL_MAX) {
     return { ok: false, reason: "notional_above_sweet" };
   }
@@ -310,7 +307,8 @@ export function passesLiveFlowQualityGate(input: {
 
 export function contractInEmitSweetSpot(input: { volume: number; premium: number }): boolean {
   const n = contractNotionalUsd(input);
-  return n >= LIVE_EMIT_NOTIONAL_MIN && n <= LIVE_EMIT_NOTIONAL_MAX;
+  // Cap only — min size is enforced via the $$$ filter in the 4/5 bar, not a knife-edge band.
+  return n <= LIVE_EMIT_NOTIONAL_MAX;
 }
 
 /** Prefer contracts that clear the $$$ filter when the chain has any. */
