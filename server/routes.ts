@@ -3018,7 +3018,7 @@ function extractQuoteTimeMsFromSchwabQuoteNode(node: any): number | null {
  */
 const OPTION_QUOTE_MAX_AGE_MS = Math.max(
   30_000,
-  parseInt(process.env.OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 60_000,
+  parseInt(process.env.OPTION_QUOTE_MAX_AGE_MS ?? "", 10) || 600_000,
 );
 
 /**
@@ -8075,15 +8075,13 @@ async function buildEmitTradeWithExecution(
         if (!fromLive) {
           continue;
         }
-        // Hard block stale broker quotes from driving live close logic.
-        // Aged data can produce phantom PnL and false closes.
-        if (!quoteFresh) {
-          if (POSITION_UPDATE_TRACE) {
-            console.warn(
-              `POSITION_QUOTE_AGED id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} (skip close/update on stale quote)`,
-            );
-          }
-          continue;
+        // LIVE TRADING SYSTEM: risk management must act on the live mark in real time. We never
+        // suppress exits based on quote age — a hard stop (−50%) and the trailing stop MUST always
+        // fire on the freshest real Schwab mark. quoteFresh is retained for diagnostics only.
+        if (POSITION_UPDATE_TRACE && !quoteFresh) {
+          console.warn(
+            `POSITION_QUOTE_AGED id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} (still enforcing stops on live mark)`,
+          );
         }
         if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
@@ -8251,7 +8249,7 @@ async function buildEmitTradeWithExecution(
         p.symbol
       ) {
         try {
-          const { currentPremium, pnlPct, fromLive, quoteFresh } = await repriceOptionPositionAsync(
+          const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync(
             {
               id: Number(p.id),
               alertId: p.alertId,
@@ -8267,7 +8265,7 @@ async function buildEmitTradeWithExecution(
             },
             quoteBatch,
           );
-          if (fromLive && quoteFresh) {
+          if (fromLive) {
             return {
               ...p,
               currentPrice: currentPremium.toFixed(2),
