@@ -49,7 +49,6 @@ export type AlertFilterFlags = {
   scanGamma: number;
   /** OPTIONS_BOOK max bid/ask stack at emit (contracts). */
   scanBookDepth: number;
-  bookDepthSampled: boolean;
 };
 
 export function hasEmitFilterSnapshot(t: Row): boolean {
@@ -70,7 +69,6 @@ export function emitScanMetrics(t: Row): {
   notionalUsd: number;
   gamma: number;
   bookDepth: number;
-  bookDepthSampled: boolean;
 } {
   const volume = pickNum(t, "scanVolume", "scan_volume") || pickNum(t, "volume") || 0;
   const openInterest =
@@ -81,12 +79,8 @@ export function emitScanMetrics(t: Row): {
     ? storedNotional
     : volume * legPremium * 100;
   const gamma = pickNum(t, "scanGamma", "scan_gamma") || pickNum(t, "gamma") || 0;
-  const rawBookDepth = pickNum(t, "scanBookDepth", "scan_book_depth");
-  const bookDepthSampled =
-    pickBool(t, "scanBookDepthSampled", "scan_book_depth_sampled") === true ||
-    (t.scanBookDepth != null || t.scan_book_depth != null);
-  const bookDepth = bookDepthSampled && Number.isFinite(rawBookDepth) ? rawBookDepth : 0;
-  return { volume, openInterest, legPremium, notionalUsd, gamma, bookDepth, bookDepthSampled };
+  const bookDepth = resolveBookDepth(pickNum(t, "scanBookDepth", "scan_book_depth"));
+  return { volume, openInterest, legPremium, notionalUsd, gamma, bookDepth };
 }
 
 export function alertFilterFlags(t: Row): AlertFilterFlags {
@@ -116,7 +110,6 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
       scanNotionalUsd: scan.notionalUsd,
       scanGamma: scan.gamma,
       scanBookDepth: scan.bookDepth,
-      bookDepthSampled: scan.bookDepthSampled,
     };
   }
 
@@ -128,11 +121,7 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
   const gamma = scan.gamma >= COND_GAMMA_MIN;
   const volOi = contractPassesVolOiFilter({ volume: scan.volume, openInterest: scan.openInterest });
   const notional = scan.notionalUsd >= COND_NOTIONAL_MIN;
-  const block = contractPassesBlockFilter({
-    bookDepth: scan.bookDepth,
-    bookDepthSampled: scan.bookDepthSampled,
-    volume: scan.volume,
-  });
+  const block = contractPassesBlockFilter({ bookDepth: scan.bookDepth });
   const hitsStored = pickNum(t, "filterHits", "filter_hits");
   const computed = [orb, gamma, volOi, notional, block].filter(Boolean).length;
   return {
@@ -149,7 +138,6 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
     scanNotionalUsd: scan.notionalUsd,
     scanGamma: scan.gamma,
     scanBookDepth: scan.bookDepth,
-    bookDepthSampled: scan.bookDepthSampled,
   };
 }
 

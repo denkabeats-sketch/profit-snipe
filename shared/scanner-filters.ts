@@ -36,18 +36,8 @@ export function resolveBookDepth(bookDepth?: number | null): number {
 }
 
 /** True when Schwab order book shows institutional-sized resting liquidity at the strike. */
-export function contractPassesBlockFilter(input: {
-  bookDepth?: number | null;
-  /** Set when OPTIONS_BOOK was sampled for this contract (0 depth = thin book, not "unknown"). */
-  bookDepthSampled?: boolean;
-  /** Tape fallback when book was not sampled — avoids choking emits if book stream skips. */
-  volume?: number | null;
-}): boolean {
-  const depth = resolveBookDepth(input.bookDepth);
-  if (input.bookDepthSampled) {
-    return depth >= COND_BLOCK_MIN;
-  }
-  return Number(input.volume ?? 0) >= COND_BLOCK_MIN;
+export function contractPassesBlockFilter(input: { bookDepth?: number | null }): boolean {
+  return resolveBookDepth(input.bookDepth) >= COND_BLOCK_MIN;
 }
 
 /** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
@@ -410,9 +400,8 @@ export type AlertFilterSnapshot = {
   scanOpenInterest: number;
   scanGamma: number;
   scanNotionalUsd: number;
-  /** Max bid/ask stack from OPTIONS_BOOK at emit; null when book was not sampled. */
-  scanBookDepth: number | null;
-  scanBookDepthSampled: boolean;
+  /** Max bid/ask stack from OPTIONS_BOOK at emit (contracts). */
+  scanBookDepth: number;
   filterOrb: boolean;
   filterGamma: boolean;
   filterVolOi: boolean;
@@ -428,7 +417,6 @@ export function buildAlertFilterSnapshot(input: {
   openInterest: number;
   premium: number;
   bookDepth?: number | null;
-  bookDepthSampled?: boolean;
 }): AlertFilterSnapshot {
   const v = input.volume ?? 0;
   const oi = input.openInterest ?? 0;
@@ -440,11 +428,7 @@ export function buildAlertFilterSnapshot(input: {
   const filterGamma = gamma >= COND_GAMMA_MIN;
   const filterVolOi = contractPassesVolOiFilter({ volume: v, openInterest: oi });
   const filterNotional = notional >= COND_NOTIONAL_MIN;
-  const filterBlock = contractPassesBlockFilter({
-    bookDepth,
-    bookDepthSampled: input.bookDepthSampled,
-    volume: v,
-  });
+  const filterBlock = contractPassesBlockFilter({ bookDepth });
   const filterHits = [filterOrb, filterGamma, filterVolOi, filterNotional, filterBlock].filter(Boolean).length;
   return {
     scanLegPremium: prem,
@@ -452,8 +436,7 @@ export function buildAlertFilterSnapshot(input: {
     scanOpenInterest: oi,
     scanGamma: gamma,
     scanNotionalUsd: notional,
-    scanBookDepth: input.bookDepthSampled ? bookDepth : null,
-    scanBookDepthSampled: Boolean(input.bookDepthSampled),
+    scanBookDepth: bookDepth,
     filterOrb,
     filterGamma,
     filterVolOi,
@@ -472,7 +455,6 @@ export function alertSnapshotToDbColumns(snapshot: AlertFilterSnapshot) {
     scanGamma: snapshot.scanGamma.toFixed(4),
     scanNotionalUsd: snapshot.scanNotionalUsd.toFixed(2),
     scanBookDepth: snapshot.scanBookDepth,
-    scanBookDepthSampled: snapshot.scanBookDepthSampled,
     filterOrb: snapshot.filterOrb,
     filterGamma: snapshot.filterGamma,
     filterVolOi: snapshot.filterVolOi,
@@ -490,7 +472,6 @@ export function alertFilterHitCount(input: {
   openInterest: number;
   premium: number;
   bookDepth?: number | null;
-  bookDepthSampled?: boolean;
 }): number {
   return buildAlertFilterSnapshot(input).filterHits;
 }

@@ -858,13 +858,9 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 key: "BLK",
                 label: "Block Trade",
                 pass: flags.block,
-                detail: flags.block
-                  ? scan.bookDepthSampled
-                    ? `${bookDepth.toLocaleString()} book depth (tape ${volume.toLocaleString()} · ≥ ${COND_BLOCK_MIN})`
-                    : `${volume.toLocaleString()} tape vol (book n/a · ≥ ${COND_BLOCK_MIN})`
-                  : scan.bookDepthSampled
-                    ? `${bookDepth.toLocaleString()} book depth — need ≥ ${COND_BLOCK_MIN} stacked`
-                    : `${volume.toLocaleString()} tape vol — need ≥ ${COND_BLOCK_MIN} (book not sampled)`,
+                detail: bookDepth > 0
+                  ? `${bookDepth.toLocaleString()} book depth (tape ${volume.toLocaleString()} · need ≥ ${COND_BLOCK_MIN})`
+                  : `No OPTIONS_BOOK depth — need ≥ ${COND_BLOCK_MIN} stacked contracts`,
                 color: "purple",
               },
             ] as const;
