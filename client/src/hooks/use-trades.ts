@@ -5,30 +5,28 @@ import { apiRequest } from "@/lib/queryClient";
 
 // Live feed must converge quickly after an emit; server no longer caches GET /api/trades.
 const POLLING_INTERVAL = 5_000;
+
 type AnyRow = Record<string, any>;
 
 function normalizeTradeRow(row: AnyRow): AnyRow {
-  return {
+  const normalized = {
     ...row,
     symbol: row.symbol ?? row.ticker ?? "",
     optionType: row.optionType ?? row.option_type ?? "",
     rankScore: row.rankScore ?? row.rank_score ?? row.rank ?? null,
-    rankLabel: row.rankLabel ?? row.rank_label ?? null,
-    filterHits: row.filterHits ?? row.filter_hits ?? null,
-    scanNotionalUsd: row.scanNotionalUsd ?? row.scan_notional_usd ?? null,
-    scanLegPremium: row.scanLegPremium ?? row.scan_leg_premium ?? null,
-    strategy: row.strategy ?? "SINGLE",
-    spreadNetDebit: row.spreadNetDebit ?? row.spread_net_debit ?? null,
-    contracts: row.contracts ?? 1,
-    shortStrikePrice: row.shortStrikePrice ?? row.short_strike_price ?? null,
+      rankLabel: row.rankLabel ?? row.rank_label ?? null,
+      strategy: row.strategy ?? "SINGLE",
+      spreadNetDebit: row.spreadNetDebit ?? row.spread_net_debit ?? null,
+      contracts: row.contracts ?? 1,
+      shortStrikePrice: row.shortStrikePrice ?? row.short_strike_price ?? null,
     openInterest: row.openInterest ?? row.open_interest ?? row.oi ?? 0,
     impliedVolatility: row.impliedVolatility ?? row.implied_volatility ?? row.iv ?? 0,
     timestamp: row.timestamp ?? row.created_at ?? row.createdAt ?? new Date().toISOString(),
   };
+  return normalized;
 }
 
-export function useTrades(isPaused: boolean = false, pollMs?: number) {
-  const intervalMs = pollMs ?? POLLING_INTERVAL;
+export function useTrades(isPaused: boolean = false) {
   const lastLoggedFeedSigRef = useRef<string | null>(null);
   return useQuery({
     queryKey: [api.trades.list.path],
@@ -49,7 +47,7 @@ export function useTrades(isPaused: boolean = false, pollMs?: number) {
       }
       return normalized as OptionTradesListResponse;
     },
-    refetchInterval: isPaused ? false : intervalMs,
+    refetchInterval: isPaused ? false : POLLING_INTERVAL,
     staleTime: 1_000,
     refetchIntervalInBackground: false,
     refetchOnMount: true,

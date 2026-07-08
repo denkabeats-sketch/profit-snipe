@@ -73,7 +73,7 @@ export function Dashboard() {
     staleTime: marketStatus?.open === true ? 4_000 : 120_000,
   });
 
-  const { data: trades = [], isLoading, isError, error } = useTrades(isPaused, isOpen ? 1_000 : 15_000);
+  const { data: trades = [], isLoading, isError, error } = useTrades(isPaused);
   const { watchlist, removeFromWatchlist } = useWatchlist();
   useEffect(() => {
     if (tickRef.current) clearInterval(tickRef.current);
