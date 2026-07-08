@@ -9,6 +9,8 @@ import {
   COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_ABS_VOL,
   contractPassesVolOiFilter,
+  contractPassesBlockFilter,
+  resolveBookDepth,
 } from "@shared/scanner-filters";
 
 type Row = Record<string, unknown>;
@@ -126,7 +128,11 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
   const gamma = scan.gamma >= COND_GAMMA_MIN;
   const volOi = contractPassesVolOiFilter({ volume: scan.volume, openInterest: scan.openInterest });
   const notional = scan.notionalUsd >= COND_NOTIONAL_MIN;
-  const block = scan.volume >= COND_BLOCK_MIN;
+  const block = contractPassesBlockFilter({
+    bookDepth: scan.bookDepth,
+    bookDepthSampled: scan.bookDepthSampled,
+    volume: scan.volume,
+  });
   const hitsStored = pickNum(t, "filterHits", "filter_hits");
   const computed = [orb, gamma, volOi, notional, block].filter(Boolean).length;
   return {

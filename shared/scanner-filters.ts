@@ -27,19 +27,42 @@ export const LIVE_HIGH_RANK_NOTIONAL_MIN = 380_000;
 /** CALL ORB extension gate only applies when flow is large enough to behave like a mega-print. */
 export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
+/** BLK badge: min OPTIONS_BOOK stack (max bid/ask depth). Not chain tape volume (see V/OI). */
 export const COND_BLOCK_MIN = 175;
+
+export function resolveBookDepth(bookDepth?: number | null): number {
+  const n = Number(bookDepth ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** True when Schwab order book shows institutional-sized resting liquidity at the strike. */
+export function contractPassesBlockFilter(input: {
+  bookDepth?: number | null;
+  /** Set when OPTIONS_BOOK was sampled for this contract (0 depth = thin book, not "unknown"). */
+  bookDepthSampled?: boolean;
+  /** Tape fallback when book stack is thin — book depth is never merged into volume for V/OI. */
+  volume?: number | null;
+}): boolean {
+  const depth = resolveBookDepth(input.bookDepth);
+  const vol = Number(input.volume ?? 0);
+  if (input.bookDepthSampled && depth >= COND_BLOCK_MIN) return true;
+  return vol >= COND_BLOCK_MIN;
+}
 
 /** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
-/** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
+/** $$$ badge floor — not a hard emit band (see contractInEmitSweetSpot / emit gate). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
-export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
+/** Hard cap: backtest "$150k max only" — reject oversized mega-flow losers above this. */
+export const LIVE_EMIT_NOTIONAL_MAX = 150_000;
+/** @deprecated Use LIVE_EMIT_NOTIONAL_MAX — kept for scripts referencing sweet-spot name. */
+export const LIVE_EMIT_NOTIONAL_SWEET_MAX = LIVE_EMIT_NOTIONAL_MAX;
 
 /** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
 export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
-/** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
-export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
+/** Block blow-off extensions >0.75% ORB — losers avg higher ORB ext in recent closed book. */
+export const LIVE_MAX_ORB_EXTENSION_PCT = 0.75;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
@@ -238,8 +261,8 @@ export function passesLiveQualityEmitGate(input: {
   if (hits < LIVE_EMIT_MIN_FILTER_HITS) {
     return { ok: false, reason: "insufficient_filters" };
   }
-  if (notional < LIVE_EMIT_NOTIONAL_MIN) {
-    return { ok: false, reason: "thin_notional" };
+  if (notional > LIVE_EMIT_NOTIONAL_MAX) {
+    return { ok: false, reason: "notional_above_sweet" };
   }
   if (prem < premFloor) {
     return { ok: false, reason: "premium_too_low" };
@@ -284,8 +307,8 @@ export function passesLiveFlowQualityGate(input: {
 
 export function contractInEmitSweetSpot(input: { volume: number; premium: number }): boolean {
   const n = contractNotionalUsd(input);
-  // Min notional only — mega-block hedges blocked by passesLiveAntiHedgeGate above $450k.
-  return n >= LIVE_EMIT_NOTIONAL_MIN;
+  // Cap only — min size is enforced via the $$$ filter in the 4/5 bar, not a knife-edge band.
+  return n <= LIVE_EMIT_NOTIONAL_MAX;
 }
 
 /** Prefer contracts that clear the $$$ filter when the chain has any. */
@@ -385,6 +408,9 @@ export type AlertFilterSnapshot = {
   scanOpenInterest: number;
   scanGamma: number;
   scanNotionalUsd: number;
+  /** Max bid/ask stack from OPTIONS_BOOK at emit; null when book was not sampled. */
+  scanBookDepth: number | null;
+  scanBookDepthSampled: boolean;
   filterOrb: boolean;
   filterGamma: boolean;
   filterVolOi: boolean;
@@ -399,17 +425,24 @@ export function buildAlertFilterSnapshot(input: {
   volume: number;
   openInterest: number;
   premium: number;
+  bookDepth?: number | null;
+  bookDepthSampled?: boolean;
 }): AlertFilterSnapshot {
   const v = input.volume ?? 0;
   const oi = input.openInterest ?? 0;
   const prem = input.premium ?? 0;
   const gamma = input.gamma ?? 0;
+  const bookDepth = resolveBookDepth(input.bookDepth);
   const notional = v * prem * 100;
   const filterOrb = input.orbBreakout;
   const filterGamma = gamma >= COND_GAMMA_MIN;
   const filterVolOi = contractPassesVolOiFilter({ volume: v, openInterest: oi });
   const filterNotional = notional >= COND_NOTIONAL_MIN;
-  const filterBlock = v >= COND_BLOCK_MIN;
+  const filterBlock = contractPassesBlockFilter({
+    bookDepth,
+    bookDepthSampled: input.bookDepthSampled,
+    volume: v,
+  });
   const filterHits = [filterOrb, filterGamma, filterVolOi, filterNotional, filterBlock].filter(Boolean).length;
   return {
     scanLegPremium: prem,
@@ -417,6 +450,8 @@ export function buildAlertFilterSnapshot(input: {
     scanOpenInterest: oi,
     scanGamma: gamma,
     scanNotionalUsd: notional,
+    scanBookDepth: input.bookDepthSampled ? bookDepth : null,
+    scanBookDepthSampled: Boolean(input.bookDepthSampled),
     filterOrb,
     filterGamma,
     filterVolOi,
@@ -434,6 +469,8 @@ export function alertSnapshotToDbColumns(snapshot: AlertFilterSnapshot) {
     scanOpenInterest: snapshot.scanOpenInterest,
     scanGamma: snapshot.scanGamma.toFixed(4),
     scanNotionalUsd: snapshot.scanNotionalUsd.toFixed(2),
+    scanBookDepth: snapshot.scanBookDepth,
+    scanBookDepthSampled: snapshot.scanBookDepthSampled,
     filterOrb: snapshot.filterOrb,
     filterGamma: snapshot.filterGamma,
     filterVolOi: snapshot.filterVolOi,
@@ -450,6 +487,8 @@ export function alertFilterHitCount(input: {
   volume: number;
   openInterest: number;
   premium: number;
+  bookDepth?: number | null;
+  bookDepthSampled?: boolean;
 }): number {
   return buildAlertFilterSnapshot(input).filterHits;
 }

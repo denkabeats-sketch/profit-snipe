@@ -47,6 +47,7 @@ import {
   COND_BLOCK_MIN,
   conditionsMet,
   contractPassesVolOiFilter,
+  contractPassesBlockFilter,
   alertFilterHitCount,
   buildAlertFilterSnapshot,
   alertSnapshotToDbColumns,
@@ -2479,6 +2480,10 @@ interface OptionChainContract {
   gamma: number;
   premium: number;
   impliedVolatility: number;
+  /** Max bid/ask stack from OPTIONS_BOOK (contracts); separate from chain tape volume. */
+  bookDepth?: number;
+  /** True when OPTIONS_BOOK was sampled for this contract at scan time. */
+  bookDepthSampled?: boolean;
 }
 
 const SCHWAB_OPTIONS_DEBUG = false;
@@ -2612,6 +2617,9 @@ async function enrichContractsWithOptionsBook(contracts: OptionChainContract[]):
     .slice(0, 16);
   if (candidates.length === 0) return;
   try {
+    for (const c of candidates) {
+      c.bookDepthSampled = true;
+    }
     const bookMap = await snapshotSchwabOptionsBooks(
       token,
       candidates.map((c) => c.ticker),
@@ -2621,7 +2629,7 @@ async function enrichContractsWithOptionsBook(contracts: OptionChainContract[]):
       const d = bookMap.get(norm(c.ticker));
       if (!d) continue;
       const depth = Math.max(d.maxBidContracts ?? 0, d.maxAskContracts ?? 0);
-      if (depth > (c.volume ?? 0)) c.volume = depth;
+      c.bookDepth = depth;
       if (d.bestAskPrice != null && d.bestAskPrice > 0) {
         const ask = d.bestAskPrice;
         if (ask <= (c.premium ?? 0) * 1.08 || (c.premium ?? 0) <= 0) c.premium = ask;
@@ -4500,6 +4508,14 @@ function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
   return "NEUTRAL";
 }
 
+function blockFilterInput(c: OptionChainContract) {
+  return {
+    bookDepth: c.bookDepth,
+    bookDepthSampled: c.bookDepthSampled,
+    volume: c.volume,
+  };
+}
+
 function scannerFilterHits(c: OptionChainContract): number {
   return alertFilterHitCount({
     orbBreakout: true,
@@ -4507,6 +4523,8 @@ function scannerFilterHits(c: OptionChainContract): number {
     volume: c.volume ?? 0,
     openInterest: c.openInterest ?? 0,
     premium: c.premium ?? 0,
+    bookDepth: c.bookDepth,
+    bookDepthSampled: c.bookDepthSampled,
   });
 }
 
@@ -4515,7 +4533,7 @@ function failedScannerConditions(c: OptionChainContract): string[] {
   if (!(c.gamma >= COND_GAMMA_MIN)) out.push("highGamma");
   if (!contractPassesVolOiFilter(c)) out.push("highVolOI");
   if (!((c.volume * c.premium * 100) >= COND_NOTIONAL_MIN)) out.push("highNotional");
-  if (!(c.volume >= COND_BLOCK_MIN)) out.push("blockTrade");
+  if (!contractPassesBlockFilter(blockFilterInput(c))) out.push("blockTrade");
   return out;
 }
 
@@ -4916,7 +4934,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         highGamma:  c.gamma >= COND_GAMMA_MIN,
         highVolOI:  contractPassesVolOiFilter(c),
         highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
-        blockTrade: c.volume >= COND_BLOCK_MIN,
+        blockTrade: contractPassesBlockFilter(blockFilterInput(c)),
       };
       return conditionsMet(score);
     });
@@ -4933,7 +4951,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           if (g < COND_GAMMA_MIN) failGamma++;
           if (!contractPassesVolOiFilter(c)) failVolOI++;
           if (notional < COND_NOTIONAL_MIN) failNotional++;
-          if (v < COND_BLOCK_MIN) failBlock++;
+          if (!contractPassesBlockFilter(blockFilterInput(c))) failBlock++;
         }
         console.log(
           `⚠️ FLOW REJECT ${symbol} ${optionType} — ${contracts.length} contracts, 0 passed filters`,
@@ -4948,7 +4966,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
             volOIMinAbsVol: COND_VOL_OI_MIN_ABS_VOL,
             volOIMinAbsOI: COND_VOL_OI_MIN_ABS_OI,
             notionalMin: COND_NOTIONAL_MIN,
-            blockMin: COND_BLOCK_MIN,
+            blockBookDepthMin: COND_BLOCK_MIN,
             failGamma,
             failVolOI,
             failNotional,
@@ -4970,6 +4988,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         volume: c.volume,
         openInterest: c.openInterest,
         premium: c.premium,
+        bookDepth: c.bookDepth,
+        bookDepthSampled: c.bookDepthSampled,
       }),
     }));
     const eligibleHits = withHits.filter(
@@ -4994,6 +5014,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           volume: c.volume,
           openInterest: c.openInterest,
           premium: c.premium,
+          bookDepth: c.bookDepth,
+          bookDepthSampled: c.bookDepthSampled,
         }),
     );
     if (!selectedBest) {
@@ -5007,6 +5029,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       volume: selectedBest.volume,
       openInterest: selectedBest.openInterest,
       premium: selectedBest.premium,
+      bookDepth: selectedBest.bookDepth,
+      bookDepthSampled: selectedBest.bookDepthSampled,
     });
     const finalHits = emitSnapshot.filterHits;
 
@@ -5337,6 +5361,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
       let contracts: OptionChainContract[] = [];
       try {
         contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
+        await enrichContractsWithOptionsBook(contracts);
         await sleep(200);
       } catch {
         continue;
@@ -5360,7 +5385,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           highGamma: c.gamma >= COND_GAMMA_MIN,
           highVolOI: contractPassesVolOiFilter(c),
           highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
-          blockTrade: c.volume >= COND_BLOCK_MIN,
+          blockTrade: contractPassesBlockFilter(blockFilterInput(c)),
         };
         return conditionsMet(score);
       });
@@ -5391,6 +5416,8 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           volume: best.volume,
           openInterest: best.openInterest,
           premium: best.premium,
+          bookDepth: best.bookDepth,
+          bookDepthSampled: best.bookDepthSampled,
         });
         const finalHits = emitSnapshot.filterHits;
       if (finalHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
@@ -5619,6 +5646,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_volume integer`).catch((e) => {
     console.warn("Could not ensure option_trades.scan_volume column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_book_depth integer`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_book_depth column:", String(e));
+  });
+  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_book_depth_sampled boolean`).catch((e) => {
+    console.warn("Could not ensure option_trades.scan_book_depth_sampled column:", String(e));
   });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_open_interest integer`).catch((e) => {
     console.warn("Could not ensure option_trades.scan_open_interest column:", String(e));
@@ -6806,6 +6839,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Prevent overlapping scanner runs (setInterval does not await async work).
   let scannerTickRunning = false;
   let backtestMonitorRunning = false;
+  /** When the 1s backtest monitor last finished — display reads DB marks if fresh (avoids duplicate Schwab fetches). */
+  let lastBacktestMonitorTickAt = 0;
   /** Process memory only: position id → short strike for internal spread marks (no DB column). */
   const liveDebitSpreadShortKByPositionId = new Map<number, number>();
   /** Natural net debit at entry (long ask − short bid) — P&L % denominator for debit spreads. */
@@ -7829,12 +7864,17 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
+      let naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
       if (naturalNet == null || !(naturalNet > 0)) {
-        console.warn(
-          `SPREAD_NATURAL_NET_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} longAsk=${longLeg?.ask ?? "-"} shortBid=${shortLeg?.bid ?? "-"}`,
-        );
-        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        const midNet = debitSpreadMidNet(longLeg, shortLeg);
+        if (midNet != null && midNet > 0) {
+          naturalNet = midNet;
+        } else {
+          console.warn(
+            `SPREAD_NATURAL_NET_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} longAsk=${longLeg?.ask ?? "-"} shortBid=${shortLeg?.bid ?? "-"}`,
+          );
+          return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        }
       }
 
       const spreadQuotesFresh =
@@ -7882,8 +7922,18 @@ async function buildEmitTradeWithExecution(
     // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
     const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
-    // Long single-leg: natural exit = bid (what you'd receive to close).
-    const livePrice = qSingle?.bid != null && qSingle.bid > 0 ? qSingle.bid : null;
+    // Long single-leg: natural exit = bid (what you'd receive to close); mid/mark fallback keeps UI moving.
+    const livePrice =
+      qSingle?.bid != null && qSingle.bid > 0
+        ? qSingle.bid
+        : qSingle?.mark != null && qSingle.mark > 0
+          ? qSingle.mark
+          : qSingle?.bid != null &&
+              qSingle?.ask != null &&
+              qSingle.bid > 0 &&
+              qSingle.ask > 0
+            ? (qSingle.bid + qSingle.ask) / 2
+            : null;
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
@@ -8011,7 +8061,7 @@ async function buildEmitTradeWithExecution(
     if (backtestMonitorRunning) return;
     backtestMonitorRunning = true;
     try {
-      await updateRealPriceState();
+      // Scanner tick already calls updateRealPriceState every 5s — skip here so this loop stays ~1s.
       let open = await storage.getOpenBacktestPositions();
       if (open.length === 0) {
         // No open positions — drop any leftover peak entries from prior closes.
@@ -8073,6 +8123,7 @@ async function buildEmitTradeWithExecution(
           quoteBatch,
         );
         if (!fromLive) {
+          // Keep last stored mark — do not zero P&L when a quote blips missing.
           continue;
         }
         // LIVE TRADING SYSTEM: risk management must act on the live mark in real time. We never
@@ -8207,6 +8258,7 @@ async function buildEmitTradeWithExecution(
       console.error("Backtest monitor error:", err);
     } finally {
       backtestMonitorRunning = false;
+      lastBacktestMonitorTickAt = Date.now();
     }
     // 1s reprice cadence for real-time PnL. The backtestMonitorRunning guard skips overlapping
     // ticks if a cycle runs long, so this never stacks Schwab option-quote fetches. This monitor is
@@ -8221,6 +8273,13 @@ async function buildEmitTradeWithExecution(
     const filtered = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
     const allowLive = isMarketOpen();
     tracePnlDisplaySession(allowLive);
+
+    // Monitor writes fresh marks every 1s — serve DB on read to avoid doubling Schwab calls (rate-limit freeze).
+    if (allowLive && Date.now() - lastBacktestMonitorTickAt < 2_500) {
+      return filtered.map((p) =>
+        String(p.status) === "CLOSED" ? normalizeClosedPositionDisplayPnl(p) : p,
+      );
+    }
 
     const openLive = filtered.filter(
       (p) =>
