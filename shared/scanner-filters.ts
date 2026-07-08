@@ -32,9 +32,9 @@ export const COND_BLOCK_MIN = 175;
 /** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
-/** Emit flow band: $150k floor ( $$$ badge ) through $300k cap — blocks thin prints and oversized mega-flow. */
+/** Emit flow band: $150k floor ( $$$ badge ) through $375k cap — blocks thin prints and oversized mega-flow. */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
-export const LIVE_EMIT_NOTIONAL_MAX = 300_000;
+export const LIVE_EMIT_NOTIONAL_MAX = 375_000;
 /** @deprecated Use LIVE_EMIT_NOTIONAL_MAX — kept for scripts referencing sweet-spot name. */
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = LIVE_EMIT_NOTIONAL_MAX;
 
