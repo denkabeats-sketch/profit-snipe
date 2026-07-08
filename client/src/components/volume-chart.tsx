@@ -811,7 +811,6 @@ export function VolumeChart({ trades }: VolumeChartProps) {
             const oi = scan.openInterest;
             const notional = scan.notionalUsd;
             const gamma = scan.gamma;
-            const bookDepth = scan.bookDepth;
 
             const conditions = [
               {
@@ -858,9 +857,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 key: "BLK",
                 label: "Block Trade",
                 pass: flags.block,
-                detail: bookDepth > 0
-                  ? `${bookDepth.toLocaleString()} book depth (tape ${volume.toLocaleString()} · need ≥ ${COND_BLOCK_MIN})`
-                  : `No OPTIONS_BOOK depth — need ≥ ${COND_BLOCK_MIN} stacked contracts`,
+                detail: `${volume.toLocaleString()} contracts (≥ ${COND_BLOCK_MIN})`,
                 color: "purple",
               },
             ] as const;

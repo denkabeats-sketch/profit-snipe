@@ -9,8 +9,6 @@ import {
   COND_VOL_OI_MIN_ABS_OI,
   COND_VOL_OI_MIN_ABS_VOL,
   contractPassesVolOiFilter,
-  contractPassesBlockFilter,
-  resolveBookDepth,
 } from "@shared/scanner-filters";
 
 type Row = Record<string, unknown>;
@@ -47,8 +45,6 @@ export type AlertFilterFlags = {
   scanLegPremium: number;
   scanNotionalUsd: number;
   scanGamma: number;
-  /** OPTIONS_BOOK max bid/ask stack at emit (contracts). */
-  scanBookDepth: number;
 };
 
 export function hasEmitFilterSnapshot(t: Row): boolean {
@@ -68,7 +64,6 @@ export function emitScanMetrics(t: Row): {
   legPremium: number;
   notionalUsd: number;
   gamma: number;
-  bookDepth: number;
 } {
   const volume = pickNum(t, "scanVolume", "scan_volume") || pickNum(t, "volume") || 0;
   const openInterest =
@@ -79,8 +74,7 @@ export function emitScanMetrics(t: Row): {
     ? storedNotional
     : volume * legPremium * 100;
   const gamma = pickNum(t, "scanGamma", "scan_gamma") || pickNum(t, "gamma") || 0;
-  const bookDepth = resolveBookDepth(pickNum(t, "scanBookDepth", "scan_book_depth"));
-  return { volume, openInterest, legPremium, notionalUsd, gamma, bookDepth };
+  return { volume, openInterest, legPremium, notionalUsd, gamma };
 }
 
 export function alertFilterFlags(t: Row): AlertFilterFlags {
@@ -109,7 +103,6 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
       scanLegPremium: scan.legPremium,
       scanNotionalUsd: scan.notionalUsd,
       scanGamma: scan.gamma,
-      scanBookDepth: scan.bookDepth,
     };
   }
 
@@ -121,7 +114,7 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
   const gamma = scan.gamma >= COND_GAMMA_MIN;
   const volOi = contractPassesVolOiFilter({ volume: scan.volume, openInterest: scan.openInterest });
   const notional = scan.notionalUsd >= COND_NOTIONAL_MIN;
-  const block = contractPassesBlockFilter({ bookDepth: scan.bookDepth });
+  const block = scan.volume >= COND_BLOCK_MIN;
   const hitsStored = pickNum(t, "filterHits", "filter_hits");
   const computed = [orb, gamma, volOi, notional, block].filter(Boolean).length;
   return {
@@ -137,8 +130,5 @@ export function alertFilterFlags(t: Row): AlertFilterFlags {
     scanLegPremium: scan.legPremium,
     scanNotionalUsd: scan.notionalUsd,
     scanGamma: scan.gamma,
-    scanBookDepth: scan.bookDepth,
   };
 }
-
-export { COND_BLOCK_MIN };

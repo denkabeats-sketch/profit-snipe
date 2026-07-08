@@ -47,7 +47,6 @@ import {
   COND_BLOCK_MIN,
   conditionsMet,
   contractPassesVolOiFilter,
-  contractPassesBlockFilter,
   alertFilterHitCount,
   buildAlertFilterSnapshot,
   alertSnapshotToDbColumns,
@@ -2480,8 +2479,6 @@ interface OptionChainContract {
   gamma: number;
   premium: number;
   impliedVolatility: number;
-  /** Max bid/ask stack from OPTIONS_BOOK (contracts); separate from chain tape volume. */
-  bookDepth?: number;
 }
 
 const SCHWAB_OPTIONS_DEBUG = false;
@@ -2624,7 +2621,7 @@ async function enrichContractsWithOptionsBook(contracts: OptionChainContract[]):
       const d = bookMap.get(norm(c.ticker));
       if (!d) continue;
       const depth = Math.max(d.maxBidContracts ?? 0, d.maxAskContracts ?? 0);
-      c.bookDepth = depth;
+      if (depth > (c.volume ?? 0)) c.volume = depth;
       if (d.bestAskPrice != null && d.bestAskPrice > 0) {
         const ask = d.bestAskPrice;
         if (ask <= (c.premium ?? 0) * 1.08 || (c.premium ?? 0) <= 0) c.premium = ask;
@@ -4510,7 +4507,6 @@ function scannerFilterHits(c: OptionChainContract): number {
     volume: c.volume ?? 0,
     openInterest: c.openInterest ?? 0,
     premium: c.premium ?? 0,
-    bookDepth: c.bookDepth,
   });
 }
 
@@ -4519,7 +4515,7 @@ function failedScannerConditions(c: OptionChainContract): string[] {
   if (!(c.gamma >= COND_GAMMA_MIN)) out.push("highGamma");
   if (!contractPassesVolOiFilter(c)) out.push("highVolOI");
   if (!((c.volume * c.premium * 100) >= COND_NOTIONAL_MIN)) out.push("highNotional");
-  if (!contractPassesBlockFilter({ bookDepth: c.bookDepth })) out.push("blockTrade");
+  if (!(c.volume >= COND_BLOCK_MIN)) out.push("blockTrade");
   return out;
 }
 
@@ -4920,7 +4916,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         highGamma:  c.gamma >= COND_GAMMA_MIN,
         highVolOI:  contractPassesVolOiFilter(c),
         highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
-        blockTrade: contractPassesBlockFilter({ bookDepth: c.bookDepth }),
+        blockTrade: c.volume >= COND_BLOCK_MIN,
       };
       return conditionsMet(score);
     });
@@ -4937,7 +4933,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           if (g < COND_GAMMA_MIN) failGamma++;
           if (!contractPassesVolOiFilter(c)) failVolOI++;
           if (notional < COND_NOTIONAL_MIN) failNotional++;
-          if (!contractPassesBlockFilter({ bookDepth: c.bookDepth })) failBlock++;
+          if (v < COND_BLOCK_MIN) failBlock++;
         }
         console.log(
           `⚠️ FLOW REJECT ${symbol} ${optionType} — ${contracts.length} contracts, 0 passed filters`,
@@ -4952,7 +4948,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
             volOIMinAbsVol: COND_VOL_OI_MIN_ABS_VOL,
             volOIMinAbsOI: COND_VOL_OI_MIN_ABS_OI,
             notionalMin: COND_NOTIONAL_MIN,
-            blockBookDepthMin: COND_BLOCK_MIN,
+            blockMin: COND_BLOCK_MIN,
             failGamma,
             failVolOI,
             failNotional,
@@ -4974,7 +4970,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
         volume: c.volume,
         openInterest: c.openInterest,
         premium: c.premium,
-        bookDepth: c.bookDepth,
       }),
     }));
     const eligibleHits = withHits.filter(
@@ -4999,7 +4994,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           volume: c.volume,
           openInterest: c.openInterest,
           premium: c.premium,
-          bookDepth: c.bookDepth,
         }),
     );
     if (!selectedBest) {
@@ -5013,7 +5007,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       volume: selectedBest.volume,
       openInterest: selectedBest.openInterest,
       premium: selectedBest.premium,
-      bookDepth: selectedBest.bookDepth,
     });
     const finalHits = emitSnapshot.filterHits;
 
@@ -5344,7 +5337,6 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
       let contracts: OptionChainContract[] = [];
       try {
         contracts = await fetchSchwabOptionChain(symbol, isCall ? "call" : "put", expGte, expLte);
-        await enrichContractsWithOptionsBook(contracts);
         await sleep(200);
       } catch {
         continue;
@@ -5368,7 +5360,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           highGamma: c.gamma >= COND_GAMMA_MIN,
           highVolOI: contractPassesVolOiFilter(c),
           highNotional: (c.volume * c.premium * 100) >= COND_NOTIONAL_MIN,
-          blockTrade: contractPassesBlockFilter({ bookDepth: c.bookDepth }),
+          blockTrade: c.volume >= COND_BLOCK_MIN,
         };
         return conditionsMet(score);
       });
@@ -5399,7 +5391,6 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
           volume: best.volume,
           openInterest: best.openInterest,
           premium: best.premium,
-          bookDepth: best.bookDepth,
         });
         const finalHits = emitSnapshot.filterHits;
       if (finalHits < LIVE_ALERT_FILTER_HITS_REQUIRED) {
@@ -5628,9 +5619,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_volume integer`).catch((e) => {
     console.warn("Could not ensure option_trades.scan_volume column:", String(e));
-  });
-  await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_book_depth integer`).catch((e) => {
-    console.warn("Could not ensure option_trades.scan_book_depth column:", String(e));
   });
   await db.execute(sql`ALTER TABLE option_trades ADD COLUMN IF NOT EXISTS scan_open_interest integer`).catch((e) => {
     console.warn("Could not ensure option_trades.scan_open_interest column:", String(e));

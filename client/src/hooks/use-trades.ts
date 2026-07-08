@@ -24,7 +24,6 @@ function normalizeTradeRow(row: AnyRow): AnyRow {
     scanOpenInterest: row.scanOpenInterest ?? row.scan_open_interest ?? null,
     scanLegPremium: row.scanLegPremium ?? row.scan_leg_premium ?? null,
     scanNotionalUsd: row.scanNotionalUsd ?? row.scan_notional_usd ?? null,
-    scanBookDepth: row.scanBookDepth ?? row.scan_book_depth ?? null,
     scanGamma: row.scanGamma ?? row.scan_gamma ?? null,
     strategy: row.strategy ?? "SINGLE",
     spreadNetDebit: row.spreadNetDebit ?? row.spread_net_debit ?? null,

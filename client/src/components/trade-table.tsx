@@ -51,7 +51,6 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
       scanOpenInterest: t.scanOpenInterest ?? t.scan_open_interest ?? null,
       scanLegPremium: t.scanLegPremium ?? t.scan_leg_premium ?? null,
       scanNotionalUsd: t.scanNotionalUsd ?? t.scan_notional_usd ?? null,
-      scanBookDepth: t.scanBookDepth ?? t.scan_book_depth ?? null,
       scanGamma: t.scanGamma ?? t.scan_gamma ?? null,
       openInterest: t.openInterest ?? t.open_interest ?? t.oi ?? 0,
       impliedVolatility: t.impliedVolatility ?? t.implied_volatility ?? t.iv ?? 0,
