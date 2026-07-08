@@ -8437,6 +8437,26 @@ async function buildEmitTradeWithExecution(
     }
   });
 
+  // Admin: void a single backtest position so it is excluded from reports (e.g. bad data / stale quote).
+  app.post("/api/backtest/void-position", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!req.isAuthenticated?.() || !isAdminEmail(email)) {
+      return res.status(403).json({ ok: false, message: "Admin only" });
+    }
+    try {
+      const id = Number((req.body as any)?.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        return res.status(400).json({ ok: false, message: "Valid numeric id required" });
+      }
+      const updated = await storage.updateBacktestPosition(id, {
+        exitReason: "VOID" as any,
+      });
+      return res.json({ ok: true, id: updated.id, symbol: updated.symbol, exitReason: updated.exitReason });
+    } catch (err) {
+      return res.status(500).json({ ok: false, message: "Failed to void backtest position", error: String(err) });
+    }
+  });
+
   // Historical backtest status — poll this after starting the job
   app.get("/api/backtest/historical/status", (_req, res) => {
     const j = backtestJob;
