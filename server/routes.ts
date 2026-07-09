@@ -121,7 +121,7 @@ const SYMBOLS = [
 
 /** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
- * Sideways emit suppression: on by default; set LIVE_SIDEWAYS_EMIT_GUARD=0 to disable.
+ * Sideways emit suppression: opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
@@ -914,6 +914,8 @@ const RUNTIME_STATE_TABLE = "app_runtime_state";
 const RUN_START_KEY = "backtest_run_started_at";
 /** YYYY-MM-DD (America/New_York) for which we already ran the destructive ET session reset — shared across dynos. */
 const SESSION_ET_RESET_KEY = "last_et_session_reset_ymd";
+/** Persisted ORB high/low per symbol for the ET session — survives deploy restarts. */
+const ORB_SNAPSHOT_KEY = "orb_snapshot_v1";
 const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
 const SCHWAB_PAPER_TOKEN_KEY_PREFIX = "schwab_paper_tokens_user_";
 async function recordPaperOrder(order: PaperOrder) {
@@ -4056,8 +4058,8 @@ async function evaluateSidewaysPreTradeFilter(params: {
   score: number;
 }): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
   const { trade, score } = params;
-  /** Strict sideways veto (ORB extension / 5m confirmations); opt-out via LIVE_SIDEWAYS_EMIT_GUARD=0. */
-  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD === "0") {
+  /** Strict sideways veto (ORB extension / 5m confirmations) opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1. */
+  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD !== "1") {
     return { blocked: false, marketCondition: "TRENDING" };
   }
 
@@ -4146,6 +4148,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
             console.error(`STARTUP_REHYDRATE_FAILURE ${String(e)}`);
           }
         }
+        await restoreOrbSnapshotFromDb(etDate);
         return;
       }
 
@@ -4179,6 +4182,12 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
 
       try {
+        await setRuntimeStateValue(ORB_SNAPSHOT_KEY, JSON.stringify({ etDate, symbols: {} } satisfies OrbSnapshotPayload));
+      } catch (e) {
+        console.warn(`ORB_SNAPSHOT_CLEAR_FAIL ${String(e)}`);
+      }
+
+      try {
         await setRuntimeStateValue(SESSION_ET_RESET_KEY, etDate);
       } catch (e) {
         console.warn(`ET_SESSION_RESET db write failed (non-fatal): ${String(e)}`);
@@ -4210,12 +4219,113 @@ function isOrbLockedSymbol(symbol: string): boolean {
   );
 }
 
+type OrbSnapshotPayload = { etDate: string; symbols: Record<string, { high: number; low: number }> };
+
+function applyOrbBounds(symbol: string, high: number, low: number, fromSchwab = false): void {
+  if (!Number.isFinite(high) || !Number.isFinite(low) || high <= 0 || low <= 0 || high < low) return;
+  lockedOrbHigh[symbol] = high;
+  lockedOrbLow[symbol] = low;
+  if (fromSchwab) lockedOrbSchwab[symbol] = true;
+}
+
+async function restoreOrbSnapshotFromDb(etDate: string): Promise<number> {
+  try {
+    const raw = await getRuntimeStateValue(ORB_SNAPSHOT_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as OrbSnapshotPayload;
+    if (parsed.etDate !== etDate || !parsed.symbols) return 0;
+    let n = 0;
+    for (const [sym, bounds] of Object.entries(parsed.symbols)) {
+      if (!bounds || !Number.isFinite(bounds.high) || !Number.isFinite(bounds.low)) continue;
+      if (bounds.high <= 0 || bounds.low <= 0 || bounds.high < bounds.low) continue;
+      applyOrbBounds(sym, bounds.high, bounds.low, true);
+      n++;
+    }
+    if (n > 0) {
+      console.warn(`ORB_RESTORE from_db et=${etDate} symbols=${n}`);
+    }
+    return n;
+  } catch (e) {
+    console.warn(`ORB_RESTORE_FAIL ${String(e)}`);
+    return 0;
+  }
+}
+
+let lastOrbPersistAt = 0;
+async function persistOrbSnapshotToDb(etDate: string, force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastOrbPersistAt < 30_000) return;
+  const symbols: Record<string, { high: number; low: number }> = {};
+  for (const s of SYMBOLS) {
+    if (!isOrbLockedSymbol(s)) continue;
+    symbols[s] = { high: lockedOrbHigh[s]!, low: lockedOrbLow[s]! };
+  }
+  if (Object.keys(symbols).length === 0) return;
+  try {
+    const payload: OrbSnapshotPayload = { etDate, symbols };
+    await setRuntimeStateValue(ORB_SNAPSHOT_KEY, JSON.stringify(payload));
+    lastOrbPersistAt = now;
+  } catch (e) {
+    console.warn(`ORB_PERSIST_FAIL ${String(e)}`);
+  }
+}
+
+/** Rehydrate in-memory ORB after deploy restart (DB snapshot → Schwab candles). */
+async function ensureOrbBoundsHydrated(etDate: string): Promise<number> {
+  let locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+  if (locked >= SYMBOLS.length) return locked;
+
+  locked += await restoreOrbSnapshotFromDb(etDate);
+  locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+  if (locked >= SYMBOLS.length) return locked;
+
+  const mins = getMarketMinutesSinceOpen();
+  if (mins >= 15) {
+    await fetchAndLockRealOrb();
+    promoteOrbFromLiveAccum(mins);
+    for (const symbol of SYMBOLS) {
+      if (isOrbLockedSymbol(symbol)) continue;
+      const h = realSessHigh[symbol];
+      const l = realSessLow[symbol];
+      if (
+        typeof h === "number" &&
+        typeof l === "number" &&
+        Number.isFinite(h) &&
+        Number.isFinite(l) &&
+        h > 0 &&
+        l > 0 &&
+        h >= l
+      ) {
+        applyOrbBounds(symbol, h, l);
+      }
+    }
+    locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+    await persistOrbSnapshotToDb(etDate, true);
+  }
+  return locked;
+}
+
 /** Same bounds the ORB status endpoint uses: locked Schwab/session ORB, or opening-window tick accumulation. */
 function getOrbBoundsForScanner(symbol: string): { high: number; low: number } | null {
   if (isOrbLockedSymbol(symbol)) {
     return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
   }
-  return orbBoundsFromRuntimeMaps(symbol);
+  const rt = orbBoundsFromRuntimeMaps(symbol);
+  if (rt) return rt;
+  const h = realSessHigh[symbol];
+  const l = realSessLow[symbol];
+  if (
+    typeof h === "number" &&
+    typeof l === "number" &&
+    Number.isFinite(h) &&
+    Number.isFinite(l) &&
+    h > 0 &&
+    l > 0 &&
+    h >= l
+  ) {
+    return { high: h, low: l };
+  }
+  return null;
 }
 
 /** Prefer Schwab candle ORB when available; until then retry. Live tick accumulation may fill gaps. */
@@ -4235,8 +4345,7 @@ function promoteOrbFromLiveAccum(minutesSinceOpen: number): number {
     ) {
       continue;
     }
-    lockedOrbHigh[symbol] = h;
-    lockedOrbLow[symbol] = l;
+    applyOrbBounds(symbol, h, l);
     n++;
   }
   return n;
@@ -4302,7 +4411,26 @@ async function fetchSchwabOpeningRangeHlForTracker(symbol: string, etDate: strin
 async function resolveOrbBoundsForOrbTracker(symbol: string, etDate: string): Promise<{ high: number; low: number } | null> {
   const rt = orbBoundsFromRuntimeMaps(symbol);
   if (rt) return rt;
-  return fetchSchwabOpeningRangeHlForTracker(symbol, etDate);
+  const sessH = realSessHigh[symbol];
+  const sessL = realSessLow[symbol];
+  if (
+    typeof sessH === "number" &&
+    typeof sessL === "number" &&
+    Number.isFinite(sessH) &&
+    Number.isFinite(sessL) &&
+    sessH > 0 &&
+    sessL > 0 &&
+    sessH >= sessL
+  ) {
+    return { high: sessH, low: sessL };
+  }
+  const schwab = await fetchSchwabOpeningRangeHlForTracker(symbol, etDate);
+  if (schwab) {
+    applyOrbBounds(symbol, schwab.high, schwab.low, true);
+    void persistOrbSnapshotToDb(etDate);
+    return schwab;
+  }
+  return null;
 }
 
 async function fetchAndLockRealOrb(): Promise<number> {
@@ -4343,14 +4471,15 @@ async function fetchAndLockRealOrb(): Promise<number> {
           orbL > 0 &&
           orbL <= orbH
         ) {
-          lockedOrbHigh[symbol] = orbH;
-          lockedOrbLow[symbol]  = orbL;
-          lockedOrbSchwab[symbol] = true;
+          applyOrbBounds(symbol, orbH, orbL, true);
           locked++;
         }
       }
       await sleep(150);
     } catch {}
+  }
+  if (locked > 0) {
+    void persistOrbSnapshotToDb(etDate);
   }
   return locked;
 }
@@ -4360,6 +4489,8 @@ async function updateRealPriceState(): Promise<void> {
   if (minutesSinceOpen < 0) return;
 
   await performEtSessionResetIfNeeded();
+  const etDate = getOrbFetchDate();
+  await ensureOrbBoundsHydrated(etDate);
 
   const prices = await fetchLivePrices();
 
@@ -4429,6 +4560,7 @@ async function updateRealPriceState(): Promise<void> {
       lastOrbLockLogged = { t: tNow, sig };
       console.warn(`ORB_LOCK locked=${lockedCount}/${SYMBOLS.length}`);
     }
+    void persistOrbSnapshotToDb(etDate);
   }
 
   // Update consecutive-tick breakout counters from real prices
@@ -4618,6 +4750,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   lastScannerCycleAt = Date.now();
   const now = Date.now();
   pruneLiveEmitMemory(now);
+  await ensureOrbBoundsHydrated(getOrbFetchDate());
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
   let cooldownLastEmitBySymbol = new Map<string, number>();
@@ -6733,6 +6866,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const currentPrices = await fetchLivePrices();
       
       const etDate = getOrbFetchDate();
+      const orbLocked = await ensureOrbBoundsHydrated(etDate);
+      if (orbLocked === 0 && getMarketMinutesSinceOpen() >= 15) {
+        console.warn("ORB_STATUS_WARN no_locked_symbols after hydrate — Schwab history may be unavailable");
+      }
 
       const result = [];
 
