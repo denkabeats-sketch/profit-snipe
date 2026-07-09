@@ -50,8 +50,8 @@ export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
 /** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
 
-/** Rank above this with marginal ORB lost at -50% in live book. */
-export const LIVE_MAX_EMIT_RANK_SCORE = 82;
+/** Rank above this anti-correlates with winners (≤68 band ~72% 7d WR in live book). */
+export const LIVE_MAX_EMIT_RANK_SCORE = 68;
 
 /** Avoid late-session chop — losers avg ~181 min vs winners ~127 min since open. */
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;

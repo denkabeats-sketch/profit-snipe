@@ -29,6 +29,8 @@ services:
         value: "true"
       - key: SCHWAB_TRADER_APP
         value: paper
+      - key: LIVE_SIDEWAYS_EMIT_GUARD
+        value: "1"
     healthCheckPath: /api/health
 
   # PostgreSQL Database

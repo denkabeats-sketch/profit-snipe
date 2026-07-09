@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.33-orb-hotpath";
+export const ALERT_SYSTEM_VERSION = "v3.34-emit-tighten";
 
 /**
  * Live alerts allowed per scanner tick. Raised from 1 so multiple distinct symbols that qualify
@@ -266,22 +266,33 @@ function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   return STATIC_RANK_FLOOR;
 }
 
+/** After this many minutes since 9:30 ET, bump emit floor (late chop stopped out July 8). */
+const LIVE_LATE_DAY_PENALTY_MINS_ET = 150;
+const LIVE_LATE_DAY_FLOOR_BUMP = 5;
+
 /**
  * Hit-based emit floor (3/5→50, 4/5→55, 5/5→58). Raised from 46-tier to block marginal
- * rank-46 setups that stopped at -50%. Late-day bumps tighten after many sends.
+ * rank-46 setups. After capital target, merges ctx.floor (≥55, typically 68). Late-day bump at 150m.
  */
 export function effectiveEmitFloor(
   trade: { filterHits?: number | null },
   ctx: RankThrottleContext,
+  opts?: { minutesSinceOpenEt?: number | null },
 ): number {
   let floor = filterHitsEmitFloor(trade.filterHits);
   const underDeploy = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
   if (underDeploy) {
-    return Math.min(94, floor);
+    floor = Math.max(55, floor);
+  } else {
+    floor = Math.max(floor, 55, ctx.floor);
+    if (ctx.sentToday >= 12) floor += 2;
+    if (ctx.sentToday >= 20) floor += 4;
+    if (ctx.sentToday >= 23) floor += 6;
   }
-  if (ctx.sentToday >= 12) floor += 2;
-  if (ctx.sentToday >= 20) floor += 4;
-  if (ctx.sentToday >= 23) floor += 6;
+  const mins = opts?.minutesSinceOpenEt;
+  if (mins != null && Number.isFinite(Number(mins)) && Number(mins) >= LIVE_LATE_DAY_PENALTY_MINS_ET) {
+    floor += LIVE_LATE_DAY_FLOOR_BUMP;
+  }
   return Math.min(94, floor);
 }
 
@@ -879,7 +890,7 @@ export async function evaluateLiveAlertEmit(
   if (!throttleCtx) logCapitalUtilizationThrottle(ctx);
   const tradeCost = estimateLiveTradeCapitalUsd(trade);
   const minutesSinceOpen = minutesSinceMarketOpenEt(atMs);
-  const emitFloor = effectiveEmitFloor(trade, ctx);
+  const emitFloor = effectiveEmitFloor(trade, ctx, { minutesSinceOpenEt: minutesSinceOpen });
 
   const baseLog = {
     symbol: trade.symbol,
