@@ -28,11 +28,24 @@ function getDirection(symbol: string) {
 }
 
 export function OrbWatchPanel({ open, onOpenChange }: Props) {
-  const { data = [], isLoading, refetch, isFetching } = useQuery<OrbEntry[]>({
+  const { data = [], isLoading, refetch, isFetching, isError, error } = useQuery<OrbEntry[]>({
     queryKey: ["/api/orb-status"],
     refetchInterval: 30_000,
     enabled: open,
     staleTime: 15_000,
+    retry: 1,
+    queryFn: async () => {
+      const baseUrl = import.meta.env.PROD ? "https://profitsnipe.net" : "";
+      const res = await fetch(`${baseUrl}/api/orb-status`, {
+        credentials: "include",
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!res.ok) {
+        const text = (await res.text()) || res.statusText;
+        throw new Error(`${res.status}: ${text}`);
+      }
+      return res.json();
+    },
   });
 
   const above  = data.filter((d) => d.status === "ABOVE");
@@ -87,6 +100,22 @@ export function OrbWatchPanel({ open, onOpenChange }: Props) {
             <div className="flex items-center justify-center py-16 text-muted-foreground">
               <RefreshCw className="w-6 h-6 animate-spin mr-2" />
               Fetching prices...
+            </div>
+          ) : isError ? (
+            <div className="flex flex-col items-center justify-center py-16 text-rose-400 text-sm gap-2">
+              <span>ORB load failed — refresh or check Schwab connection.</span>
+              <span className="text-muted-foreground text-xs font-mono">{String((error as Error)?.message ?? error)}</span>
+            </div>
+          ) : sorted.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-16 text-muted-foreground text-sm gap-2">
+              <span>No ORB bounds yet — waiting for session lock (after 9:45 AM ET).</span>
+              <button
+                type="button"
+                onClick={() => refetch()}
+                className="text-orange-400 hover:text-orange-300 text-xs font-bold"
+              >
+                Retry now
+              </button>
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 px-1">

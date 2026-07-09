@@ -4148,7 +4148,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
             console.error(`STARTUP_REHYDRATE_FAILURE ${String(e)}`);
           }
         }
-        await restoreOrbSnapshotFromDb(etDate);
+        await restoreOrbSnapshotFromDb(getOrbFetchDate());
         return;
       }
 
@@ -4270,39 +4270,35 @@ async function persistOrbSnapshotToDb(etDate: string, force = false): Promise<vo
   }
 }
 
-/** Rehydrate in-memory ORB after deploy restart (DB snapshot → Schwab candles). */
-async function ensureOrbBoundsHydrated(etDate: string): Promise<number> {
-  let locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
-  if (locked >= SYMBOLS.length) return locked;
+/** Rehydrate in-memory ORB from DB only (fast — safe on HTTP hot paths). */
+async function restoreOrbBoundsFast(etDate: string): Promise<number> {
+  return restoreOrbSnapshotFromDb(etDate);
+}
 
-  locked += await restoreOrbSnapshotFromDb(etDate);
-  locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
-  if (locked >= SYMBOLS.length) return locked;
+let orbSchwabFetchTail: Promise<void> = Promise.resolve();
+let lastFullOrbSchwabSweepAt = 0;
 
-  const mins = getMarketMinutesSinceOpen();
-  if (mins >= 15) {
-    await fetchAndLockRealOrb();
-    promoteOrbFromLiveAccum(mins);
-    for (const symbol of SYMBOLS) {
-      if (isOrbLockedSymbol(symbol)) continue;
-      const h = realSessHigh[symbol];
-      const l = realSessLow[symbol];
-      if (
-        typeof h === "number" &&
-        typeof l === "number" &&
-        Number.isFinite(h) &&
-        Number.isFinite(l) &&
-        h > 0 &&
-        l > 0 &&
-        h >= l
-      ) {
-        applyOrbBounds(symbol, h, l);
+/** Background Schwab ORB lock — rate-limited; never block orb-status / scanner on full 80-symbol sweep. */
+function scheduleOrbSchwabHydration(etDate: string, maxSymbols = 10): void {
+  const locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+  if (locked >= SYMBOLS.length) return;
+  const now = Date.now();
+  const fullSweepDue = now - lastFullOrbSchwabSweepAt > 90_000;
+  const batchCap = fullSweepDue ? SYMBOLS.length : maxSymbols;
+  orbSchwabFetchTail = orbSchwabFetchTail.then(async () => {
+    try {
+      const mins = getMarketMinutesSinceOpen();
+      if (mins < 15) return;
+      const added = await fetchAndLockRealOrb(batchCap);
+      promoteOrbFromLiveAccum(mins);
+      if (added > 0 || fullSweepDue) {
+        await persistOrbSnapshotToDb(etDate, added > 0);
       }
+      if (fullSweepDue) lastFullOrbSchwabSweepAt = Date.now();
+    } catch (e) {
+      console.warn(`ORB_SCHWAB_HYDRATE_FAIL ${String(e)}`);
     }
-    locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
-    await persistOrbSnapshotToDb(etDate, true);
-  }
-  return locked;
+  });
 }
 
 /** Same bounds the ORB status endpoint uses: locked Schwab/session ORB, or opening-window tick accumulation. */
@@ -4433,13 +4429,17 @@ async function resolveOrbBoundsForOrbTracker(symbol: string, etDate: string): Pr
   return null;
 }
 
-async function fetchAndLockRealOrb(): Promise<number> {
+async function fetchAndLockRealOrb(maxSymbols = SYMBOLS.length): Promise<number> {
   const etDate = getOrbFetchDate();
   const start = etWallTimeToUtcMs(etDate, 9, 25);
   const end = etWallTimeToUtcMs(etDate, 10, 35);
   let locked = 0;
+  let attempted = 0;
   for (const symbol of SYMBOLS) {
+    if (locked >= maxSymbols) break;
+    if (isOrbLockedSymbol(symbol)) continue;
     if (lockedOrbSchwab[symbol]) continue;
+    attempted++;
     try {
       const params = new URLSearchParams({
         symbol: symbol.toUpperCase(),
@@ -4481,6 +4481,9 @@ async function fetchAndLockRealOrb(): Promise<number> {
   if (locked > 0) {
     void persistOrbSnapshotToDb(etDate);
   }
+  if (attempted > 0 && locked === 0) {
+    console.warn(`ORB_SCHWAB_BATCH attempted=${attempted} locked=0 et=${etDate}`);
+  }
   return locked;
 }
 
@@ -4490,7 +4493,7 @@ async function updateRealPriceState(): Promise<void> {
 
   await performEtSessionResetIfNeeded();
   const etDate = getOrbFetchDate();
-  await ensureOrbBoundsHydrated(etDate);
+  await restoreOrbBoundsFast(etDate);
 
   const prices = await fetchLivePrices();
 
@@ -4530,7 +4533,7 @@ async function updateRealPriceState(): Promise<void> {
 
   // Lock ORB from Schwab 9:30–9:44 ET candles; accumulate above fills symbols until Schwab confirms.
   if (minutesSinceOpen >= 15) {
-    await fetchAndLockRealOrb();
+    await fetchAndLockRealOrb(8);
     promoteOrbFromLiveAccum(minutesSinceOpen);
     // Last resort only when opening-window ticks + Schwab are missing — use session hi/lo WITHOUT
     // inflating vs open (prior Math.max(high, open*1.001) corrupted breakouts vs true ORB).
@@ -4549,8 +4552,7 @@ async function updateRealPriceState(): Promise<void> {
       ) {
         continue;
       }
-      lockedOrbHigh[symbol] = h;
-      lockedOrbLow[symbol] = l;
+      applyOrbBounds(symbol, h, l);
     }
     const lockedCount = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
     realOrbFetched = lockedCount >= SYMBOLS.length;
@@ -4561,6 +4563,7 @@ async function updateRealPriceState(): Promise<void> {
       console.warn(`ORB_LOCK locked=${lockedCount}/${SYMBOLS.length}`);
     }
     void persistOrbSnapshotToDb(etDate);
+    scheduleOrbSchwabHydration(etDate, 12);
   }
 
   // Update consecutive-tick breakout counters from real prices
@@ -4750,7 +4753,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   lastScannerCycleAt = Date.now();
   const now = Date.now();
   pruneLiveEmitMemory(now);
-  await ensureOrbBoundsHydrated(getOrbFetchDate());
+  await restoreOrbBoundsFast(getOrbFetchDate());
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
   let cooldownLastEmitBySymbol = new Map<string, number>();
@@ -6796,8 +6799,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         realSessLow[symbol]  = open;
       }
       if (minsElapsed >= 15) {
-        updateRealPriceState().then(() =>
-          console.log(`📐 ORB initialized from real bars for ${SYMBOLS.length} symbols (${Math.round(minsElapsed)} min into session)`));
+        void restoreOrbBoundsFast(getOrbFetchDate()).then(() =>
+          updateRealPriceState().then(() =>
+            console.log(`📐 ORB initialized from real bars for ${SYMBOLS.length} symbols (${Math.round(minsElapsed)} min into session)`),
+          ),
+        );
+      } else {
+        void restoreOrbBoundsFast(getOrbFetchDate());
       }
     } catch (err) {
       console.error("Startup price init error:", err);
@@ -6859,24 +6867,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     try {
       await updateRealPriceState();
-      // Force a fresh price fetch for every ORB status request so the UI
-      // cards always reflect current prices, even if the cached prices
-      // are still within PRICE_TTL from other server activity.
       lastPriceFetch = 0;
       const currentPrices = await fetchLivePrices();
-      
-      const etDate = getOrbFetchDate();
-      const orbLocked = await ensureOrbBoundsHydrated(etDate);
-      if (orbLocked === 0 && getMarketMinutesSinceOpen() >= 15) {
-        console.warn("ORB_STATUS_WARN no_locked_symbols after hydrate — Schwab history may be unavailable");
-      }
 
       const result = [];
 
       for (const symbol of SYMBOLS) {
         const current = currentPrices[symbol] ?? null;
 
-        const bounds = await resolveOrbBoundsForOrbTracker(symbol, etDate);
+        const bounds = getOrbBoundsForScanner(symbol);
         if (!bounds) continue;
 
         const orbHigh = bounds.high;
@@ -6910,6 +6909,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
         return b.distPct - a.distPct;
       });
+      const locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+      if (result.length === 0 && locked > 0) {
+        console.warn(`ORB_STATUS_EMPTY locked=${locked} but no scanner bounds — check getOrbBoundsForScanner`);
+      } else if (result.length === 0 && getMarketMinutesSinceOpen() >= 15) {
+        console.warn("ORB_STATUS_EMPTY no bounds in memory — scheduling Schwab hydrate");
+        scheduleOrbSchwabHydration(getOrbFetchDate(), 20);
+      }
       res.json(result);
     } catch (err) {
       res.status(500).json({ message: "Failed to fetch ORB status" });
