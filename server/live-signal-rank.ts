@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.30-86pct-emit-gate";
+export const ALERT_SYSTEM_VERSION = "v3.31-wr-tighten";
 
 /**
  * Live alerts allowed per scanner tick. Raised from 1 so multiple distinct symbols that qualify
@@ -260,16 +260,15 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
 function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   const hits = filterHits != null ? Number(filterHits) : NaN;
   if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
-  if (hits >= 5) return 55;
-  if (hits >= 4) return 46;
-  if (hits >= 3) return 45;
+  if (hits >= 5) return 58;
+  if (hits >= 4) return 55;
+  if (hits >= 3) return 50;
   return STATIC_RANK_FLOOR;
 }
 
 /**
- * Hit-based emit floor (3/5→45, 4/5→52, 5/5→60). Never regress to the static 68 tier floor
- * after the daily capital target — that was blocking qualified alerts mid-session.
- * Late-day bumps only tighten after many sends.
+ * Hit-based emit floor (3/5→50, 4/5→55, 5/5→58). Raised from 46-tier to block marginal
+ * rank-46 setups that stopped at -50%. Late-day bumps tighten after many sends.
  */
 export function effectiveEmitFloor(
   trade: { filterHits?: number | null },
@@ -448,14 +447,14 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
   }
 
   const underCapitalTarget = dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
-  let baseFloor = underCapitalTarget ? 46 : 68;
+  let baseFloor = underCapitalTarget ? 55 : 68;
   if (!underCapitalTarget) {
     if (sentToday >= 20) baseFloor += 4;
     if (sentToday >= 23) baseFloor += 6;
     const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
     baseFloor = Math.min(94, baseFloor + Math.min(12, Math.round(pressure * 12)));
   }
-  const floor = Math.max(46, Math.min(94, baseFloor));
+  const floor = Math.max(55, Math.min(94, baseFloor));
 
   return {
     floor,

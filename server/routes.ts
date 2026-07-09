@@ -121,7 +121,7 @@ const SYMBOLS = [
 
 /** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
- * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
+ * Sideways emit suppression: on by default; set LIVE_SIDEWAYS_EMIT_GUARD=0 to disable.
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
@@ -4056,8 +4056,8 @@ async function evaluateSidewaysPreTradeFilter(params: {
   score: number;
 }): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
   const { trade, score } = params;
-  /** Strict sideways veto (ORB extension / 5m confirmations) opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1; default does not suppress emits. */
-  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD !== "1") {
+  /** Strict sideways veto (ORB extension / 5m confirmations); opt-out via LIVE_SIDEWAYS_EMIT_GUARD=0. */
+  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD === "0") {
     return { blocked: false, marketCondition: "TRENDING" };
   }
 
@@ -4961,7 +4961,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
 
-    // Rank emit floor scales with hit count (3/5→45, 4/5→46, 5/5→55); see effectiveEmitFloor.
+    // Rank emit floor scales with hit count (3/5→50, 4/5→55, 5/5→58); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({
