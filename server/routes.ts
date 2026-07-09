@@ -861,11 +861,16 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
     }
   }
 }
+const IS_PRODUCTION_DEPLOY = process.env.NODE_ENV === "production";
 type BrokerMode = "paper" | "live";
-const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live" ? "live" : "paper";
-/** Must be the literal string "true" with BROKER_MODE=live to submit real Schwab orders from alerts. */
-const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
-/** Live Schwab order path — both env vars required; no implicit enable. */
+/** Production: live Schwab orders cannot be disabled by env drift. */
+const BROKER_MODE: BrokerMode = IS_PRODUCTION_DEPLOY
+  ? "live"
+  : String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live"
+    ? "live"
+    : "paper";
+const ALLOW_LIVE_ORDERS = IS_PRODUCTION_DEPLOY || process.env.ALLOW_LIVE_ORDERS === "true";
+/** Live Schwab order path — both env vars required; production always on. */
 const LIVE_SCHWAB_ORDERS_ENABLED = BROKER_MODE === "live" && ALLOW_LIVE_ORDERS;
 /** Live broker contract count — defaults to 1; alert book sizing must not flow to Schwab. */
 const SCHWAB_ORDER_CONTRACTS = Math.max(
@@ -965,8 +970,8 @@ async function getValidSchwabTokensForUserGlobal(
 }
 
 async function resolveSchwabExecUserIdAsync(): Promise<number> {
-  const envRaw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
-  if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
+  const execId = schwabExecUserIdFromEnv();
+  if (execId != null) return execId;
   const traderApp = resolveSchwabTraderAppKind();
   await hydrateSchwabTokenMapFromState(traderApp);
   const map = getSchwabTokenMap(traderApp);
@@ -974,6 +979,40 @@ async function resolveSchwabExecUserIdAsync(): Promise<number> {
     if (Number.isFinite(userId) && userId > 0) return userId;
   }
   return 0;
+}
+
+function schwabExecUserIdFromEnv(): number | null {
+  const envRaw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
+  if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
+  return null;
+}
+
+/** Schwab OAuth (MD + trader apps) is server-side only — not customer self-serve. */
+function canUserConnectSchwabOAuth(user: { id?: number; email?: string | null }): boolean {
+  const execId = schwabExecUserIdFromEnv();
+  if (execId != null) return Number(user.id) === execId;
+  return isAdminEmail(user.email ?? "");
+}
+
+async function warmSchwabExecTokensOnStartup(): Promise<void> {
+  const execId = schwabExecUserIdFromEnv();
+  if (execId == null) return;
+  for (const app of ["default", "paper"] as SchwabAppKind[]) {
+    await hydrateSchwabTokenMapFromState(app);
+    const map = getSchwabTokenMap(app);
+    const tok = map.get(execId);
+    if (!tok?.refreshToken) continue;
+    try {
+      const refreshed = await refreshSchwabTokensTopLevelLocked(execId, app, tok, "proactive");
+      map.set(execId, refreshed);
+      await saveSchwabTokensForUser(execId, refreshed, app);
+      console.warn(
+        `Schwab exec token warm ok user=${execId} app=${app} expiresAt=${new Date(refreshed.expiresAt).toISOString()}`,
+      );
+    } catch (err) {
+      console.error(`Schwab exec token warm failed user=${execId} app=${app}:`, err);
+    }
+  }
 }
 
 async function resolveSchwabAccountHash(
@@ -5801,6 +5840,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   `);
   await ensureRuntimeStateTable();
   void hydrateSchwabCloseSubmittedAlertIds();
+  void warmSchwabExecTokensOnStartup();
 
   // Schwab token proactively refresh loop (keeps long-running scanners stable).
   // Refreshes only when tokens are within `SCHWAB_TOKEN_REFRESH_BUFFER_MS` of expiry.
@@ -5808,6 +5848,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     // Fire-and-forget, but we still log failures.
     void (async () => {
       try {
+        const execId = schwabExecUserIdFromEnv();
         await hydrateSchwabTokenMapFromState("default");
         await hydrateSchwabTokenMapFromState("paper");
         const now = Date.now();
@@ -5817,6 +5858,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ];
         for (const src of sources) {
           for (const [userId, tok] of src.map.entries()) {
+            if (execId != null && userId !== execId) continue;
             if (!tok.refreshToken) continue;
             if (now < tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) continue;
             const refreshed = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "background");
@@ -6260,6 +6302,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/auth/schwab/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const u = req.user as { id: number; email?: string };
+    if (!canUserConnectSchwabOAuth(u)) {
+      return res.status(403).json({ message: "Schwab connection is not available for this account" });
+    }
     const { clientId, redirectUri } = getSchwabOAuthEnv("default");
     if (!clientId || !redirectUri) {
       const missing = [
@@ -6281,6 +6327,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/auth/schwab-paper/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const u = req.user as { id: number; email?: string };
+    if (!canUserConnectSchwabOAuth(u)) {
+      return res.status(403).json({ message: "Schwab connection is not available for this account" });
+    }
     const { clientId, redirectUri } = getSchwabOAuthEnv("paper");
     if (!clientId || !redirectUri) {
       const missing = [
@@ -6312,6 +6362,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     pendingSchwabStates.delete(state);
     if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
       return res.status(400).json({ message: "Invalid/expired Schwab state" });
+    }
+    if (!canUserConnectSchwabOAuth({ id: pending.userId })) {
+      return res.status(403).json({ message: "Schwab connection is not available for this account" });
     }
     try {
       // Keep Schwab apps strictly separated: authorization codes are app-specific
