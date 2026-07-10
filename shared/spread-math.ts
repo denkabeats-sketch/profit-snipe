@@ -16,7 +16,14 @@ export function legMid(
   return (b + a) / 2;
 }
 
-type SpreadLegQuote = { bid?: number | null; ask?: number | null } | null | undefined;
+type SpreadLegQuote = { bid?: number | null; ask?: number | null; mark?: number | null } | null | undefined;
+
+function legMarkOrMid(leg: SpreadLegQuote): number | null {
+  if (!leg) return null;
+  const m = leg.mark != null ? Number(leg.mark) : NaN;
+  if (Number.isFinite(m) && m > 0) return m;
+  return legMid(leg.bid, leg.ask);
+}
 
 /** Long leg of a debit spread — pay the ask (Schwab/TOS natural buy). */
 export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
@@ -71,6 +78,23 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
   }
   const mark = longBid - shortAsk;
   return mark > 0 ? mark : null;
+}
+
+/**
+ * Live Schwab/TOS position mark for an open debit spread.
+ * Prefer broker leg marks (long mark − short mark), then mid−mid, then natural exit (bid−ask).
+ * Never use debitSpreadNaturalNet here — that is the OPEN (ask−bid) price, not MTM.
+ */
+export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  const lm = legMarkOrMid(longLeg);
+  const sm = legMarkOrMid(shortLeg);
+  if (lm != null && sm != null) {
+    const fromLegMarks = lm - sm;
+    if (fromLegMarks > 0) return fromLegMarks;
+  }
+  const mid = debitSpreadMidNet(longLeg, shortLeg);
+  if (mid != null && mid > 0) return mid;
+  return debitSpreadNaturalMark(longLeg, shortLeg);
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */

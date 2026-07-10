@@ -33,6 +33,7 @@ import {
   debitSpreadNaturalNet,
   creditSpreadNaturalNet,
   debitSpreadMidNet,
+  debitSpreadLiveMark,
   validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
@@ -7783,6 +7784,15 @@ async function buildEmitTradeWithExecution(
       for (const p of rows) {
         const pid = Number(p.id);
         if (!Number.isFinite(pid)) continue;
+        const aid = Number(p.alertId ?? 0);
+        if (Number.isFinite(aid) && aid > 0) {
+          await hydrateShortStrikeFromAlert({
+            id: pid,
+            alertId: aid,
+            shortStrikePrice: p.shortStrikePrice,
+          });
+          if (liveDebitSpreadShortKByPositionId.has(pid)) continue;
+        }
         const sk = await resolveDebitSpreadShortKForOpenPosition({
           id: pid,
           symbol: String(p.symbol ?? ""),
@@ -7903,8 +7913,37 @@ async function buildEmitTradeWithExecution(
     return [buildOccTicker(symbol, strike, expiry, pos.optionType as string)];
   }
 
+  async function hydrateShortStrikeFromAlert(pos: {
+    id: number;
+    alertId?: number | null;
+    shortStrikePrice?: string | null;
+  }): Promise<void> {
+    if (resolveShortStrikeSync(pos) != null) return;
+    const aid = Number(pos.alertId ?? 0);
+    if (!Number.isFinite(aid) || aid <= 0) return;
+    try {
+      const [row] = await db
+        .select({ shortStrike: optionTrades.shortStrikePrice })
+        .from(optionTrades)
+        .where(eq(optionTrades.id, aid))
+        .limit(1);
+      const sk = parseFloat(String(row?.shortStrike ?? ""));
+      if (!Number.isFinite(sk) || sk <= 0) return;
+      liveDebitSpreadShortKByPositionId.set(pos.id, sk);
+      if (pos.shortStrikePrice == null || String(pos.shortStrikePrice).trim() === "") {
+        await db
+          .update(backtestPositions)
+          .set({ shortStrikePrice: sk.toFixed(2) })
+          .where(eq(backtestPositions.id, pos.id));
+      }
+    } catch {
+      /* best-effort */
+    }
+  }
+
   async function ensureSpreadShortStrikesResolved(open: Array<{
     id: number;
+    alertId?: number | null;
     symbol: string;
     strikePrice?: string | null;
     expirationDate?: string | null;
@@ -7916,6 +7955,8 @@ async function buildEmitTradeWithExecution(
   }>): Promise<void> {
     for (const pos of open) {
       if (!isSpreadPosition(pos)) continue;
+      if (resolveShortStrikeSync(pos) != null) continue;
+      await hydrateShortStrikeFromAlert(pos);
       if (resolveShortStrikeSync(pos) != null) continue;
       await resolveDebitSpreadShortKForOpenPosition({
         id: Number(pos.id),
@@ -8027,10 +8068,12 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
-      if (naturalNet == null || !(naturalNet > 0)) {
+      const liveMark = debitSpreadLiveMark(longLeg, shortLeg);
+      if (liveMark == null || !(liveMark > 0)) {
         console.warn(
-          `SPREAD_NATURAL_NET_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} longAsk=${longLeg?.ask ?? "-"} shortBid=${shortLeg?.bid ?? "-"}`,
+          `SPREAD_LIVE_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
+            `long[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"}] ` +
+            `short[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"}]`,
         );
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
@@ -8044,16 +8087,16 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const pnlSpreadPct = ((naturalNet - entryPremium) / entryPremium) * 100;
+      const pnlSpreadPct = ((liveMark - entryPremium) / entryPremium) * 100;
       if (POSITION_UPDATE_TRACE) {
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_natural ` +
-            `long=${strike}[bid=${longLeg.bid ?? "-"} ask=${longLeg.ask ?? "-"}] ` +
-            `short=${shortK}[bid=${shortLeg.bid ?? "-"} ask=${shortLeg.ask ?? "-"}] ` +
-            `net=${Number(naturalNet).toFixed(4)} basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
+          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_live_mark ` +
+            `long=${strike}[bid=${longLeg.bid ?? "-"} ask=${longLeg.ask ?? "-"} mark=${longLeg.mark ?? "-"}] ` +
+            `short=${shortK}[bid=${shortLeg.bid ?? "-"} ask=${shortLeg.ask ?? "-"} mark=${shortLeg.mark ?? "-"}] ` +
+            `mark=${Number(liveMark).toFixed(4)} basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
         );
       }
-      return { currentPremium: naturalNet, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: spreadQuotesFresh };
+      return { currentPremium: liveMark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: spreadQuotesFresh };
     }
 
     if (isSpreadBook) {
@@ -8305,23 +8348,22 @@ async function buildEmitTradeWithExecution(
         // below so a single transient mark cannot record worse than the intended risk.
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           const entryPremStop = parseFloat(String(pos.entryPrice ?? ""));
+          const exitPremiumLive = Math.max(0.01, currentPremium);
+          const markPnl =
+            Number.isFinite(entryPremStop) && entryPremStop > 0
+              ? ((exitPremiumLive - entryPremStop) / entryPremStop) * 100
+              : pnlPct;
           const bookedPnlPct = Number.isFinite(entryPremStop) && entryPremStop > 0
-            ? Math.max(STOP_LOSS_PCT, pnlPct)
+            ? Math.max(STOP_LOSS_PCT, markPnl)
             : pnlPct;
-          const clampExitPremium = Number.isFinite(entryPremStop) && entryPremStop > 0
-            ? Math.max(
-                0.01,
-                entryPremStop * (1 + STOP_LOSS_PCT / 100),
-              )
-            : currentPremium;
-          const exitStr = clampExitPremium.toFixed(2);
+          const exitStr = exitPremiumLive.toFixed(2);
           const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
             pnlStr,
             exitReason: "STOP_LOSS",
-            exitPremium: Number(clampExitPremium),
+            exitPremium: exitPremiumLive,
             now,
             triggerLog:
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
@@ -8329,21 +8371,22 @@ async function buildEmitTradeWithExecution(
           });
         } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const minTp = minTpPct;
-          const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
-          const bankPx =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
-          const bankStr = bankPx.toFixed(2);
+          const exitPremiumLive = Math.max(0.01, currentPremium);
+          const exitStr = exitPremiumLive.toFixed(2);
+          const pnlStr =
+            Number.isFinite(entryPrem) && entryPrem > 0
+              ? (((exitPremiumLive - entryPrem) / entryPrem) * 100).toFixed(2)
+              : pnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: bankStr,
-            pnlStr: tgtPct.toFixed(2),
+            exitStr,
+            pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: Number(bankPx),
+            exitPremium: exitPremiumLive,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct.toFixed(2)} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${tgtPct.toFixed(1)}% booked (trail from peak ${peak.toFixed(1)}%)`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlStr}% booked (trail from peak ${peak.toFixed(1)}%)`,
           });
         } else if (
           !inTrailingRegime &&
@@ -8352,20 +8395,22 @@ async function buildEmitTradeWithExecution(
           pnlPct <= preTrailBankPct + EPS
         ) {
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = preTrailBankPct;
-          const bankPx =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
-          const bankStr = bankPx.toFixed(2);
+          const exitPremiumLive = Math.max(0.01, currentPremium);
+          const exitStr = exitPremiumLive.toFixed(2);
+          const pnlStr =
+            Number.isFinite(entryPrem) && entryPrem > 0
+              ? (((exitPremiumLive - entryPrem) / entryPrem) * 100).toFixed(2)
+              : preTrailBankPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: bankStr,
-            pnlStr: tgtPct.toFixed(2),
+            exitStr,
+            pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: Number(bankPx),
+            exitPremium: exitPremiumLive,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
           });
         } else if (
           !inTrailingRegime &&
@@ -8374,20 +8419,22 @@ async function buildEmitTradeWithExecution(
           pnlPct <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS
         ) {
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = Math.max(minTpPct, exitCfg.fixedTakeProfitPct);
-          const bankPx =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
-          const bankStr = bankPx.toFixed(2);
+          const exitPremiumLive = Math.max(0.01, currentPremium);
+          const exitStr = exitPremiumLive.toFixed(2);
+          const pnlStr =
+            Number.isFinite(entryPrem) && entryPrem > 0
+              ? (((exitPremiumLive - entryPrem) / entryPrem) * 100).toFixed(2)
+              : Math.max(minTpPct, exitCfg.fixedTakeProfitPct ?? minTpPct).toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: bankStr,
-            pnlStr: tgtPct.toFixed(2),
+            exitStr,
+            pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: Number(bankPx),
+            exitPremium: exitPremiumLive,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
           });
         } else {
           await storage.updateBacktestPosition(pos.id, {
