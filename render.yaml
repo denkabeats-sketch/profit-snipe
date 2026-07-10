@@ -31,8 +31,6 @@ services:
         value: paper
       - key: SCHWAB_EXEC_USER_ID
         value: "9"
-      - key: LIVE_SIDEWAYS_EMIT_GUARD
-        value: "1"
     healthCheckPath: /api/health
 
   # PostgreSQL Database
