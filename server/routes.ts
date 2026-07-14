@@ -5892,6 +5892,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/strategy/exit-settings", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ ok: false, message: "Not logged in" });
     const c = resolvePositionExitConfig();
+    const spreadPreTrail = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
+    const spreadTrailArm = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
     res.json({
       ok: true,
       stopLossPct: c.stopLossPct,
@@ -5899,6 +5901,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       trailDrawdownPct: c.trailDrawdownPct,
       preTrailTakeProfitPct: c.preTrailTakeProfitPct,
       minTakeProfitExitPct: minTakeProfitExitPct(c),
+      /** Debit-spread TARGET floor / trail arm (CRM closed ~25% under the +30% floor before the guard). */
+      spreadPreTrailTakeProfitPct: Number.isFinite(spreadPreTrail) ? spreadPreTrail : 30,
+      spreadTrailActivatePct: Number.isFinite(spreadTrailArm) ? spreadTrailArm : 35,
       fixedTakeProfitPct: c.fixedTakeProfitPct,
       maxHoldDays: c.maxHoldDays,
       trailingDisabled: c.trailingDisabled,
@@ -8311,14 +8316,21 @@ async function buildEmitTradeWithExecution(
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
-        } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
+        } else if (
+          inTrailingRegime &&
+          pnlPct <= peak - TRAIL_PCT + EPS &&
+          // Never take TARGET below the min (spreads +30% / singles +20%). CRM closed ~25% vs 30% floor.
+          pnlPct + EPS >= minTpPct
+        ) {
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const exitPremiumLive = Math.max(0.01, currentPremium);
           const exitStr = exitPremiumLive.toFixed(2);
-          const pnlStr =
+          const livePnl =
             Number.isFinite(entryPrem) && entryPrem > 0
-              ? (((exitPremiumLive - entryPrem) / entryPrem) * 100).toFixed(2)
-              : pnlPct.toFixed(2);
+              ? ((exitPremiumLive - entryPrem) / entryPrem) * 100
+              : pnlPct;
+          const bookedPnlPct = Math.max(minTpPct, livePnl);
+          const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
@@ -8327,22 +8339,25 @@ async function buildEmitTradeWithExecution(
             exitPremium: exitPremiumLive,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} trailArm=${trailArmPct} fromLive=${fromLive}`,
             consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlStr}% booked (trail from peak ${peak.toFixed(1)}%)`,
           });
         } else if (
           !inTrailingRegime &&
           peak + EPS >= preTrailBankPct &&
           peak + EPS < trailArmPct &&
-          pnlPct <= preTrailBankPct + EPS
+          pnlPct <= preTrailBankPct + EPS &&
+          pnlPct + EPS >= minTpPct
         ) {
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const exitPremiumLive = Math.max(0.01, currentPremium);
           const exitStr = exitPremiumLive.toFixed(2);
-          const pnlStr =
+          const livePnl =
             Number.isFinite(entryPrem) && entryPrem > 0
-              ? (((exitPremiumLive - entryPrem) / entryPrem) * 100).toFixed(2)
-              : preTrailBankPct.toFixed(2);
+              ? ((exitPremiumLive - entryPrem) / entryPrem) * 100
+              : preTrailBankPct;
+          const bookedPnlPct = Math.max(minTpPct, livePnl);
+          const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
@@ -8351,22 +8366,26 @@ async function buildEmitTradeWithExecution(
             exitPremium: exitPremiumLive,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
             consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
           });
         } else if (
           !inTrailingRegime &&
           exitCfg.fixedTakeProfitPct != null &&
           peak + EPS >= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) &&
-          pnlPct <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS
+          pnlPct <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS &&
+          pnlPct + EPS >= minTpPct
         ) {
           const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
           const exitPremiumLive = Math.max(0.01, currentPremium);
           const exitStr = exitPremiumLive.toFixed(2);
-          const pnlStr =
+          const floor = Math.max(minTpPct, exitCfg.fixedTakeProfitPct ?? minTpPct);
+          const livePnl =
             Number.isFinite(entryPrem) && entryPrem > 0
-              ? (((exitPremiumLive - entryPrem) / entryPrem) * 100).toFixed(2)
-              : Math.max(minTpPct, exitCfg.fixedTakeProfitPct ?? minTpPct).toFixed(2);
+              ? ((exitPremiumLive - entryPrem) / entryPrem) * 100
+              : floor;
+          const bookedPnlPct = Math.max(floor, livePnl);
+          const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
@@ -8375,7 +8394,7 @@ async function buildEmitTradeWithExecution(
             exitPremium: exitPremiumLive,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
             consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
           });
         } else {
