@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.39-orb-panel-fast";
+export const ALERT_SYSTEM_VERSION = "v3.40-quality-picks";
 
 /**
  * Live alerts allowed per scanner tick. Raised from 1 so multiple distinct symbols that qualify
@@ -256,20 +256,18 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
   Math.min(DAILY_CAPITAL_LIMIT_USD, parseInt(process.env.MIN_CAPITAL_TARGET_USD ?? "1500", 10) || 1500),
 );
 
-/** Minimum rank score to emit by scanner filter-hit count (3-of-5 qualification). */
+/** Minimum rank score to emit by scanner filter-hit count (4-of-5 emit bar). */
 function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   const hits = filterHits != null ? Number(filterHits) : NaN;
   if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
   if (hits >= 5) return 55;
-  if (hits >= 4) return 46;
-  if (hits >= 3) return 45;
+  if (hits >= 4) return 50;
+  if (hits >= 3) return 48;
   return STATIC_RANK_FLOOR;
 }
 
 /**
- * Hit-based emit floor (3/5→45, 4/5→46, 5/5→55).
- * Never merge the static 68 tier floor after the daily capital target — Jul 9's merge +
- * LIVE_MAX_EMIT_RANK_SCORE=68 made post-target emits require score === 68 (Monday → 1 alert).
+ * Hit-based emit floor (4/5→50, 5/5→55). Prefer stronger ranks without the old post-target floor=68 knife-edge.
  */
 export function effectiveEmitFloor(
   trade: { filterHits?: number | null },

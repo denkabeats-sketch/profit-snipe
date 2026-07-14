@@ -29,26 +29,26 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 3/5 — same as scanner entry; 4/5 starved the book to ~0–1 alerts/day. */
-export const LIVE_EMIT_MIN_FILTER_HITS = 3;
+/** Live emit bar: 4/5 — restores quality; volume stays open via rank/premium rooms (not 3/5 junk). */
+export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
-/** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
-export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
+/** Must clear ORB by a real amount — 0.05% was noise (today’s SPY 0.05% / AAPL 0.10%). */
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
 /** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Soft quality band — keep aligned with hard max so valid $1.50–$5 verticals are not killed. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
+/** Soft quality band for spread net debit — $2.50 keeps fat verticals without starving $1–2 spreads. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 2.5;
 
-/** Vol/OI emit cap — match COND_VOL_OI_MAX_RATIO; the ≤2× band blocked real breakouts. */
-export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
+/** Vol/OI emit cap — choke noise chase prints; keep below mega-block COND max of 8. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 5;
 
 /** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
 export const LIVE_MAX_EMIT_RANK_SCORE = 82;
@@ -118,6 +118,7 @@ export type LiveFlowQualityReject =
   | "premium_too_low"
   | "orb_extension_high"
   | "vol_oi_too_high_emit"
+  | "weak_vol_oi"
   | "rank_too_high_emit";
 
 /**
@@ -186,7 +187,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 3/5 + $150k+ flow + calibrated WR filters + anti-hedge. */
+/** Full live emit gate: 4/5 + $150k+ flow + real V/OI + calibrated WR filters + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -253,6 +254,10 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
+  }
+  // Require volume > OI (today’s IWM/SPY/AAPL printed vol/OI 0.09–0.24).
+  if (!contractPassesVolOiFilter({ volume: v, openInterest: input.openInterest ?? 0 })) {
+    return { ok: false, reason: "weak_vol_oi" };
   }
   if (volOi > LIVE_MAX_VOL_OI_EMIT_RATIO) {
     return { ok: false, reason: "vol_oi_too_high_emit" };
@@ -368,7 +373,7 @@ export function contractFlowPickScore(input: {
   }
 
   let volOiScore = 0;
-  if (volOi <= 1) volOiScore = 55;
+  if (volOi <= 1) volOiScore = 8; // volume ≤ OI is not momentum flow
   else if (volOi <= 4) volOiScore = 55 + ((volOi - 1) / 3) * 45;
   else if (volOi <= 8) volOiScore = Math.max(25, 100 - ((volOi - 4) / 4) * 75);
   else volOiScore = Math.max(0, 25 - ((volOi - 8) / 5) * 25);

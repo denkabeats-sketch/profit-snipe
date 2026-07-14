@@ -120,7 +120,7 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Live scanner + emit: 3/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
+/** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
  * Sideways emit suppression: opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
@@ -5055,7 +5055,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
 
-    // Rank emit floor scales with hit count (3/5→45, 4/5→46, 5/5→55); see effectiveEmitFloor.
+    // Rank emit floor scales with hit count (4/5→50, 5/5→55); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({
