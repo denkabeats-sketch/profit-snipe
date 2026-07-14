@@ -120,7 +120,7 @@ const SYMBOLS = [
   "ARM", "PYPL",
 ];
 
-/** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
+/** Live scanner + emit: 3/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
  * Sideways emit suppression: opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
@@ -4504,7 +4504,7 @@ async function updateRealPriceState(): Promise<void> {
 
   // Lock ORB from Schwab 9:30–9:44 ET candles only.
   if (minutesSinceOpen >= 15) {
-    await fetchAndLockRealOrb(24);
+    await fetchAndLockRealOrb(8);
     const lockedCount = SYMBOLS.filter((s) => isSchwabOrbLocked(s)).length;
     realOrbFetched = lockedCount >= SYMBOLS.length;
     const sig = `${lockedCount}`;
@@ -4563,6 +4563,13 @@ const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerCycleAt = 0;
+/** Last scan pipeline tally — exposed on /api/debug/scanner so we can see why alerts are silent. */
+let lastScannerDiag: {
+  at: number;
+  qualified: number;
+  symbols: string;
+  blocks: Record<string, number>;
+} | null = null;
 /** Rotates which symbol is processed first each scan so `SYMBOLS` order does not always favor the front of the list. */
 let scannerSymbolOrderRotation = 0;
 /** When admin archives alerts via /api/trades/clear — used to block stale/synthetic bar replay. */
@@ -5145,7 +5152,25 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     mergeScannerBlockTally(blocked, pr.b);
   }
 
+  lastScannerDiag = {
+    at: Date.now(),
+    qualified: trades.length,
+    symbols:
+      trades.length === 0
+        ? "none"
+        : trades
+            .map((t) => `${String(t.symbol).toUpperCase()}_${String(t.optionType).toUpperCase().startsWith("P") ? "P" : "C"}`)
+            .join(","),
+    blocks: { ...blocked },
+  };
   if (trades.length === 0) {
+    const top = Object.entries(blocked)
+      .filter(([, n]) => n > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([k, n]) => `${k}=${n}`)
+      .join(" ");
+    if (top) console.warn(`SCAN_BLOCKS ${top}`);
     return [];
   }
   return trades;
@@ -10341,6 +10366,7 @@ async function buildEmitTradeWithExecution(
           canScan: activeForScanning > 0,
         },
         last_scan_cycle_at: lastScannerCycleAt,
+        last_scan: lastScannerDiag,
       };
       
       console.log("SCANNER DEBUG:", JSON.stringify(scannerState, null, 2));

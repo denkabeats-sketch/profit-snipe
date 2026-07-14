@@ -29,8 +29,8 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
-export const LIVE_EMIT_MIN_FILTER_HITS = 4;
+/** Live emit bar: 3/5 — same as scanner entry; 4/5 starved the book to ~0–1 alerts/day. */
+export const LIVE_EMIT_MIN_FILTER_HITS = 3;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
@@ -44,11 +44,11 @@ export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Quality band for ~86% WR — spread net debit cap from live book sweep. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
+/** Soft quality band — keep aligned with hard max so valid $1.50–$5 verticals are not killed. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
 
-/** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
-export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
+/** Vol/OI emit cap — match COND_VOL_OI_MAX_RATIO; the ≤2× band blocked real breakouts. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
 
 /** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
 export const LIVE_MAX_EMIT_RANK_SCORE = 82;
@@ -186,7 +186,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k+ flow + calibrated WR filters + anti-hedge. */
+/** Full live emit gate: 3/5 + $150k+ flow + calibrated WR filters + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
