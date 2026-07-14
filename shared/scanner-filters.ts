@@ -38,8 +38,8 @@ export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
 /** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
 export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
-/** Block blow-off extensions >0.75% ORB (losers clustered above sweet-spot ~0.46%). */
-export const LIVE_MAX_ORB_EXTENSION_PCT = 0.75;
+/** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
+export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
@@ -50,10 +50,10 @@ export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
 /** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
 
-/** Rank above this anti-correlates with winners (≤68 band ~72% 7d WR in live book). */
-export const LIVE_MAX_EMIT_RANK_SCORE = 68;
+/** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
+export const LIVE_MAX_EMIT_RANK_SCORE = 82;
 
-/** Avoid late-session chop — losers avg ~181 min vs winners ~127 min since open. */
+/** Soft late-session hint only — hard wall removed (starved afternoon emits to ~0). */
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
 
 export function contractNotionalUsd(input: {
@@ -114,13 +114,11 @@ export type LiveFlowQualityReject =
   | "high_rank_mega_flow"
   | "insufficient_filters"
   | "thin_notional"
-  | "notional_above_sweet"
   | "premium_too_high"
   | "premium_too_low"
   | "orb_extension_high"
   | "vol_oi_too_high_emit"
-  | "rank_too_high_emit"
-  | "session_too_late";
+  | "rank_too_high_emit";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -161,10 +159,6 @@ export function passesLiveAntiHedgeGate(input: {
   }
   if (hits >= 5 && notional > COND_MEGA_BLOCK_NOTIONAL) {
     return { ok: false, reason: "mega_block_hedge" };
-  }
-  // 4/5 mega-flow (e.g. GLD $493k) lost at -50%; winners cluster ≤$400k.
-  if (hits >= 4 && hits < 5 && notional > LIVE_EMIT_NOTIONAL_SWEET_MAX) {
-    return { ok: false, reason: "notional_above_sweet" };
   }
   if (volOi > COND_VOL_OI_MAX_RATIO && notional > COND_MEGA_BLOCK_NOTIONAL) {
     return { ok: false, reason: "extreme_vol_oi" };
@@ -266,14 +260,7 @@ export function passesLiveQualityEmitGate(input: {
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };
   }
-  const minsOpen = input.minsSinceOpenEt;
-  if (
-    minsOpen != null &&
-    Number.isFinite(Number(minsOpen)) &&
-    Number(minsOpen) > LIVE_MAX_MINS_SINCE_OPEN_ET
-  ) {
-    return { ok: false, reason: "session_too_late" };
-  }
+  // Session-time wall removed: alerts may emit at any time of the trading day.
 
   return passesLiveAntiHedgeGate(input);
 }

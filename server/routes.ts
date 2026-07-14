@@ -4504,7 +4504,7 @@ async function updateRealPriceState(): Promise<void> {
 
   // Lock ORB from Schwab 9:30–9:44 ET candles only.
   if (minutesSinceOpen >= 15) {
-    await fetchAndLockRealOrb(8);
+    await fetchAndLockRealOrb(24);
     const lockedCount = SYMBOLS.filter((s) => isSchwabOrbLocked(s)).length;
     realOrbFetched = lockedCount >= SYMBOLS.length;
     const sig = `${lockedCount}`;
@@ -5048,7 +5048,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
 
-    // Rank emit floor scales with hit count (3/5→50, 4/5→55, 5/5→58); see effectiveEmitFloor.
+    // Rank emit floor scales with hit count (3/5→45, 4/5→46, 5/5→55); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({

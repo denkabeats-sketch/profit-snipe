@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.36-schwab-orb-only";
+export const ALERT_SYSTEM_VERSION = "v3.37-emit-unclog";
 
 /**
  * Live alerts allowed per scanner tick. Raised from 1 so multiple distinct symbols that qualify
@@ -260,39 +260,30 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
 function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   const hits = filterHits != null ? Number(filterHits) : NaN;
   if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
-  if (hits >= 5) return 58;
-  if (hits >= 4) return 55;
-  if (hits >= 3) return 50;
+  if (hits >= 5) return 55;
+  if (hits >= 4) return 46;
+  if (hits >= 3) return 45;
   return STATIC_RANK_FLOOR;
 }
 
-/** After this many minutes since 9:30 ET, bump emit floor (late chop stopped out July 8). */
-const LIVE_LATE_DAY_PENALTY_MINS_ET = 150;
-const LIVE_LATE_DAY_FLOOR_BUMP = 5;
-
 /**
- * Hit-based emit floor (3/5→50, 4/5→55, 5/5→58). Raised from 46-tier to block marginal
- * rank-46 setups. After capital target, merges ctx.floor (≥55, typically 68). Late-day bump at 150m.
+ * Hit-based emit floor (3/5→45, 4/5→46, 5/5→55).
+ * Never merge the static 68 tier floor after the daily capital target — Jul 9's merge +
+ * LIVE_MAX_EMIT_RANK_SCORE=68 made post-target emits require score === 68 (Monday → 1 alert).
  */
 export function effectiveEmitFloor(
   trade: { filterHits?: number | null },
   ctx: RankThrottleContext,
-  opts?: { minutesSinceOpenEt?: number | null },
+  _opts?: { minutesSinceOpenEt?: number | null },
 ): number {
   let floor = filterHitsEmitFloor(trade.filterHits);
   const underDeploy = ctx.dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
   if (underDeploy) {
-    floor = Math.max(55, floor);
-  } else {
-    floor = Math.max(floor, 55, ctx.floor);
-    if (ctx.sentToday >= 12) floor += 2;
-    if (ctx.sentToday >= 20) floor += 4;
-    if (ctx.sentToday >= 23) floor += 6;
+    return Math.min(94, floor);
   }
-  const mins = opts?.minutesSinceOpenEt;
-  if (mins != null && Number.isFinite(Number(mins)) && Number(mins) >= LIVE_LATE_DAY_PENALTY_MINS_ET) {
-    floor += LIVE_LATE_DAY_FLOOR_BUMP;
-  }
+  if (ctx.sentToday >= 12) floor += 2;
+  if (ctx.sentToday >= 20) floor += 4;
+  if (ctx.sentToday >= 23) floor += 6;
   return Math.min(94, floor);
 }
 
@@ -458,14 +449,15 @@ export async function getRankThrottleContext(db: Db, etToday: string, _atMs: num
   }
 
   const underCapitalTarget = dailyCapitalUsed < MIN_CAPITAL_TARGET_USD;
-  let baseFloor = underCapitalTarget ? 55 : 68;
+  let baseFloor = underCapitalTarget ? 46 : 68;
   if (!underCapitalTarget) {
     if (sentToday >= 20) baseFloor += 4;
     if (sentToday >= 23) baseFloor += 6;
     const pressure = DAILY_CAPITAL_LIMIT_USD > 0 ? dailyCapitalUsed / DAILY_CAPITAL_LIMIT_USD : 0;
     baseFloor = Math.min(94, baseFloor + Math.min(12, Math.round(pressure * 12)));
   }
-  const floor = Math.max(55, Math.min(94, baseFloor));
+  // Reference floor for logs / legacy decideLiveRankEmit — live emit uses effectiveEmitFloor.
+  const floor = Math.max(46, Math.min(94, baseFloor));
 
   return {
     floor,
