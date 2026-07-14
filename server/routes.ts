@@ -6846,7 +6846,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     });
   });
 
-  // ORB status endpoint — fetch real 30-min bars and calculate actual ORB (pro/premium only)
+  // ORB status endpoint — memory/DB only. Never await Schwab sweeps here (that caused "signal timed out").
   app.get("/api/orb-status", async (req, res) => {
     const plan = sessionPlanFromDb(
       (req.user as { email?: string })?.email,
@@ -6856,10 +6856,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(403).json({ message: "ORB panel requires Pro or Premium plan" });
     }
     try {
-      await restoreOrbBoundsFast(getOrbFetchDate());
-      await updateRealPriceState();
-      lastPriceFetch = 0;
-      const currentPrices = await fetchLivePrices();
+      const etDate = getOrbFetchDate();
+      await restoreOrbBoundsFast(etDate);
+
+      // Prefer cached livePrices; only refresh if completely empty (scanner keeps them warm).
+      let currentPrices: Record<string, number> = { ...livePrices };
+      if (Object.keys(currentPrices).length === 0) {
+        try {
+          currentPrices = await fetchLivePrices();
+        } catch {
+          currentPrices = {};
+        }
+      }
 
       const result = [];
 
@@ -6900,15 +6908,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
         return b.distPct - a.distPct;
       });
-      const locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
-      if (result.length === 0 && locked > 0) {
-        console.warn(`ORB_STATUS_EMPTY locked=${locked} but no scanner bounds — check getOrbBoundsForScanner`);
-      } else if (result.length === 0 && getMarketMinutesSinceOpen() >= 15) {
-        console.warn("ORB_STATUS_EMPTY no bounds in memory — scheduling Schwab hydrate");
-        scheduleOrbSchwabHydration(getOrbFetchDate(), 20);
+      const locked = SYMBOLS.filter((s) => isSchwabOrbLocked(s)).length;
+      if (result.length === 0 && getMarketMinutesSinceOpen() >= 15) {
+        console.warn(`ORB_STATUS_EMPTY locked=${locked} — scheduling background Schwab hydrate`);
+        scheduleOrbSchwabHydration(etDate, 20);
       }
       res.json(result);
     } catch (err) {
+      console.error("ORB_STATUS_FAIL", String(err));
       res.status(500).json({ message: "Failed to fetch ORB status" });
     }
   });
