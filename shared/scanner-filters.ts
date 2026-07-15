@@ -53,7 +53,7 @@ export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
 /** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
 export const LIVE_MAX_EMIT_RANK_SCORE = 82;
 
-/** Soft late-session hint only — hard wall removed (starved afternoon emits to ~0). */
+/** Hard emit cutoff: 180 min after 9:30 ET → 12:30 PM ET — no new alerts after this. */
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
 
 export function contractNotionalUsd(input: {
@@ -118,7 +118,8 @@ export type LiveFlowQualityReject =
   | "premium_too_low"
   | "orb_extension_high"
   | "vol_oi_too_high_emit"
-  | "rank_too_high_emit";
+  | "rank_too_high_emit"
+  | "late_session";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -262,7 +263,13 @@ export function passesLiveQualityEmitGate(input: {
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };
   }
-  // Session-time wall removed: alerts may emit at any time of the trading day.
+  const minsOpen =
+    input.minsSinceOpenEt != null && Number.isFinite(Number(input.minsSinceOpenEt))
+      ? Number(input.minsSinceOpenEt)
+      : null;
+  if (minsOpen != null && minsOpen > LIVE_MAX_MINS_SINCE_OPEN_ET) {
+    return { ok: false, reason: "late_session" };
+  }
 
   return passesLiveAntiHedgeGate(input);
 }
