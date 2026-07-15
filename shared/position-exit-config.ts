@@ -4,17 +4,19 @@
  *
  * Intended flow (defaults below):
  *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — premium touches adverse extreme for the bar.
- *   2. Pre-trail bank: peak reached POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%) but trailing not armed yet;
- *      exit when close retraces through +20% (lock profit).
- *   3. Trailing arms after peak ≥ POSITION_TRAIL_ACTIVATE_PCT (+25%); then exit when profit
- *      gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
- *      Any profit-taking exit is booked at least POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%) — never below.
+ *   2. Pre-trail bank: peak reached POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20% single / +30% debit spread)
+ *      but trailing not armed yet; exit when close retraces through that bank level.
+ *   3. Trailing arms after peak ≥ POSITION_TRAIL_ACTIVATE_PCT (+25% single / +35% debit spread); then exit
+ *      when profit gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
+ *      TARGET exits never fire while live P&L is below the bank floor (spreads ≥ +30%).
  *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
- *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this
+ *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this (singles)
  *   POSITION_TRAIL_DRAWDOWN_PCT    default 5    — exit when current ≤ peak − this (percentage points)
- *   POSITION_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — only while peak < trail arm: bank on retrace through this % (never arms if peak reached trail activate first)
+ *   POSITION_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — singles bank level / TARGET floor
+ *   POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT default 30 — debit-spread bank / TARGET floor
+ *   POSITION_SPREAD_TRAIL_ACTIVATE_PCT default 35 — debit-spread trail arm
  *   POSITION_FIXED_TAKE_PROFIT_PCT unset       — optional extra fixed TP (rare); pre-trail bank is separate
  *   POSITION_MAX_HOLD_DAYS          default 13
  *   POSITION_DISABLE_TRAILING_EXIT  true/1     — only stop-loss / expiry / manual (no trail)

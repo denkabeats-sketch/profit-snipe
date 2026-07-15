@@ -33,6 +33,8 @@ import {
   debitSpreadNaturalNet,
   creditSpreadNaturalNet,
   debitSpreadMidNet,
+  debitSpreadLiveMark,
+  debitSpreadJournalMark,
   validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
@@ -121,7 +123,7 @@ const SYMBOLS = [
 
 /** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
- * Sideways emit suppression: LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
+ * Sideways emit suppression: opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
@@ -861,11 +863,16 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
     }
   }
 }
+const IS_PRODUCTION_DEPLOY = process.env.NODE_ENV === "production";
 type BrokerMode = "paper" | "live";
-const BROKER_MODE: BrokerMode = String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live" ? "live" : "paper";
-/** Must be the literal string "true" with BROKER_MODE=live to submit real Schwab orders from alerts. */
-const ALLOW_LIVE_ORDERS = process.env.ALLOW_LIVE_ORDERS === "true";
-/** Live Schwab order path — both env vars required; no implicit enable. */
+/** Production: live Schwab orders cannot be disabled by env drift. */
+const BROKER_MODE: BrokerMode = IS_PRODUCTION_DEPLOY
+  ? "live"
+  : String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live"
+    ? "live"
+    : "paper";
+const ALLOW_LIVE_ORDERS = IS_PRODUCTION_DEPLOY || process.env.ALLOW_LIVE_ORDERS === "true";
+/** Live Schwab order path — both env vars required; production always on. */
 const LIVE_SCHWAB_ORDERS_ENABLED = BROKER_MODE === "live" && ALLOW_LIVE_ORDERS;
 /** Live broker contract count — defaults to 1; alert book sizing must not flow to Schwab. */
 const SCHWAB_ORDER_CONTRACTS = Math.max(
@@ -914,6 +921,8 @@ const RUNTIME_STATE_TABLE = "app_runtime_state";
 const RUN_START_KEY = "backtest_run_started_at";
 /** YYYY-MM-DD (America/New_York) for which we already ran the destructive ET session reset — shared across dynos. */
 const SESSION_ET_RESET_KEY = "last_et_session_reset_ymd";
+/** Persisted ORB high/low per symbol for the ET session — survives deploy restarts. */
+const ORB_SNAPSHOT_KEY = "orb_snapshot_v1";
 const SCHWAB_TOKEN_KEY_PREFIX = "schwab_tokens_user_";
 const SCHWAB_PAPER_TOKEN_KEY_PREFIX = "schwab_paper_tokens_user_";
 async function recordPaperOrder(order: PaperOrder) {
@@ -963,8 +972,8 @@ async function getValidSchwabTokensForUserGlobal(
 }
 
 async function resolveSchwabExecUserIdAsync(): Promise<number> {
-  const envRaw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
-  if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
+  const execId = schwabExecUserIdFromEnv();
+  if (execId != null) return execId;
   const traderApp = resolveSchwabTraderAppKind();
   await hydrateSchwabTokenMapFromState(traderApp);
   const map = getSchwabTokenMap(traderApp);
@@ -972,6 +981,40 @@ async function resolveSchwabExecUserIdAsync(): Promise<number> {
     if (Number.isFinite(userId) && userId > 0) return userId;
   }
   return 0;
+}
+
+function schwabExecUserIdFromEnv(): number | null {
+  const envRaw = Number(process.env.SCHWAB_EXEC_USER_ID ?? "");
+  if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
+  return null;
+}
+
+/** Schwab OAuth (MD + trader apps) is server-side only — not customer self-serve. */
+function canUserConnectSchwabOAuth(user: { id?: number; email?: string | null }): boolean {
+  const execId = schwabExecUserIdFromEnv();
+  if (execId != null) return Number(user.id) === execId;
+  return isAdminEmail(user.email ?? "");
+}
+
+async function warmSchwabExecTokensOnStartup(): Promise<void> {
+  const execId = schwabExecUserIdFromEnv();
+  if (execId == null) return;
+  for (const app of ["default", "paper"] as SchwabAppKind[]) {
+    await hydrateSchwabTokenMapFromState(app);
+    const map = getSchwabTokenMap(app);
+    const tok = map.get(execId);
+    if (!tok?.refreshToken) continue;
+    try {
+      const refreshed = await refreshSchwabTokensTopLevelLocked(execId, app, tok, "proactive");
+      map.set(execId, refreshed);
+      await saveSchwabTokensForUser(execId, refreshed, app);
+      console.warn(
+        `Schwab exec token warm ok user=${execId} app=${app} expiresAt=${new Date(refreshed.expiresAt).toISOString()}`,
+      );
+    } catch (err) {
+      console.error(`Schwab exec token warm failed user=${execId} app=${app}:`, err);
+    }
+  }
 }
 
 async function resolveSchwabAccountHash(
@@ -4056,7 +4099,7 @@ async function evaluateSidewaysPreTradeFilter(params: {
   score: number;
 }): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
   const { trade, score } = params;
-  /** Strict sideways veto (ORB extension / 5m confirmations) opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1; default does not suppress emits. */
+  /** Strict sideways veto (ORB extension / 5m confirmations) opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1. */
   if (process.env.LIVE_SIDEWAYS_EMIT_GUARD !== "1") {
     return { blocked: false, marketCondition: "TRENDING" };
   }
@@ -4146,6 +4189,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
             console.error(`STARTUP_REHYDRATE_FAILURE ${String(e)}`);
           }
         }
+        await restoreOrbSnapshotFromDb(getOrbFetchDate());
         return;
       }
 
@@ -4179,6 +4223,12 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       Object.keys(realSessLow).forEach((k) => delete realSessLow[k]);
 
       try {
+        await setRuntimeStateValue(ORB_SNAPSHOT_KEY, JSON.stringify({ etDate, symbols: {} } satisfies OrbSnapshotPayload));
+      } catch (e) {
+        console.warn(`ORB_SNAPSHOT_CLEAR_FAIL ${String(e)}`);
+      }
+
+      try {
         await setRuntimeStateValue(SESSION_ET_RESET_KEY, etDate);
       } catch (e) {
         console.warn(`ET_SESSION_RESET db write failed (non-fatal): ${String(e)}`);
@@ -4210,60 +4260,99 @@ function isOrbLockedSymbol(symbol: string): boolean {
   );
 }
 
-/** Same bounds the ORB status endpoint uses: locked Schwab/session ORB, or opening-window tick accumulation. */
+type OrbSnapshotPayload = {
+  etDate: string;
+  symbols: Record<string, { high: number; low: number; schwab: true }>;
+};
+
+function isSchwabOrbLocked(symbol: string): boolean {
+  return lockedOrbSchwab[symbol] === true && isOrbLockedSymbol(symbol);
+}
+
+function applyOrbBounds(symbol: string, high: number, low: number, fromSchwab = false): void {
+  if (!Number.isFinite(high) || !Number.isFinite(low) || high <= 0 || low <= 0 || high < low) return;
+  lockedOrbHigh[symbol] = high;
+  lockedOrbLow[symbol] = low;
+  if (fromSchwab) lockedOrbSchwab[symbol] = true;
+}
+
+async function restoreOrbSnapshotFromDb(etDate: string): Promise<number> {
+  try {
+    const raw = await getRuntimeStateValue(ORB_SNAPSHOT_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as OrbSnapshotPayload;
+    if (parsed.etDate !== etDate || !parsed.symbols) return 0;
+    let n = 0;
+    for (const [sym, bounds] of Object.entries(parsed.symbols)) {
+      if (!bounds || bounds.schwab !== true) continue;
+      if (!Number.isFinite(bounds.high) || !Number.isFinite(bounds.low)) continue;
+      if (bounds.high <= 0 || bounds.low <= 0 || bounds.high < bounds.low) continue;
+      applyOrbBounds(sym, bounds.high, bounds.low, true);
+      n++;
+    }
+    if (n > 0) {
+      console.warn(`ORB_RESTORE from_db et=${etDate} symbols=${n}`);
+    }
+    return n;
+  } catch (e) {
+    console.warn(`ORB_RESTORE_FAIL ${String(e)}`);
+    return 0;
+  }
+}
+
+let lastOrbPersistAt = 0;
+async function persistOrbSnapshotToDb(etDate: string, force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastOrbPersistAt < 30_000) return;
+  const symbols: Record<string, { high: number; low: number; schwab: true }> = {};
+  for (const s of SYMBOLS) {
+    if (!isSchwabOrbLocked(s)) continue;
+    symbols[s] = { high: lockedOrbHigh[s]!, low: lockedOrbLow[s]!, schwab: true };
+  }
+  if (Object.keys(symbols).length === 0) return;
+  try {
+    const payload: OrbSnapshotPayload = { etDate, symbols };
+    await setRuntimeStateValue(ORB_SNAPSHOT_KEY, JSON.stringify(payload));
+    lastOrbPersistAt = now;
+  } catch (e) {
+    console.warn(`ORB_PERSIST_FAIL ${String(e)}`);
+  }
+}
+
+/** Rehydrate in-memory ORB from DB only (fast — safe on HTTP hot paths). */
+async function restoreOrbBoundsFast(etDate: string): Promise<number> {
+  return restoreOrbSnapshotFromDb(etDate);
+}
+
+let orbSchwabFetchTail: Promise<void> = Promise.resolve();
+let lastFullOrbSchwabSweepAt = 0;
+
+/** Background Schwab ORB lock — rate-limited; never block orb-status / scanner on full 80-symbol sweep. */
+function scheduleOrbSchwabHydration(etDate: string, maxSymbols = 10): void {
+  const locked = SYMBOLS.filter((s) => isSchwabOrbLocked(s)).length;
+  if (locked >= SYMBOLS.length) return;
+  const now = Date.now();
+  const fullSweepDue = now - lastFullOrbSchwabSweepAt > 90_000;
+  const batchCap = fullSweepDue ? SYMBOLS.length : maxSymbols;
+  orbSchwabFetchTail = orbSchwabFetchTail.then(async () => {
+    try {
+      const mins = getMarketMinutesSinceOpen();
+      if (mins < 15) return;
+      const added = await fetchAndLockRealOrb(batchCap);
+      if (added > 0 || fullSweepDue) {
+        await persistOrbSnapshotToDb(etDate, added > 0);
+      }
+      if (fullSweepDue) lastFullOrbSchwabSweepAt = Date.now();
+    } catch (e) {
+      console.warn(`ORB_SCHWAB_HYDRATE_FAIL ${String(e)}`);
+    }
+  });
+}
+
+/** Scanner + alerts: Schwab 9:30–9:44 ET candles only — no tick/session fallbacks. */
 function getOrbBoundsForScanner(symbol: string): { high: number; low: number } | null {
-  if (isOrbLockedSymbol(symbol)) {
-    return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
-  }
-  return orbBoundsFromRuntimeMaps(symbol);
-}
-
-/** Prefer Schwab candle ORB when available; until then retry. Live tick accumulation may fill gaps. */
-function promoteOrbFromLiveAccum(minutesSinceOpen: number): number {
-  if (minutesSinceOpen < 15) return 0;
-  let n = 0;
-  for (const symbol of SYMBOLS) {
-    if (lockedOrbSchwab[symbol]) continue;
-    const h = orbOpenHigh[symbol];
-    const l = orbOpenLow[symbol];
-    if (
-      typeof h !== "number" ||
-      typeof l !== "number" ||
-      !Number.isFinite(h) ||
-      !Number.isFinite(l) ||
-      h < l
-    ) {
-      continue;
-    }
-    lockedOrbHigh[symbol] = h;
-    lockedOrbLow[symbol] = l;
-    n++;
-  }
-  return n;
-}
-
-/** ORB tracker panel — must read the same runtime maps as the scanner (not only Schwab poll). */
-function orbBoundsFromRuntimeMaps(symbol: string): { high: number; low: number } | null {
-  if (isOrbLockedSymbol(symbol)) {
-    return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
-  }
-  const mins = getMarketMinutesSinceOpen();
-  if (mins >= 0 && mins <= 14) {
-    const h = orbOpenHigh[symbol];
-    const l = orbOpenLow[symbol];
-    if (
-      typeof h === "number" &&
-      typeof l === "number" &&
-      Number.isFinite(h) &&
-      Number.isFinite(l) &&
-      h > 0 &&
-      l > 0 &&
-      h >= l
-    ) {
-      return { high: h, low: l };
-    }
-  }
-  return null;
+  if (!isSchwabOrbLocked(symbol)) return null;
+  return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
 }
 
 async function fetchSchwabOpeningRangeHlForTracker(symbol: string, etDate: string): Promise<{ high: number; low: number } | null> {
@@ -4300,18 +4389,29 @@ async function fetchSchwabOpeningRangeHlForTracker(symbol: string, etDate: strin
 }
 
 async function resolveOrbBoundsForOrbTracker(symbol: string, etDate: string): Promise<{ high: number; low: number } | null> {
-  const rt = orbBoundsFromRuntimeMaps(symbol);
-  if (rt) return rt;
-  return fetchSchwabOpeningRangeHlForTracker(symbol, etDate);
+  if (isSchwabOrbLocked(symbol)) {
+    return { high: lockedOrbHigh[symbol]!, low: lockedOrbLow[symbol]! };
+  }
+  const schwab = await fetchSchwabOpeningRangeHlForTracker(symbol, etDate);
+  if (schwab) {
+    applyOrbBounds(symbol, schwab.high, schwab.low, true);
+    void persistOrbSnapshotToDb(etDate);
+    return schwab;
+  }
+  return null;
 }
 
-async function fetchAndLockRealOrb(): Promise<number> {
+async function fetchAndLockRealOrb(maxSymbols = SYMBOLS.length): Promise<number> {
   const etDate = getOrbFetchDate();
   const start = etWallTimeToUtcMs(etDate, 9, 25);
   const end = etWallTimeToUtcMs(etDate, 10, 35);
   let locked = 0;
+  let attempted = 0;
   for (const symbol of SYMBOLS) {
+    if (locked >= maxSymbols) break;
+    if (isSchwabOrbLocked(symbol)) continue;
     if (lockedOrbSchwab[symbol]) continue;
+    attempted++;
     try {
       const params = new URLSearchParams({
         symbol: symbol.toUpperCase(),
@@ -4343,14 +4443,18 @@ async function fetchAndLockRealOrb(): Promise<number> {
           orbL > 0 &&
           orbL <= orbH
         ) {
-          lockedOrbHigh[symbol] = orbH;
-          lockedOrbLow[symbol]  = orbL;
-          lockedOrbSchwab[symbol] = true;
+          applyOrbBounds(symbol, orbH, orbL, true);
           locked++;
         }
       }
       await sleep(150);
     } catch {}
+  }
+  if (locked > 0) {
+    void persistOrbSnapshotToDb(etDate);
+  }
+  if (attempted > 0 && locked === 0) {
+    console.warn(`ORB_SCHWAB_BATCH attempted=${attempted} locked=0 et=${etDate}`);
   }
   return locked;
 }
@@ -4360,6 +4464,8 @@ async function updateRealPriceState(): Promise<void> {
   if (minutesSinceOpen < 0) return;
 
   await performEtSessionResetIfNeeded();
+  const etDate = getOrbFetchDate();
+  await restoreOrbBoundsFast(etDate);
 
   const prices = await fetchLivePrices();
 
@@ -4397,31 +4503,10 @@ async function updateRealPriceState(): Promise<void> {
     }
   }
 
-  // Lock ORB from Schwab 9:30–9:44 ET candles; accumulate above fills symbols until Schwab confirms.
+  // Lock ORB from Schwab 9:30–9:44 ET candles only.
   if (minutesSinceOpen >= 15) {
-    await fetchAndLockRealOrb();
-    promoteOrbFromLiveAccum(minutesSinceOpen);
-    // Last resort only when opening-window ticks + Schwab are missing — use session hi/lo WITHOUT
-    // inflating vs open (prior Math.max(high, open*1.001) corrupted breakouts vs true ORB).
-    for (const symbol of SYMBOLS) {
-      if (isOrbLockedSymbol(symbol)) continue;
-      const h = realSessHigh[symbol];
-      const l = realSessLow[symbol];
-      if (
-        typeof h !== "number" ||
-        typeof l !== "number" ||
-        !Number.isFinite(h) ||
-        !Number.isFinite(l) ||
-        h <= 0 ||
-        l <= 0 ||
-        h < l
-      ) {
-        continue;
-      }
-      lockedOrbHigh[symbol] = h;
-      lockedOrbLow[symbol] = l;
-    }
-    const lockedCount = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+    await fetchAndLockRealOrb(8);
+    const lockedCount = SYMBOLS.filter((s) => isSchwabOrbLocked(s)).length;
     realOrbFetched = lockedCount >= SYMBOLS.length;
     const sig = `${lockedCount}`;
     const tNow = Date.now();
@@ -4429,6 +4514,8 @@ async function updateRealPriceState(): Promise<void> {
       lastOrbLockLogged = { t: tNow, sig };
       console.warn(`ORB_LOCK locked=${lockedCount}/${SYMBOLS.length}`);
     }
+    void persistOrbSnapshotToDb(etDate);
+    scheduleOrbSchwabHydration(etDate, 12);
   }
 
   // Update consecutive-tick breakout counters from real prices
@@ -4436,7 +4523,7 @@ async function updateRealPriceState(): Promise<void> {
     const orbH = lockedOrbHigh[symbol];
     const orbL = lockedOrbLow[symbol];
     const p = prices[symbol];
-    if (!isOrbLockedSymbol(symbol) || !p) continue;
+    if (!isSchwabOrbLocked(symbol) || !p) continue;
     if (p > orbH) {
       ticksAboveOrb[symbol] = (ticksAboveOrb[symbol] ?? 0) + 1;
       ticksBelowOrb[symbol] = 0;
@@ -4477,6 +4564,21 @@ const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
 let lastScannerCycleAt = 0;
+/** Last scan pipeline tally — exposed on /api/debug/scanner so we can see why alerts are silent. */
+let lastScannerDiag: {
+  at: number;
+  qualified: number;
+  symbols: string;
+  blocks: Record<string, number>;
+} | null = null;
+/** Last emit-loop rejects — why qualified symbols never become alerts. */
+let lastEmitDiag: {
+  at: number;
+  qualified: number;
+  emitted: number;
+  rejects: Record<string, number>;
+  detail: string[];
+} | null = null;
 /** Rotates which symbol is processed first each scan so `SYMBOLS` order does not always favor the front of the list. */
 let scannerSymbolOrderRotation = 0;
 /** When admin archives alerts via /api/trades/clear — used to block stale/synthetic bar replay. */
@@ -4618,6 +4720,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   lastScannerCycleAt = Date.now();
   const now = Date.now();
   pruneLiveEmitMemory(now);
+  await restoreOrbBoundsFast(getOrbFetchDate());
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
   let cooldownLastEmitBySymbol = new Map<string, number>();
@@ -4728,7 +4831,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       const b = emptyScannerBlockTally();
       let sigDelta = 0;
 
-    // ── ORB GATE: same bounds as ORB tracker (locked or opening-range ticks via `getOrbBoundsForScanner`).
+    // ── ORB GATE: Schwab locked 9:30–9:44 bounds only (same as tracker).
     const ob = getOrbBoundsForScanner(symbol);
     if (!ob || !(ob.high > 0) || !(ob.low > 0) || ob.high < ob.low) {
       b.noBar++;
@@ -4961,7 +5064,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
 
-    // Rank emit floor scales with hit count (3/5→45, 4/5→46, 5/5→55); see effectiveEmitFloor.
+    // Rank emit floor scales with hit count (4/5→50, 5/5→55); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({
@@ -5058,7 +5161,25 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     mergeScannerBlockTally(blocked, pr.b);
   }
 
+  lastScannerDiag = {
+    at: Date.now(),
+    qualified: trades.length,
+    symbols:
+      trades.length === 0
+        ? "none"
+        : trades
+            .map((t) => `${String(t.symbol).toUpperCase()}_${String(t.optionType).toUpperCase().startsWith("P") ? "P" : "C"}`)
+            .join(","),
+    blocks: { ...blocked },
+  };
   if (trades.length === 0) {
+    const top = Object.entries(blocked)
+      .filter(([, n]) => n > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([k, n]) => `${k}=${n}`)
+      .join(" ");
+    if (top) console.warn(`SCAN_BLOCKS ${top}`);
     return [];
   }
   return trades;
@@ -5664,6 +5785,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   `);
   await ensureRuntimeStateTable();
   void hydrateSchwabCloseSubmittedAlertIds();
+  void warmSchwabExecTokensOnStartup();
 
   // Schwab token proactively refresh loop (keeps long-running scanners stable).
   // Refreshes only when tokens are within `SCHWAB_TOKEN_REFRESH_BUFFER_MS` of expiry.
@@ -5671,6 +5793,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     // Fire-and-forget, but we still log failures.
     void (async () => {
       try {
+        const execId = schwabExecUserIdFromEnv();
         await hydrateSchwabTokenMapFromState("default");
         await hydrateSchwabTokenMapFromState("paper");
         const now = Date.now();
@@ -5680,6 +5803,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ];
         for (const src of sources) {
           for (const [userId, tok] of src.map.entries()) {
+            if (execId != null && userId !== execId) continue;
             if (!tok.refreshToken) continue;
             if (now < tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) continue;
             const refreshed = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "background");
@@ -5777,6 +5901,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/strategy/exit-settings", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ ok: false, message: "Not logged in" });
     const c = resolvePositionExitConfig();
+    const spreadPreTrail = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
+    const spreadTrailArm = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
     res.json({
       ok: true,
       stopLossPct: c.stopLossPct,
@@ -5784,6 +5910,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       trailDrawdownPct: c.trailDrawdownPct,
       preTrailTakeProfitPct: c.preTrailTakeProfitPct,
       minTakeProfitExitPct: minTakeProfitExitPct(c),
+      /** Debit-spread TARGET floor / trail arm (CRM closed ~25% under the +30% floor before the guard). */
+      spreadPreTrailTakeProfitPct: Number.isFinite(spreadPreTrail) ? spreadPreTrail : 30,
+      spreadTrailActivatePct: Number.isFinite(spreadTrailArm) ? spreadTrailArm : 35,
       fixedTakeProfitPct: c.fixedTakeProfitPct,
       maxHoldDays: c.maxHoldDays,
       trailingDisabled: c.trailingDisabled,
@@ -6123,6 +6252,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/auth/schwab/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const u = req.user as { id: number; email?: string };
+    if (!canUserConnectSchwabOAuth(u)) {
+      return res.status(403).json({ message: "Schwab connection is not available for this account" });
+    }
     const { clientId, redirectUri } = getSchwabOAuthEnv("default");
     if (!clientId || !redirectUri) {
       const missing = [
@@ -6144,6 +6277,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/auth/schwab-paper/login", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    const u = req.user as { id: number; email?: string };
+    if (!canUserConnectSchwabOAuth(u)) {
+      return res.status(403).json({ message: "Schwab connection is not available for this account" });
+    }
     const { clientId, redirectUri } = getSchwabOAuthEnv("paper");
     if (!clientId || !redirectUri) {
       const missing = [
@@ -6175,6 +6312,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     pendingSchwabStates.delete(state);
     if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
       return res.status(400).json({ message: "Invalid/expired Schwab state" });
+    }
+    if (!canUserConnectSchwabOAuth({ id: pending.userId })) {
+      return res.status(403).json({ message: "Schwab connection is not available for this account" });
     }
     try {
       // Keep Schwab apps strictly separated: authorization codes are app-specific
@@ -6663,8 +6803,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         realSessLow[symbol]  = open;
       }
       if (minsElapsed >= 15) {
-        updateRealPriceState().then(() =>
-          console.log(`📐 ORB initialized from real bars for ${SYMBOLS.length} symbols (${Math.round(minsElapsed)} min into session)`));
+        void restoreOrbBoundsFast(getOrbFetchDate()).then(() =>
+          updateRealPriceState().then(() =>
+            console.log(`📐 ORB initialized from real bars for ${SYMBOLS.length} symbols (${Math.round(minsElapsed)} min into session)`),
+          ),
+        );
+      } else {
+        void restoreOrbBoundsFast(getOrbFetchDate());
       }
     } catch (err) {
       console.error("Startup price init error:", err);
@@ -6715,7 +6860,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     });
   });
 
-  // ORB status endpoint — fetch real 30-min bars and calculate actual ORB (pro/premium only)
+  // ORB status endpoint — memory/DB only. Never await Schwab sweeps here (that caused "signal timed out").
   app.get("/api/orb-status", async (req, res) => {
     const plan = sessionPlanFromDb(
       (req.user as { email?: string })?.email,
@@ -6725,21 +6870,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return res.status(403).json({ message: "ORB panel requires Pro or Premium plan" });
     }
     try {
-      await updateRealPriceState();
-      // Force a fresh price fetch for every ORB status request so the UI
-      // cards always reflect current prices, even if the cached prices
-      // are still within PRICE_TTL from other server activity.
-      lastPriceFetch = 0;
-      const currentPrices = await fetchLivePrices();
-      
       const etDate = getOrbFetchDate();
+      await restoreOrbBoundsFast(etDate);
+
+      // Prefer cached livePrices; only refresh if completely empty (scanner keeps them warm).
+      let currentPrices: Record<string, number> = { ...livePrices };
+      if (Object.keys(currentPrices).length === 0) {
+        try {
+          currentPrices = await fetchLivePrices();
+        } catch {
+          currentPrices = {};
+        }
+      }
 
       const result = [];
 
       for (const symbol of SYMBOLS) {
         const current = currentPrices[symbol] ?? null;
 
-        const bounds = await resolveOrbBoundsForOrbTracker(symbol, etDate);
+        const bounds = getOrbBoundsForScanner(symbol);
         if (!bounds) continue;
 
         const orbHigh = bounds.high;
@@ -6773,8 +6922,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
         return b.distPct - a.distPct;
       });
+      const locked = SYMBOLS.filter((s) => isSchwabOrbLocked(s)).length;
+      if (result.length === 0 && getMarketMinutesSinceOpen() >= 15) {
+        console.warn(`ORB_STATUS_EMPTY locked=${locked} — scheduling background Schwab hydrate`);
+        scheduleOrbSchwabHydration(etDate, 20);
+      }
       res.json(result);
     } catch (err) {
+      console.error("ORB_STATUS_FAIL", String(err));
       res.status(500).json({ message: "Failed to fetch ORB status" });
     }
   });
@@ -7210,6 +7365,15 @@ async function buildEmitTradeWithExecution(
     if (scannerTickRunning) return;
     scannerTickRunning = true;
     let emittedThisTick = 0;
+    const emitRejects: Record<string, number> = {};
+    const emitDetail: string[] = [];
+    let qualifiedCount = 0;
+    const bumpReject = (reason: string, symbol: string, extra = "") => {
+      emitRejects[reason] = (emitRejects[reason] ?? 0) + 1;
+      if (emitDetail.length < 12) {
+        emitDetail.push(`${symbol}:${reason}${extra ? `:${extra}` : ""}`);
+      }
+    };
     try {
       pruneLiveEmitMemory();
       console.warn("SCANNER_TICK");
@@ -7226,6 +7390,7 @@ async function buildEmitTradeWithExecution(
 
       const etNow = todayET();
       const qualifiedTrades = await generateQualifiedTrades();
+      qualifiedCount = qualifiedTrades.length;
       const symDirFull =
         qualifiedTrades.length === 0
           ? "none"
@@ -7241,6 +7406,7 @@ async function buildEmitTradeWithExecution(
         isRankedAlertSpacingBlocked(paceCtx.lastAlertAtMs, paceNow, paceCtx.dailyCapitalUsed)
       ) {
         const since = paceCtx.lastAlertAtMs != null ? paceNow - paceCtx.lastAlertAtMs : 0;
+        bumpReject("pace_wait", "ALL", `since=${since}`);
         console.warn(
           `SCAN_PACE_WAIT ms_since_last=${since} need=${minMsBetweenRankedAlerts(paceCtx.dailyCapitalUsed)} capital=$${paceCtx.dailyCapitalUsed.toFixed(0)} target=$${MIN_CAPITAL_TARGET_USD}`,
         );
@@ -7266,6 +7432,7 @@ async function buildEmitTradeWithExecution(
         const emitSym = String(trade.symbol ?? "").toUpperCase();
         const emitDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
         if (openSymDirKeys.has(`${emitSym}_${emitDir}`)) {
+          bumpReject("open_position", emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=open_position hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7279,6 +7446,7 @@ async function buildEmitTradeWithExecution(
           (await quoteDebitSpreadForAlert(execTrade as any));
 
         if (liveOpenDebitSpreadOnly() && !spreadResolved.usedDebitSpread) {
+          bumpReject("spread_quote_required", emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=spread_quote_required hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7322,6 +7490,7 @@ async function buildEmitTradeWithExecution(
           minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
         });
         if (!flowGate.ok) {
+          bumpReject(`flow_${flowGate.reason}`, emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=flow_quality_${flowGate.reason} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7343,6 +7512,7 @@ async function buildEmitTradeWithExecution(
           score: ranked.score,
         });
         if (sideways.blocked) {
+          bumpReject(`sideways_${sideways.reason ?? "blocked"}`, emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=sideways_filter hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score} detail=${sideways.reason ?? ""}`,
           );
@@ -7370,6 +7540,7 @@ async function buildEmitTradeWithExecution(
         );
 
         if (!ev.ok) {
+          bumpReject(String(ev.reason ?? "emit_block"), emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=${ev.reason} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7388,6 +7559,7 @@ async function buildEmitTradeWithExecution(
 
         const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
         if (!reservation.ok) {
+          bumpReject("capital_limit", emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=capital_limit hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7430,6 +7602,7 @@ async function buildEmitTradeWithExecution(
             (execTrade.filterHits || 5) < 5,
           );
           if (!committed) {
+            bumpReject("alert_commit_skip", emitSym);
             console.warn(
               `REJECT_REASON symbol=${trade.symbol} reason=alert_commit_skip hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
             );
@@ -7451,6 +7624,13 @@ async function buildEmitTradeWithExecution(
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
     } finally {
+      lastEmitDiag = {
+        at: Date.now(),
+        qualified: qualifiedCount,
+        emitted: emittedThisTick,
+        rejects: { ...emitRejects },
+        detail: [...emitDetail],
+      };
       scannerTickRunning = false;
       if (scannerChainCache.size > SCANNER_CHAIN_CACHE_MAX) {
         scannerChainCache.clear();
@@ -7585,6 +7765,15 @@ async function buildEmitTradeWithExecution(
       for (const p of rows) {
         const pid = Number(p.id);
         if (!Number.isFinite(pid)) continue;
+        const aid = Number(p.alertId ?? 0);
+        if (Number.isFinite(aid) && aid > 0) {
+          await hydrateShortStrikeFromAlert({
+            id: pid,
+            alertId: aid,
+            shortStrikePrice: p.shortStrikePrice,
+          });
+          if (liveDebitSpreadShortKByPositionId.has(pid)) continue;
+        }
         const sk = await resolveDebitSpreadShortKForOpenPosition({
           id: pid,
           symbol: String(p.symbol ?? ""),
@@ -7705,8 +7894,37 @@ async function buildEmitTradeWithExecution(
     return [buildOccTicker(symbol, strike, expiry, pos.optionType as string)];
   }
 
+  async function hydrateShortStrikeFromAlert(pos: {
+    id: number;
+    alertId?: number | null;
+    shortStrikePrice?: string | null;
+  }): Promise<void> {
+    if (resolveShortStrikeSync(pos) != null) return;
+    const aid = Number(pos.alertId ?? 0);
+    if (!Number.isFinite(aid) || aid <= 0) return;
+    try {
+      const [row] = await db
+        .select({ shortStrike: optionTrades.shortStrikePrice })
+        .from(optionTrades)
+        .where(eq(optionTrades.id, aid))
+        .limit(1);
+      const sk = parseFloat(String(row?.shortStrike ?? ""));
+      if (!Number.isFinite(sk) || sk <= 0) return;
+      liveDebitSpreadShortKByPositionId.set(pos.id, sk);
+      if (pos.shortStrikePrice == null || String(pos.shortStrikePrice).trim() === "") {
+        await db
+          .update(backtestPositions)
+          .set({ shortStrikePrice: sk.toFixed(2) })
+          .where(eq(backtestPositions.id, pos.id));
+      }
+    } catch {
+      /* best-effort */
+    }
+  }
+
   async function ensureSpreadShortStrikesResolved(open: Array<{
     id: number;
+    alertId?: number | null;
     symbol: string;
     strikePrice?: string | null;
     expirationDate?: string | null;
@@ -7718,6 +7936,8 @@ async function buildEmitTradeWithExecution(
   }>): Promise<void> {
     for (const pos of open) {
       if (!isSpreadPosition(pos)) continue;
+      if (resolveShortStrikeSync(pos) != null) continue;
+      await hydrateShortStrikeFromAlert(pos);
       if (resolveShortStrikeSync(pos) != null) continue;
       await resolveDebitSpreadShortKForOpenPosition({
         id: Number(pos.id),
@@ -7829,10 +8049,15 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const naturalNet = debitSpreadNaturalNet(longLeg, shortLeg);
-      if (naturalNet == null || !(naturalNet > 0)) {
+      // Entry is natural debit (long ask − short bid). Marking mid/exit vs that basis
+      // is what made opens print −10% / −30% instantly — already fixed once (da34f8f),
+      // re-broken by live-mark MTM (6fd25d5). Journal must keep one unit.
+      const liveMark = debitSpreadJournalMark(longLeg, shortLeg);
+      if (liveMark == null || !(liveMark > 0)) {
         console.warn(
-          `SPREAD_NATURAL_NET_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} longAsk=${longLeg?.ask ?? "-"} shortBid=${shortLeg?.bid ?? "-"}`,
+          `SPREAD_JOURNAL_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
+            `long[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"}] ` +
+            `short[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"}]`,
         );
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
@@ -7846,16 +8071,18 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const pnlSpreadPct = ((naturalNet - entryPremium) / entryPremium) * 100;
+      const pnlSpreadPct = ((liveMark - entryPremium) / entryPremium) * 100;
       if (POSITION_UPDATE_TRACE) {
+        const mtm = debitSpreadLiveMark(longLeg, shortLeg);
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_natural ` +
-            `long=${strike}[bid=${longLeg.bid ?? "-"} ask=${longLeg.ask ?? "-"}] ` +
-            `short=${shortK}[bid=${shortLeg.bid ?? "-"} ask=${shortLeg.ask ?? "-"}] ` +
-            `net=${Number(naturalNet).toFixed(4)} basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
+          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_journal_natural ` +
+            `long=${strike}[bid=${longLeg.bid ?? "-"} ask=${longLeg.ask ?? "-"} mark=${longLeg.mark ?? "-"}] ` +
+            `short=${shortK}[bid=${shortLeg.bid ?? "-"} ask=${shortLeg.ask ?? "-"} mark=${shortLeg.mark ?? "-"}] ` +
+            `journal=${Number(liveMark).toFixed(4)} mtm=${mtm != null ? Number(mtm).toFixed(4) : "-"} ` +
+            `basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
         );
       }
-      return { currentPremium: naturalNet, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: spreadQuotesFresh };
+      return { currentPremium: liveMark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: spreadQuotesFresh };
     }
 
     if (isSpreadBook) {
@@ -7882,14 +8109,21 @@ async function buildEmitTradeWithExecution(
     // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
     const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
-    // Long single-leg: natural exit = bid (what you'd receive to close).
-    const livePrice = qSingle?.bid != null && qSingle.bid > 0 ? qSingle.bid : null;
+    // Singles book entry at ask (scanner). Marking bid vs ask entry is phantom −10%+ at open.
+    // Keep journal current on ask (same unit as entry); exit paths still use this mark consistently.
+    const livePrice =
+      qSingle?.ask != null && qSingle.ask > 0
+        ? qSingle.ask
+        : qSingle?.mark != null && qSingle.mark > 0
+          ? qSingle.mark
+          : null;
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
       if (POSITION_UPDATE_TRACE) {
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} premium=${Number(livePrice).toFixed(4)} pnlPct=${pnlPct.toFixed(2)} fresh=${singleQuoteFresh}`,
+          `POSITION_PRICE_UPDATE symbol=${symbol} kind=single_journal_ask premium=${Number(livePrice).toFixed(4)} ` +
+            `bid=${qSingle?.bid ?? "-"} ask=${qSingle?.ask ?? "-"} pnlPct=${pnlPct.toFixed(2)} fresh=${singleQuoteFresh}`,
         );
       }
       return { currentPremium: livePrice, pnlPct, fromLive: true, quoteFresh: singleQuoteFresh };
@@ -8051,8 +8285,12 @@ async function buildEmitTradeWithExecution(
       const MIN_TP_PCT_SINGLE = minTakeProfitExitPct(exitCfg);
       const SPREAD_PRE_TRAIL_RAW = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
       const SPREAD_TRAIL_ARM_RAW = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
-        const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
-        const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
+      const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
+      const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
+      /** Money rounding used by the UI (`normalizeClosedPositionDisplayPnl`) — TARGET must clear the floor AFTER this. */
+      const money2 = (n: number) => Math.round(n * 100) / 100;
+      const pnlAt = (entry: number, exit: number) =>
+        Number.isFinite(entry) && entry > 0 && Number.isFinite(exit) ? ((exit - entry) / entry) * 100 : NaN;
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
@@ -8099,6 +8337,11 @@ async function buildEmitTradeWithExecution(
         const preTrailBankPct = isDebitSpreadOpen ? spreadPreTrailPct : exitCfg.preTrailTakeProfitPct;
         const minTpPct = isDebitSpreadOpen ? spreadPreTrailPct : MIN_TP_PCT_SINGLE;
 
+        const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
+        const markRounded = money2(Math.max(0.01, currentPremium));
+        const markPnlRounded =
+          Number.isFinite(entryPrem) && entryPrem > 0 ? pnlAt(entryPrem, markRounded) : pnlPct;
+
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
 
@@ -8106,90 +8349,91 @@ async function buildEmitTradeWithExecution(
         // ride past the configured stop (−50% default). The booked P&L is still clamped to the stop
         // below so a single transient mark cannot record worse than the intended risk.
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
-          const entryPremStop = parseFloat(String(pos.entryPrice ?? ""));
-          const bookedPnlPct = Number.isFinite(entryPremStop) && entryPremStop > 0
-            ? Math.max(STOP_LOSS_PCT, pnlPct)
+          const exitPremiumLive = markRounded;
+          const markPnl =
+            Number.isFinite(entryPrem) && entryPrem > 0
+              ? pnlAt(entryPrem, exitPremiumLive)
+              : pnlPct;
+          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0
+            ? Math.max(STOP_LOSS_PCT, markPnl)
             : pnlPct;
-          const clampExitPremium = Number.isFinite(entryPremStop) && entryPremStop > 0
-            ? Math.max(
-                0.01,
-                entryPremStop * (1 + STOP_LOSS_PCT / 100),
-              )
-            : currentPremium;
-          const exitStr = clampExitPremium.toFixed(2);
+          const exitStr = exitPremiumLive.toFixed(2);
           const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
             pnlStr,
             exitReason: "STOP_LOSS",
-            exitPremium: Number(clampExitPremium),
+            exitPremium: exitPremiumLive,
             now,
             triggerLog:
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
-        } else if (inTrailingRegime && pnlPct <= peak - TRAIL_PCT + EPS) {
-          const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const minTp = minTpPct;
-          const tgtPct = Math.max(minTp, peak - TRAIL_PCT);
-          const bankPx =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
-          const bankStr = bankPx.toFixed(2);
+        } else if (
+          inTrailingRegime &&
+          pnlPct <= peak - TRAIL_PCT + EPS &&
+          // Floor after money rounding — AAPL TARGET booked 30% with exit $1.75 → UI 29.63%.
+          Number.isFinite(markPnlRounded) &&
+          markPnlRounded + EPS >= minTpPct
+        ) {
+          const exitStr = markRounded.toFixed(2);
+          const bookedPnlPct = pnlAt(entryPrem, markRounded);
+          const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: bankStr,
-            pnlStr: tgtPct.toFixed(2),
+            exitStr,
+            pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: Number(bankPx),
+            exitPremium: markRounded,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct.toFixed(2)} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${tgtPct.toFixed(1)}% booked (trail from peak ${peak.toFixed(1)}%)`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} roundedPnl=${markPnlRounded.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} trailArm=${trailArmPct} fromLive=${fromLive}`,
+            consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlStr}% booked (trail from peak ${peak.toFixed(1)}%)`,
           });
         } else if (
           !inTrailingRegime &&
           peak + EPS >= preTrailBankPct &&
           peak + EPS < trailArmPct &&
-          pnlPct <= preTrailBankPct + EPS
+          markPnlRounded <= preTrailBankPct + EPS &&
+          Number.isFinite(markPnlRounded) &&
+          markPnlRounded + EPS >= minTpPct
         ) {
-          const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = preTrailBankPct;
-          const bankPx =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
-          const bankStr = bankPx.toFixed(2);
+          const exitStr = markRounded.toFixed(2);
+          const bookedPnlPct = pnlAt(entryPrem, markRounded);
+          const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: bankStr,
-            pnlStr: tgtPct.toFixed(2),
+            exitStr,
+            pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: Number(bankPx),
+            exitPremium: markRounded,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} roundedPnl=${markPnlRounded.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
           });
         } else if (
           !inTrailingRegime &&
           exitCfg.fixedTakeProfitPct != null &&
           peak + EPS >= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) &&
-          pnlPct <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS
+          markPnlRounded <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS &&
+          Number.isFinite(markPnlRounded) &&
+          markPnlRounded + EPS >= minTpPct
         ) {
-          const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-          const tgtPct = Math.max(minTpPct, exitCfg.fixedTakeProfitPct);
-          const bankPx =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? entryPrem * (1 + tgtPct / 100) : currentPremium;
-          const bankStr = bankPx.toFixed(2);
+          const exitStr = markRounded.toFixed(2);
+          const bookedPnlPct = pnlAt(entryPrem, markRounded);
+          const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: bankStr,
-            pnlStr: tgtPct.toFixed(2),
+            exitStr,
+            pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: Number(bankPx),
+            exitPremium: markRounded,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${tgtPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${tgtPct}%`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} roundedPnl=${markPnlRounded.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
+            consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
           });
         } else {
           await storage.updateBacktestPosition(pos.id, {
@@ -10186,6 +10430,8 @@ async function buildEmitTradeWithExecution(
           canScan: activeForScanning > 0,
         },
         last_scan_cycle_at: lastScannerCycleAt,
+        last_scan: lastScannerDiag,
+        last_emit: lastEmitDiag,
       };
       
       console.log("SCANNER DEBUG:", JSON.stringify(scannerState, null, 2));

@@ -29,6 +29,8 @@ services:
         value: "true"
       - key: SCHWAB_TRADER_APP
         value: paper
+      - key: SCHWAB_EXEC_USER_ID
+        value: "9"
     healthCheckPath: /api/health
 
   # PostgreSQL Database
