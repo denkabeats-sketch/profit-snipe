@@ -4570,6 +4570,14 @@ let lastScannerDiag: {
   symbols: string;
   blocks: Record<string, number>;
 } | null = null;
+/** Last emit-loop rejects — why qualified symbols never become alerts. */
+let lastEmitDiag: {
+  at: number;
+  qualified: number;
+  emitted: number;
+  rejects: Record<string, number>;
+  detail: string[];
+} | null = null;
 /** Rotates which symbol is processed first each scan so `SYMBOLS` order does not always favor the front of the list. */
 let scannerSymbolOrderRotation = 0;
 /** When admin archives alerts via /api/trades/clear — used to block stale/synthetic bar replay. */
@@ -7356,6 +7364,15 @@ async function buildEmitTradeWithExecution(
     if (scannerTickRunning) return;
     scannerTickRunning = true;
     let emittedThisTick = 0;
+    const emitRejects: Record<string, number> = {};
+    const emitDetail: string[] = [];
+    let qualifiedCount = 0;
+    const bumpReject = (reason: string, symbol: string, extra = "") => {
+      emitRejects[reason] = (emitRejects[reason] ?? 0) + 1;
+      if (emitDetail.length < 12) {
+        emitDetail.push(`${symbol}:${reason}${extra ? `:${extra}` : ""}`);
+      }
+    };
     try {
       pruneLiveEmitMemory();
       console.warn("SCANNER_TICK");
@@ -7372,6 +7389,7 @@ async function buildEmitTradeWithExecution(
 
       const etNow = todayET();
       const qualifiedTrades = await generateQualifiedTrades();
+      qualifiedCount = qualifiedTrades.length;
       const symDirFull =
         qualifiedTrades.length === 0
           ? "none"
@@ -7387,6 +7405,7 @@ async function buildEmitTradeWithExecution(
         isRankedAlertSpacingBlocked(paceCtx.lastAlertAtMs, paceNow, paceCtx.dailyCapitalUsed)
       ) {
         const since = paceCtx.lastAlertAtMs != null ? paceNow - paceCtx.lastAlertAtMs : 0;
+        bumpReject("pace_wait", "ALL", `since=${since}`);
         console.warn(
           `SCAN_PACE_WAIT ms_since_last=${since} need=${minMsBetweenRankedAlerts(paceCtx.dailyCapitalUsed)} capital=$${paceCtx.dailyCapitalUsed.toFixed(0)} target=$${MIN_CAPITAL_TARGET_USD}`,
         );
@@ -7412,6 +7431,7 @@ async function buildEmitTradeWithExecution(
         const emitSym = String(trade.symbol ?? "").toUpperCase();
         const emitDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
         if (openSymDirKeys.has(`${emitSym}_${emitDir}`)) {
+          bumpReject("open_position", emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=open_position hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7425,6 +7445,7 @@ async function buildEmitTradeWithExecution(
           (await quoteDebitSpreadForAlert(execTrade as any));
 
         if (liveOpenDebitSpreadOnly() && !spreadResolved.usedDebitSpread) {
+          bumpReject("spread_quote_required", emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=spread_quote_required hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7468,6 +7489,7 @@ async function buildEmitTradeWithExecution(
           minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
         });
         if (!flowGate.ok) {
+          bumpReject(`flow_${flowGate.reason}`, emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=flow_quality_${flowGate.reason} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7489,6 +7511,7 @@ async function buildEmitTradeWithExecution(
           score: ranked.score,
         });
         if (sideways.blocked) {
+          bumpReject(`sideways_${sideways.reason ?? "blocked"}`, emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=sideways_filter hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score} detail=${sideways.reason ?? ""}`,
           );
@@ -7516,6 +7539,7 @@ async function buildEmitTradeWithExecution(
         );
 
         if (!ev.ok) {
+          bumpReject(String(ev.reason ?? "emit_block"), emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=${ev.reason} hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7534,6 +7558,7 @@ async function buildEmitTradeWithExecution(
 
         const reservation = await reserveDailyCapitalForEmit(db, etNow, ev.tradeCost);
         if (!reservation.ok) {
+          bumpReject("capital_limit", emitSym);
           console.warn(
             `REJECT_REASON symbol=${trade.symbol} reason=capital_limit hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
           );
@@ -7576,6 +7601,7 @@ async function buildEmitTradeWithExecution(
             (execTrade.filterHits || 5) < 5,
           );
           if (!committed) {
+            bumpReject("alert_commit_skip", emitSym);
             console.warn(
               `REJECT_REASON symbol=${trade.symbol} reason=alert_commit_skip hits=${trade.filterHits ?? "?"} label=${ranked.label} score=${ranked.score}`,
             );
@@ -7597,6 +7623,13 @@ async function buildEmitTradeWithExecution(
     } catch (err) {
       console.error("Error inserting qualified trade:", err);
     } finally {
+      lastEmitDiag = {
+        at: Date.now(),
+        qualified: qualifiedCount,
+        emitted: emittedThisTick,
+        rejects: { ...emitRejects },
+        detail: [...emitDetail],
+      };
       scannerTickRunning = false;
       if (scannerChainCache.size > SCANNER_CHAIN_CACHE_MAX) {
         scannerChainCache.clear();
@@ -10385,6 +10418,7 @@ async function buildEmitTradeWithExecution(
         },
         last_scan_cycle_at: lastScannerCycleAt,
         last_scan: lastScannerDiag,
+        last_emit: lastEmitDiag,
       };
       
       console.log("SCANNER DEBUG:", JSON.stringify(scannerState, null, 2));
