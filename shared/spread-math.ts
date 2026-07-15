@@ -16,14 +16,7 @@ export function legMid(
   return (b + a) / 2;
 }
 
-type SpreadLegQuote = { bid?: number | null; ask?: number | null; mark?: number | null } | null | undefined;
-
-function legMarkOrMid(leg: SpreadLegQuote): number | null {
-  if (!leg) return null;
-  const m = leg.mark != null ? Number(leg.mark) : NaN;
-  if (Number.isFinite(m) && m > 0) return m;
-  return legMid(leg.bid, leg.ask);
-}
+type SpreadLegQuote = { bid?: number | null; ask?: number | null } | null | undefined;
 
 /** Long leg of a debit spread — pay the ask (Schwab/TOS natural buy). */
 export function spreadLegBuyPrice(leg: SpreadLegQuote): number | null {
@@ -78,31 +71,6 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
   }
   const mark = longBid - shortAsk;
   return mark > 0 ? mark : null;
-}
-
-/**
- * Broker-style MTM for a debit spread (account valuation): leg marks → mid−mid → natural exit.
- * Do NOT use this against a natural-debit entry basis — that produces phantom −10% / −30% at open.
- * Journal P&L must use {@link debitSpreadJournalMark} so entry and current share one unit.
- */
-export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  const lm = legMarkOrMid(longLeg);
-  const sm = legMarkOrMid(shortLeg);
-  if (lm != null && sm != null) {
-    const fromLegMarks = lm - sm;
-    if (fromLegMarks > 0) return fromLegMarks;
-  }
-  const mid = debitSpreadMidNet(longLeg, shortLeg);
-  if (mid != null && mid > 0) return mid;
-  return debitSpreadNaturalMark(longLeg, shortLeg);
-}
-
-/**
- * Journal mark for debit-spread entry booked at natural debit (long ask − short bid).
- * Same formula as entry → open P&L starts ~0%; moves when the open quote moves.
- */
-export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  return debitSpreadNaturalNet(longLeg, shortLeg);
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */

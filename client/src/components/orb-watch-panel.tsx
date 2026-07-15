@@ -28,26 +28,11 @@ function getDirection(symbol: string) {
 }
 
 export function OrbWatchPanel({ open, onOpenChange }: Props) {
-  const { data = [], isLoading, refetch, isFetching, isError, error } = useQuery<OrbEntry[]>({
+  const { data = [], isLoading, refetch, isFetching } = useQuery<OrbEntry[]>({
     queryKey: ["/api/orb-status"],
     refetchInterval: 30_000,
     enabled: open,
     staleTime: 15_000,
-    retry: 1,
-    // Keep last good grid visible when a refresh times out.
-    placeholderData: (prev) => prev,
-    queryFn: async () => {
-      const baseUrl = import.meta.env.PROD ? "https://profitsnipe.net" : "";
-      const res = await fetch(`${baseUrl}/api/orb-status`, {
-        credentials: "include",
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!res.ok) {
-        const text = (await res.text()) || res.statusText;
-        throw new Error(`${res.status}: ${text}`);
-      }
-      return res.json();
-    },
   });
 
   const above  = data.filter((d) => d.status === "ABOVE");
@@ -61,8 +46,6 @@ export function OrbWatchPanel({ open, onOpenChange }: Props) {
     ...below.sort((a, b) => b.distPct - a.distPct),
     ...inside,
   ];
-
-  const showHardError = isError && data.length === 0;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -96,40 +79,14 @@ export function OrbWatchPanel({ open, onOpenChange }: Props) {
             <span className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-muted/20 border border-border text-muted-foreground font-bold">
               <Minus className="w-3 h-3" /> {inside.length} Inside Range
             </span>
-            {isError && data.length > 0 ? (
-              <span className="text-amber-400/90 text-[10px] font-mono">refresh slow — showing last good</span>
-            ) : null}
           </div>
         </DialogHeader>
 
         <div className="overflow-y-auto flex-1 py-3">
-          {isLoading && data.length === 0 ? (
+          {isLoading ? (
             <div className="flex items-center justify-center py-16 text-muted-foreground">
               <RefreshCw className="w-6 h-6 animate-spin mr-2" />
               Fetching prices...
-            </div>
-          ) : showHardError ? (
-            <div className="flex flex-col items-center justify-center py-16 text-rose-400 text-sm gap-2">
-              <span>ORB load failed — refresh or check Schwab connection.</span>
-              <span className="text-muted-foreground text-xs font-mono">{String((error as Error)?.message ?? error)}</span>
-              <button
-                type="button"
-                onClick={() => refetch()}
-                className="text-orange-400 hover:text-orange-300 text-xs font-bold"
-              >
-                Retry now
-              </button>
-            </div>
-          ) : sorted.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-16 text-muted-foreground text-sm gap-2">
-              <span>No ORB bounds yet — waiting for session lock (after 9:45 AM ET).</span>
-              <button
-                type="button"
-                onClick={() => refetch()}
-                className="text-orange-400 hover:text-orange-300 text-xs font-bold"
-              >
-                Retry now
-              </button>
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 px-1">

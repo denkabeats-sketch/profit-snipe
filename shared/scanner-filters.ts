@@ -29,7 +29,7 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 4/5 — quality bar without starving the book. */
+/** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
@@ -44,16 +44,16 @@ export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Align soft premium quality with hard max — $2.50 mid-net starved valid verticals. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
+/** Quality band for ~86% WR — spread net debit cap from live book sweep. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
 
-/** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
-export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
+/** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
 
-/** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
+/** Rank above this with marginal ORB lost at -50% in live book. */
 export const LIVE_MAX_EMIT_RANK_SCORE = 82;
 
-/** Soft late-session hint only — hard wall removed (starved afternoon emits to ~0). */
+/** Avoid late-session chop — losers avg ~181 min vs winners ~127 min since open. */
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
 
 export function contractNotionalUsd(input: {
@@ -114,11 +114,13 @@ export type LiveFlowQualityReject =
   | "high_rank_mega_flow"
   | "insufficient_filters"
   | "thin_notional"
+  | "notional_above_sweet"
   | "premium_too_high"
   | "premium_too_low"
   | "orb_extension_high"
   | "vol_oi_too_high_emit"
-  | "rank_too_high_emit";
+  | "rank_too_high_emit"
+  | "session_too_late";
 
 /**
  * Emit-only anti-hedge gate: blocks mega-block institutional prints that lost at -50%.
@@ -186,7 +188,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k+ flow + ORB/premium/volOi caps + anti-hedge. */
+/** Full live emit gate: 4/5 + $150k+ flow + calibrated WR filters + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -254,8 +256,6 @@ export function passesLiveQualityEmitGate(input: {
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
   }
-  // Prefer V/OI via pick scoring — hard-rejecting volume≤OI here zeroed morning emits
-  // while 4/5 could still qualify on orb+gamma+notional+block without V/OI.
   if (volOi > LIVE_MAX_VOL_OI_EMIT_RATIO) {
     return { ok: false, reason: "vol_oi_too_high_emit" };
   }
@@ -370,7 +370,7 @@ export function contractFlowPickScore(input: {
   }
 
   let volOiScore = 0;
-  if (volOi <= 1) volOiScore = 8; // volume ≤ OI is not momentum flow
+  if (volOi <= 1) volOiScore = 55;
   else if (volOi <= 4) volOiScore = 55 + ((volOi - 1) / 3) * 45;
   else if (volOi <= 8) volOiScore = Math.max(25, 100 - ((volOi - 4) / 4) * 75);
   else volOiScore = Math.max(0, 25 - ((volOi - 8) / 5) * 25);

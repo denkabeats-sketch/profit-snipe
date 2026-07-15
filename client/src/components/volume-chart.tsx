@@ -2,14 +2,12 @@ import { useMemo, useEffect, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Card, Badge, cn, Button } from "./ui-elements";
 import { type OptionTradesListResponse } from "@shared/routes";
+import { alertFilterFlags, emitScanMetrics } from "@/lib/alert-filter-display";
 import {
   COND_GAMMA_MIN,
-  COND_NOTIONAL_MIN,
   COND_BLOCK_MIN,
   COND_VOL_OI_MIN_ABS_VOL,
   COND_VOL_OI_MIN_ABS_OI,
-  COND_VOL_OI_MIN_MULTIPLE,
-  contractPassesVolOiFilter,
 } from "@shared/scanner-filters";
 import { creditSpreadMetrics, debitSpreadMetrics, spreadWidthUsd, legMid, spreadLegBuyPrice, spreadLegSellPrice, debitSpreadNaturalNet, creditSpreadNaturalNet } from "@shared/spread-math";
 import { 
@@ -726,15 +724,22 @@ export function VolumeChart({ trades }: VolumeChartProps) {
           <div className="overflow-y-auto flex-1 px-3 sm:px-6 pb-4">
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 py-2">
+            {(() => {
+              const scan = highlightedTrade
+                ? emitScanMetrics(highlightedTrade as Record<string, unknown>)
+                : null;
+              return (
+            <>
             <div className="space-y-1">
               <p className="text-[10px] text-muted-foreground uppercase tracking-[0.2em] font-bold">Volume</p>
               <p className="text-lg font-mono font-bold leading-none">
-                {Number(highlightedTrade?.volume).toLocaleString()}
+                {(scan?.volume ?? 0).toLocaleString()}
                 <span className="text-[10px] text-muted-foreground ml-1">Contracts</span>
               </p>
               <p className="text-xs font-bold flex items-center gap-1 text-[hsl(var(--warning))]">
                 <TrendingUp className="w-3 h-3" />
-                vs OI {Number(highlightedTrade?.openInterest).toLocaleString()}
+                vs OI {(scan?.openInterest ?? 0).toLocaleString()}
+                {scan && highlightedTrade?.scanVolume != null ? " at alert" : ""}
               </p>
             </div>
             <div className="space-y-1">
@@ -782,26 +787,31 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               </Badge>
               <p className="text-[10px] text-muted-foreground font-bold mt-0.5 uppercase">Aggressive</p>
             </div>
+            </>
+              );
+            })()}
           </div>
 
           {/* Signal Conditions — 5-condition scorecard */}
           {(() => {
             const t       = highlightedTrade;
             if (!t) return null;
-            const gamma   = Number(t.gamma);
-            const volume  = Number(t.volume);
-            const oi      = Number(t.openInterest);
-            const prem    = Number(t.premium);
+            const row = t as Record<string, unknown>;
+            const flags = alertFilterFlags(row);
+            const scan = emitScanMetrics(row);
             const spotAtAlert = Number(t.stockPrice);
             const liveSpot = livePrices?.[t.symbol] ?? spotAtAlert;
             const orbH    = Number(t.openingHigh);
             const orbL    = Number(t.openingLow);
             const isCall  = t.optionType?.toUpperCase() === "CALL";
-            const notional = volume * prem * 100;
-            const volOIPass = contractPassesVolOiFilter({ volume, openInterest: oi });
-            const volOI = oi > 0 ? volume / oi : 0;
-            const orbPassAtAlert = isCall ? spotAtAlert > orbH : spotAtAlert < orbL;
+            const orbPassAtAlert = flags.orb;
             const orbPassLive = isCall ? liveSpot > orbH : liveSpot < orbL;
+            const volOIPass = flags.volOi;
+            const volume = scan.volume;
+            const oi = scan.openInterest;
+            const notional = scan.notionalUsd;
+            const gamma = scan.gamma;
+            const bookDepth = scan.bookDepth;
 
             const conditions = [
               {
@@ -824,7 +834,7 @@ export function VolumeChart({ trades }: VolumeChartProps) {
               {
                 key: "γ",
                 label: "Gamma Level",
-                pass: gamma >= COND_GAMMA_MIN,
+                pass: flags.gamma,
                 detail: `${gamma.toFixed(4)} ≥ ${COND_GAMMA_MIN}`,
                 color: "yellow",
               },
@@ -833,27 +843,33 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                 label: "Volume / Open Interest",
                 pass: volOIPass,
                 detail: volOIPass
-                  ? `Vol ${volume.toLocaleString()} > OI ${oi.toLocaleString()} (min vol ${COND_VOL_OI_MIN_ABS_VOL}, min OI ${COND_VOL_OI_MIN_ABS_OI})`
-                  : `${volume} vol vs ${oi} OI — need vol > OI, vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI}`,
+                  ? `Vol ${volume.toLocaleString()} > OI ${oi.toLocaleString()} (at alert · min vol ${COND_VOL_OI_MIN_ABS_VOL})`
+                  : `${volume.toLocaleString()} vol vs ${oi.toLocaleString()} OI at alert — need vol > OI, vol ≥${COND_VOL_OI_MIN_ABS_VOL}, OI ≥${COND_VOL_OI_MIN_ABS_OI}`,
                 color: "blue",
               },
               {
                 key: "$$$",
                 label: "Notional Size",
-                pass: notional >= COND_NOTIONAL_MIN,
-                detail: `$${(notional / 1_000).toFixed(0)}k premium flow`,
+                pass: flags.notional,
+                detail: `$${(notional / 1_000).toFixed(0)}k leg flow (vol × leg prem × 100)`,
                 color: "green",
               },
               {
                 key: "BLK",
                 label: "Block Trade",
-                pass: volume >= COND_BLOCK_MIN,
-                detail: `${volume.toLocaleString()} contracts`,
+                pass: flags.block,
+                detail: flags.block
+                  ? scan.bookDepthSampled
+                    ? `${bookDepth.toLocaleString()} book depth (tape ${volume.toLocaleString()} · ≥ ${COND_BLOCK_MIN})`
+                    : `${volume.toLocaleString()} tape vol (book n/a · ≥ ${COND_BLOCK_MIN})`
+                  : scan.bookDepthSampled
+                    ? `${bookDepth.toLocaleString()} book depth — need ≥ ${COND_BLOCK_MIN} stacked`
+                    : `${volume.toLocaleString()} tape vol — need ≥ ${COND_BLOCK_MIN} (book not sampled)`,
                 color: "purple",
               },
             ] as const;
 
-            const passCount = conditions.filter((c) => c.pass).length;
+            const passCount = flags.totalHits;
 
             const colorMap: Record<string, string> = {
               orange: "text-orange-400 border-orange-400/30 bg-orange-400/5",
@@ -873,9 +889,12 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                     "text-[10px] font-black font-mono px-2 py-0.5 rounded border",
                     passCount >= 5
                       ? "text-[hsl(var(--warning))] border-[hsl(var(--warning))]/40 bg-[hsl(var(--warning))]/10"
-                      : "text-muted-foreground border-muted/30"
+                      : passCount >= 4
+                        ? "text-sky-300 border-sky-400/40 bg-sky-400/10"
+                        : "text-muted-foreground border-muted/30"
                   )}>
                     {passCount}/5 PASSED
+                    {flags.fromSnapshot ? "" : " · est."}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">

@@ -3,12 +3,8 @@ import { Link } from "wouter";
 import { Card, Badge, cn, Button } from "./ui-elements";
 import { PLAN_LIMITS } from "@/lib/plans";
 import { type OptionTradesListResponse } from "@shared/routes";
-import {
-  COND_GAMMA_MIN,
-  contractPassesVolOiFilter,
-  COND_NOTIONAL_MIN,
-  COND_BLOCK_MIN,
-} from "@shared/scanner-filters";
+import { COND_NOTIONAL_MIN } from "@shared/scanner-filters";
+import { alertFilterFlags, emitScanMetrics } from "@/lib/alert-filter-display";
 import { Zap, Star, StarOff, Lock } from "lucide-react";
 import { useWatchlist } from "@/hooks/use-watchlist";
 import { getBestDisplayPrice } from "@/lib/pricing-utils";
@@ -44,6 +40,20 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
       symbol: t.symbol ?? t.ticker ?? "",
       optionType: t.optionType ?? t.option_type ?? "",
       rankScore: t.rankScore ?? t.rank_score ?? t.rank ?? null,
+      rankLabel: t.rankLabel ?? t.rank_label ?? null,
+      filterHits: t.filterHits ?? t.filter_hits ?? null,
+      filterOrb: t.filterOrb ?? t.filter_orb ?? null,
+      filterGamma: t.filterGamma ?? t.filter_gamma ?? null,
+      filterVolOi: t.filterVolOi ?? t.filter_vol_oi ?? null,
+      filterNotional: t.filterNotional ?? t.filter_notional ?? null,
+      filterBlock: t.filterBlock ?? t.filter_block ?? null,
+      scanVolume: t.scanVolume ?? t.scan_volume ?? null,
+      scanOpenInterest: t.scanOpenInterest ?? t.scan_open_interest ?? null,
+      scanLegPremium: t.scanLegPremium ?? t.scan_leg_premium ?? null,
+      scanNotionalUsd: t.scanNotionalUsd ?? t.scan_notional_usd ?? null,
+      scanBookDepth: t.scanBookDepth ?? t.scan_book_depth ?? null,
+      scanBookDepthSampled: t.scanBookDepthSampled ?? t.scan_book_depth_sampled ?? null,
+      scanGamma: t.scanGamma ?? t.scan_gamma ?? null,
       openInterest: t.openInterest ?? t.open_interest ?? t.oi ?? 0,
       impliedVolatility: t.impliedVolatility ?? t.implied_volatility ?? t.iv ?? 0,
       timestamp: t.timestamp ?? t.created_at ?? t.createdAt ?? new Date().toISOString(),
@@ -107,39 +117,32 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                 const isFirstOccurrence = !seenSymbols.has(trade.symbol);
                 seenSymbols.add(trade.symbol);
 
-                const gamma     = Number(trade.gamma);
-                const volume    = Number(trade.volume);
-                const oi        = Number(trade.openInterest);
-                const premium   = Number(trade.premium);
                 const strategy  = String(trade.strategy ?? "SINGLE").toUpperCase();
                 const spreadDebit = trade.spreadNetDebit != null ? Number(trade.spreadNetDebit) : NaN;
+                const premium   = Number(trade.premium);
                 const displayPrem =
                   strategy === "DEBIT_SPREAD" && Number.isFinite(spreadDebit) && spreadDebit > 0
                     ? spreadDebit
                     : premium;
                 const contracts = Math.max(1, Number(trade.contracts ?? 1) || 1);
-                const notional  = volume * displayPrem * 100;
-                const stockPrice  = Number(trade.stockPrice);
-                const orbHigh   = Number(trade.openingHigh);
-                const orbLow    = Number(trade.openingLow);
-                const isCall    = String(trade.optionType ?? "").toUpperCase() === "CALL";
+                const volume    = Number(trade.volume);
+                const oi        = Number(trade.openInterest);
+                const scan = emitScanMetrics(trade as Record<string, unknown>);
+                const notional = scan.notionalUsd;
 
-                // 5-condition scoring — UI thresholds mirror server COND_* values
-                const cOrb        = isCall ? stockPrice > orbHigh : stockPrice < orbLow;
-                const cGamma      = gamma >= COND_GAMMA_MIN;
-                const cVolOI      = contractPassesVolOiFilter({ volume, openInterest: oi });
-                const cNotional   = (volume * premium * 100) >= COND_NOTIONAL_MIN;
-                const cBlock      = volume >= COND_BLOCK_MIN;
-
+                const flags = alertFilterFlags(trade as Record<string, unknown>);
                 const BADGES = [
-                  { key: "ORB",  pass: cOrb,      color: "text-orange-400 border-orange-400/40 bg-orange-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
-                  { key: "γ",    pass: cGamma,    color: "text-yellow-400 border-yellow-400/40 bg-yellow-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
-                  { key: "V/OI", pass: cVolOI,    color: "text-blue-400   border-blue-400/40   bg-blue-400/10",    dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
-                  { key: "$$$",  pass: cNotional, color: "text-green-400  border-green-400/40  bg-green-400/10",   dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
-                  { key: "BLK",  pass: cBlock,    color: "text-purple-400 border-purple-400/40 bg-purple-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
+                  { key: "ORB",  pass: flags.orb,      color: "text-orange-400 border-orange-400/40 bg-orange-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
+                  { key: "γ",    pass: flags.gamma,    color: "text-yellow-400 border-yellow-400/40 bg-yellow-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
+                  { key: "V/OI", pass: flags.volOi,    color: "text-blue-400   border-blue-400/40   bg-blue-400/10",    dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
+                  { key: "$$$",  pass: flags.notional, color: "text-green-400  border-green-400/40  bg-green-400/10",   dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
+                  { key: "BLK",  pass: flags.block,    color: "text-purple-400 border-purple-400/40 bg-purple-400/10",  dim: "text-muted-foreground/30 border-muted/20 bg-transparent" },
                 ] as const;
-                const totalHits = BADGES.filter((b) => b.pass).length;
+                const totalHits = flags.totalHits;
                 const allFive     = totalHits === 5;
+                const cNotional   = flags.notional;
+                const cBlock      = flags.block;
+                const cGamma      = flags.gamma;
 
                 return (
                   <tr
@@ -219,9 +222,15 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                             "text-[9px] font-black font-mono px-1.5 py-0.5 rounded border",
                             totalHits >= 5
                               ? "text-emerald-300 border-emerald-400/40 bg-emerald-400/10"
-                              : "text-red-300 border-red-400/40 bg-red-400/10",
+                              : totalHits >= 4
+                                ? "text-sky-300 border-sky-400/40 bg-sky-400/10"
+                                : "text-red-300 border-red-400/40 bg-red-400/10",
                           )}
-                          title="Filters passed out of 5"
+                          title={
+                            flags.fromSnapshot
+                              ? "Filter hits at alert emit (saved snapshot)"
+                              : "Filter hits (legacy estimate from scan fields)"
+                          }
                         >
                           {totalHits}/5
                         </span>
@@ -269,16 +278,16 @@ export function TradeTable({ trades, filterType, plan = "starter" }: TradeTableP
                       {formatLargeNotional(notional)}
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right", cBlock && "text-[hsl(var(--warning))] font-bold")}>
-                      {volume.toLocaleString()}
+                      {scan.volume.toLocaleString()}
                     </td>
                     <td className="px-2 sm:px-4 py-3 text-right text-muted-foreground">
-                      {oi.toLocaleString()}
+                      {scan.openInterest.toLocaleString()}
                     </td>
                     <td className="px-2 sm:px-4 py-3 text-right text-muted-foreground">
                       {(Number(trade.impliedVolatility) * 100).toFixed(1)}%
                     </td>
                     <td className={cn("px-2 sm:px-4 py-3 text-right", cGamma && "text-[hsl(var(--warning))] font-bold")}>
-                      {gamma.toFixed(3)}
+                      {Number(trade.gamma ?? flags.scanGamma).toFixed(3)}
                     </td>
                   </tr>
                 );
