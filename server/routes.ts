@@ -34,6 +34,7 @@ import {
   creditSpreadNaturalNet,
   debitSpreadMidNet,
   debitSpreadLiveMark,
+  debitSpreadJournalMark,
   validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
@@ -8048,10 +8049,13 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      const liveMark = debitSpreadLiveMark(longLeg, shortLeg);
+      // Entry is natural debit (long ask − short bid). Marking mid/exit vs that basis
+      // is what made opens print −10% / −30% instantly — already fixed once (da34f8f),
+      // re-broken by live-mark MTM (6fd25d5). Journal must keep one unit.
+      const liveMark = debitSpreadJournalMark(longLeg, shortLeg);
       if (liveMark == null || !(liveMark > 0)) {
         console.warn(
-          `SPREAD_LIVE_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
+          `SPREAD_JOURNAL_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
             `long[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"}] ` +
             `short[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"}]`,
         );
@@ -8069,11 +8073,13 @@ async function buildEmitTradeWithExecution(
 
       const pnlSpreadPct = ((liveMark - entryPremium) / entryPremium) * 100;
       if (POSITION_UPDATE_TRACE) {
+        const mtm = debitSpreadLiveMark(longLeg, shortLeg);
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_live_mark ` +
+          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_journal_natural ` +
             `long=${strike}[bid=${longLeg.bid ?? "-"} ask=${longLeg.ask ?? "-"} mark=${longLeg.mark ?? "-"}] ` +
             `short=${shortK}[bid=${shortLeg.bid ?? "-"} ask=${shortLeg.ask ?? "-"} mark=${shortLeg.mark ?? "-"}] ` +
-            `mark=${Number(liveMark).toFixed(4)} basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
+            `journal=${Number(liveMark).toFixed(4)} mtm=${mtm != null ? Number(mtm).toFixed(4) : "-"} ` +
+            `basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
         );
       }
       return { currentPremium: liveMark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: spreadQuotesFresh };
@@ -8103,14 +8109,21 @@ async function buildEmitTradeWithExecution(
     // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
     const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
-    // Long single-leg: natural exit = bid (what you'd receive to close).
-    const livePrice = qSingle?.bid != null && qSingle.bid > 0 ? qSingle.bid : null;
+    // Singles book entry at ask (scanner). Marking bid vs ask entry is phantom −10%+ at open.
+    // Keep journal current on ask (same unit as entry); exit paths still use this mark consistently.
+    const livePrice =
+      qSingle?.ask != null && qSingle.ask > 0
+        ? qSingle.ask
+        : qSingle?.mark != null && qSingle.mark > 0
+          ? qSingle.mark
+          : null;
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
       if (POSITION_UPDATE_TRACE) {
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} premium=${Number(livePrice).toFixed(4)} pnlPct=${pnlPct.toFixed(2)} fresh=${singleQuoteFresh}`,
+          `POSITION_PRICE_UPDATE symbol=${symbol} kind=single_journal_ask premium=${Number(livePrice).toFixed(4)} ` +
+            `bid=${qSingle?.bid ?? "-"} ask=${qSingle?.ask ?? "-"} pnlPct=${pnlPct.toFixed(2)} fresh=${singleQuoteFresh}`,
         );
       }
       return { currentPremium: livePrice, pnlPct, fromLive: true, quoteFresh: singleQuoteFresh };

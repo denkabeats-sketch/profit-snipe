@@ -81,9 +81,9 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
 }
 
 /**
- * Live Schwab/TOS position mark for an open debit spread.
- * Prefer broker leg marks (long mark − short mark), then mid−mid, then natural exit (bid−ask).
- * Never use debitSpreadNaturalNet here — that is the OPEN (ask−bid) price, not MTM.
+ * Broker-style MTM for a debit spread (account valuation): leg marks → mid−mid → natural exit.
+ * Do NOT use this against a natural-debit entry basis — that produces phantom −10% / −30% at open.
+ * Journal P&L must use {@link debitSpreadJournalMark} so entry and current share one unit.
  */
 export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   const lm = legMarkOrMid(longLeg);
@@ -95,6 +95,14 @@ export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLeg
   const mid = debitSpreadMidNet(longLeg, shortLeg);
   if (mid != null && mid > 0) return mid;
   return debitSpreadNaturalMark(longLeg, shortLeg);
+}
+
+/**
+ * Journal mark for debit-spread entry booked at natural debit (long ask − short bid).
+ * Same formula as entry → open P&L starts ~0%; moves when the open quote moves.
+ */
+export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  return debitSpreadNaturalNet(longLeg, shortLeg);
 }
 
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */
