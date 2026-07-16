@@ -35,6 +35,7 @@ import {
   debitSpreadMidNet,
   debitSpreadLiveMark,
   debitSpreadJournalMark,
+  debitSpreadRepriceMark,
   validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
@@ -3102,9 +3103,10 @@ async function fetchSchwabOptionQuotesBatch(
     for (const { occ, schwab } of chunk) {
       const entry = findSchwabQuotesPayloadEntry(json, schwab);
       const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
-      if (bid == null && ask == null) continue;
+      const mark = extractMarkFromSchwabQuoteNode(entry);
+      if (bid == null && ask == null && mark == null) continue;
       const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-      out.set(occ, { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry), quotedAtMs, brokerQuoteTimeMs });
+      out.set(occ, { bid, ask, mark, quotedAtMs, brokerQuoteTimeMs });
     }
   }
   return out;
@@ -6214,9 +6216,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           for (const { occ, schwab } of chunk) {
             const entry = findSchwabQuotesPayloadEntry(json, schwab);
             const { bid, ask } = extractBidAskFromSchwabQuoteNode(entry);
-            if (bid == null && ask == null) continue;
+            const mark = extractMarkFromSchwabQuoteNode(entry);
+            if (bid == null && ask == null && mark == null) continue;
             const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-            out.set(occ, { bid, ask, mark: extractMarkFromSchwabQuoteNode(entry), quotedAtMs, brokerQuoteTimeMs });
+            out.set(occ, { bid, ask, mark, quotedAtMs, brokerQuoteTimeMs });
           }
           filled = true;
           break;
@@ -8049,13 +8052,12 @@ async function buildEmitTradeWithExecution(
         return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
       }
 
-      // Entry is natural debit (long ask − short bid). Marking mid/exit vs that basis
-      // is what made opens print −10% / −30% instantly — already fixed once (da34f8f),
-      // re-broken by live-mark MTM (6fd25d5). Journal must keep one unit.
-      const liveMark = debitSpreadJournalMark(longLeg, shortLeg);
+      // Entry is natural debit (long ask − short bid). Prefer that unit; fall back to mid / leg
+      // marks when NBBO is one-sided so P&L never freezes on a live Schwab snapshot.
+      const liveMark = debitSpreadRepriceMark(longLeg, shortLeg);
       if (liveMark == null || !(liveMark > 0)) {
         console.warn(
-          `SPREAD_JOURNAL_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
+          `SPREAD_REPRICE_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
             `long[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"}] ` +
             `short[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"}]`,
         );
@@ -8075,7 +8077,7 @@ async function buildEmitTradeWithExecution(
       if (POSITION_UPDATE_TRACE) {
         const mtm = debitSpreadLiveMark(longLeg, shortLeg);
         console.warn(
-          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_journal_natural ` +
+          `POSITION_PRICE_UPDATE symbol=${symbol} kind=spread_reprice ` +
             `long=${strike}[bid=${longLeg.bid ?? "-"} ask=${longLeg.ask ?? "-"} mark=${longLeg.mark ?? "-"}] ` +
             `short=${shortK}[bid=${shortLeg.bid ?? "-"} ask=${shortLeg.ask ?? "-"} mark=${shortLeg.mark ?? "-"}] ` +
             `journal=${Number(liveMark).toFixed(4)} mtm=${mtm != null ? Number(mtm).toFixed(4) : "-"} ` +
@@ -8116,7 +8118,9 @@ async function buildEmitTradeWithExecution(
         ? qSingle.ask
         : qSingle?.mark != null && qSingle.mark > 0
           ? qSingle.mark
-          : null;
+          : qSingle?.bid != null && qSingle.bid > 0
+            ? qSingle.bid
+            : null;
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
@@ -8267,9 +8271,21 @@ async function buildEmitTradeWithExecution(
 
       if (POSITION_UPDATE_TRACE) console.warn("POSITION_MONITOR_TICK");
 
+      const mdApp = resolveSchwabMarketDataAppKind();
+      if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(mdApp);
+
       // One Schwab batch per tick for ALL open legs — avoids rate-limit after ~3s of per-position fetches.
       await ensureSpreadShortStrikesResolved(open);
-      const quoteBatch = await preloadMonitorQuoteBatch(open);
+      let quoteBatch = await preloadMonitorQuoteBatch(open);
+      if (quoteBatch.size === 0 && open.length > 0) {
+        await hydrateSchwabTokenMapFromState(mdApp);
+        quoteBatch = await preloadMonitorQuoteBatch(open);
+        if (quoteBatch.size === 0) {
+          console.warn(
+            `PNL_QUOTE_BATCH_EMPTY open=${open.length} schwab_tokens=${schwabTokensByUserId.size} — reconnect Schwab in Settings if this persists`,
+          );
+        }
+      }
 
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
@@ -8477,8 +8493,14 @@ async function buildEmitTradeWithExecution(
 
     let quoteBatch = new Map<string, SchwabLegQuote>();
     if (openLive.length > 0) {
+      const mdApp = resolveSchwabMarketDataAppKind();
+      if (schwabTokensByUserId.size === 0) await hydrateSchwabTokenMapFromState(mdApp);
       await ensureSpreadShortStrikesResolved(openLive as any);
       quoteBatch = await preloadMonitorQuoteBatch(openLive as any);
+      if (quoteBatch.size === 0) {
+        await hydrateSchwabTokenMapFromState(mdApp);
+        quoteBatch = await preloadMonitorQuoteBatch(openLive as any);
+      }
     }
 
     return mapPool(filtered, 4, async (p) => {

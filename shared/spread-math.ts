@@ -105,6 +105,18 @@ export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: Spread
   return debitSpreadNaturalNet(longLeg, shortLeg);
 }
 
+/**
+ * Live reprice mark: prefer natural (same unit as entry), then mid, then Schwab leg marks.
+ * Never freeze P&L when Schwab publishes marks but one NBBO side is missing.
+ */
+export function debitSpreadRepriceMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
+  const natural = debitSpreadNaturalNet(longLeg, shortLeg);
+  if (natural != null && natural > 0) return natural;
+  const mid = debitSpreadMidNet(longLeg, shortLeg);
+  if (mid != null && mid > 0) return mid;
+  return debitSpreadLiveMark(longLeg, shortLeg);
+}
+
 /** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */
 export function creditSpreadMetrics(spreadWidth: number, netCreditMid: number) {
   const width = Math.max(0, spreadWidth);
