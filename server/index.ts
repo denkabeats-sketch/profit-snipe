@@ -162,9 +162,30 @@ app.use("/api/auth/register", authLimiter);
 app.use("/api", generalLimiter);
 
 const PgSession = connectPg(session);
+const sessionStore = new PgSession({ pool, tableName: "session", createTableIfMissing: true });
+
+// A Postgres outage must not turn every request into a 500. Treat store failures as
+// "no session" so pages still render while the database is unreachable.
+for (const method of ["get", "set", "destroy", "touch"] as const) {
+  const original = (sessionStore as any)[method];
+  if (typeof original !== "function") continue;
+  (sessionStore as any)[method] = function (this: any, ...args: any[]) {
+    const done = args[args.length - 1];
+    if (typeof done !== "function") return original.apply(this, args);
+    const guarded = (err: any, ...rest: any[]) => {
+      if (err) {
+        console.warn(`session store ${method} failed:`, String(err?.message ?? err));
+        return done(null, method === "get" ? null : undefined);
+      }
+      return done(null, ...rest);
+    };
+    return original.apply(this, [...args.slice(0, -1), guarded]);
+  };
+}
+
 app.use(
   session({
-    store: new PgSession({ pool, tableName: "session", createTableIfMissing: true }),
+    store: sessionStore,
     secret,
     resave: false,
     saveUninitialized: false,

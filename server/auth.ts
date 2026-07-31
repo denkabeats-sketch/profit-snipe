@@ -107,6 +107,8 @@ passport.deserializeUser(async (id: number, done) => {
     const plan = sessionPlanFromDb(user.email, user.plan ?? null);
     done(null, { id: user.id, email: user.email, plan });
   } catch (err) {
-    done(err);
+    // A database outage must not 500 every request; treat it as "not logged in".
+    console.warn("deserializeUser failed:", String((err as any)?.message ?? err));
+    done(null, null);
   }
 });
