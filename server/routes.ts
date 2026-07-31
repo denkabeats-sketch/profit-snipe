@@ -543,6 +543,34 @@ function schwabRefreshLockKey(userId: number, app: SchwabAppKind): string {
   return `${app}:${userId}`;
 }
 
+// Node's fetch applies no request deadline, so a stalled Schwab socket would hang the
+// scanner tick and the position monitor indefinitely. Every read is bounded here.
+// Order POSTs are deliberately excluded: aborting a submit leaves it unknown whether
+// Schwab accepted the order, which risks a duplicate on retry.
+const SCHWAB_HTTP_TIMEOUT_MS = Math.max(
+  2_000,
+  parseInt(process.env.SCHWAB_HTTP_TIMEOUT_MS ?? "", 10) || 12_000,
+);
+
+async function schwabFetch(
+  url: string,
+  init?: RequestInit,
+  timeoutMs: number = SCHWAB_HTTP_TIMEOUT_MS,
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (e) {
+    if ((e as { name?: string })?.name === "AbortError") {
+      throw new Error(`SCHWAB_TIMEOUT after ${timeoutMs}ms: ${url}`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function maskSchwabClientId(clientId: string): string {
   const id = String(clientId ?? "").trim();
   if (!id) return "(unset)";
@@ -601,7 +629,7 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
       { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
     ];
     for (const a of attempts) {
-      const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+      const resp = await schwabFetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body }, 15_000);
       if (!resp.ok) continue;
       const json = await resp.json() as any;
       const accessToken = String(json?.access_token ?? "");
@@ -675,7 +703,7 @@ async function safeSchwabFetchWithAuthRetry(params: {
     await tokenUpdate(active);
   }
 
-  let resp = await fetch(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
+  let resp = await schwabFetch(url, { headers: { Authorization: `Bearer ${active.accessToken}` } });
   if (resp.status !== 401) return resp;
 
   // Read body only on 401 so we can distinguish invalid_token.
@@ -686,7 +714,7 @@ async function safeSchwabFetchWithAuthRetry(params: {
   const refreshed = await refreshSchwabTokensTopLevelLocked(userId, appKind, active, "401");
   await tokenUpdate(refreshed);
   await sleep(150);
-  resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+  resp = await schwabFetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
 
   if (resp.status === 401) {
     console.error(`❌ Schwab auth retry failed twice [user=${userId} app=${appKind}]`);
@@ -825,7 +853,25 @@ async function loadSchwabTokensForUser(userId: number, app: SchwabAppKind = "def
 }
 
 async function saveSchwabTokensForUser(userId: number, tokens: SchwabTokenSet, app: SchwabAppKind = "default"): Promise<void> {
-  await setRuntimeStateValue(`${schwabTokenStatePrefix(app)}${userId}`, JSON.stringify(tokens));
+  // Schwab invalidates the previous refresh token on every refresh, so losing this write
+  // leaves the stored token dead and forces the user to re-authorize. Retry hard, and if
+  // it still fails, keep serving from the in-memory token rather than failing the request.
+  const key = `${schwabTokenStatePrefix(app)}${userId}`;
+  const payload = JSON.stringify(tokens);
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      await setRuntimeStateValue(key, payload);
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 5) await sleep(attempt * 500);
+    }
+  }
+  console.error(
+    `❌ SCHWAB_TOKEN_PERSIST_FAILED key=${key} — rotated refresh token could not be saved; ` +
+      `re-authorization will be required if this process restarts: ${String((lastErr as any)?.message ?? lastErr)}`,
+  );
 }
 
 async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): Promise<void> {
@@ -1064,7 +1110,7 @@ async function resolveSchwabAccountHash(
     redirectUri,
     requestUrl: url,
   });
-  const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url });
+  const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url, timeoutMs: SCHWAB_HTTP_TIMEOUT_MS });
   const text = await resp.text().catch(() => "");
   schwabOrderTrace("AFTER accountNumbers request", {
     alertId: sourceAlertId ?? null,
@@ -1102,20 +1148,26 @@ async function schwabTraderFetchWithAuthRetry(input: {
   appKind: SchwabAppKind;
   url: string;
   init?: RequestInit;
+  /** Left undefined for order submits, where an abort would hide whether Schwab accepted it. */
+  timeoutMs?: number;
 }): Promise<globalThis.Response> {
   schwabTraderCredentialTrace(input.appKind, input.userId, input.init?.method ? `${input.init.method} ${input.url}` : `GET ${input.url}`);
   const map = getSchwabTokenMap(input.appKind);
   let tokens = await getValidSchwabTokensForUserGlobal(input.userId, input.appKind);
 
-  const doFetch = (tok: SchwabTokenSet) =>
-    fetch(input.url, {
+  const doFetch = (tok: SchwabTokenSet) => {
+    const init: RequestInit = {
       ...input.init,
       headers: {
         Authorization: `Bearer ${tok.accessToken}`,
         Accept: "application/json",
         ...(input.init?.headers ?? {}),
       },
-    });
+    };
+    return input.timeoutMs === undefined
+      ? fetch(input.url, init)
+      : schwabFetch(input.url, init, input.timeoutMs);
+  };
 
   let resp = await doFetch(tokens);
   if (resp.status !== 401) return resp;
@@ -1207,7 +1259,7 @@ async function fetchSchwabOrderStatus(
     const app = resolveSchwabTraderAppKind();
     const accountHash = await resolveSchwabAccountHash(userId, app);
     const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders/${encodeURIComponent(orderId)}`;
-    const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url });
+    const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url, timeoutMs: SCHWAB_HTTP_TIMEOUT_MS });
     if (!resp.ok) return null;
     const json = (await resp.json()) as { status?: string };
     const status = String(json?.status ?? "").toUpperCase();
@@ -1838,14 +1890,26 @@ function simulateSmartFill(input: {
   return fallbackResult;
 }
 
-async function ensureRuntimeStateTable() {
-  await db.execute(sql`
-    CREATE TABLE IF NOT EXISTS app_runtime_state (
-      key text PRIMARY KEY,
-      value text NOT NULL,
-      updated_at timestamp NOT NULL DEFAULT now()
-    )
-  `);
+let runtimeStateTableReady: Promise<void> | null = null;
+/** Memoized: this was issuing a DDL round-trip on every market-data call. */
+async function ensureRuntimeStateTable(): Promise<void> {
+  if (runtimeStateTableReady) return runtimeStateTableReady;
+  const pending = (async () => {
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS app_runtime_state (
+        key text PRIMARY KEY,
+        value text NOT NULL,
+        updated_at timestamp NOT NULL DEFAULT now()
+      )
+    `);
+  })();
+  runtimeStateTableReady = pending;
+  try {
+    await pending;
+  } catch (e) {
+    runtimeStateTableReady = null;
+    throw e;
+  }
 }
 
 async function getRunStartAt(): Promise<Date> {
@@ -5999,7 +6063,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     let json: any = null;
     const errors: string[] = [];
     for (const a of attempts) {
-      const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+      const resp = await schwabFetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body }, 15_000);
       if (resp.ok) {
         json = await resp.json() as any;
         break;
@@ -6061,7 +6125,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     let json: any = null;
     const errors: string[] = [];
     for (const a of attempts) {
-      const resp = await fetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body });
+      const resp = await schwabFetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body }, 15_000);
       if (resp.ok) {
         json = await resp.json() as any;
         break;
@@ -6350,7 +6414,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       String(req.query.app ?? "").toLowerCase() === "paper" ? "paper" : "default";
     try {
       const tokens = await getValidSchwabTokensForUser(userId, appKind);
-      const call = async (path: string) => fetch(`${SCHWAB_API_BASE}${path}`, {
+      const call = async (path: string) => schwabFetch(`${SCHWAB_API_BASE}${path}`, {
         headers: { Authorization: `Bearer ${tokens.accessToken}` },
       });
 
@@ -6365,7 +6429,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const refreshed = await refreshSchwabTokensTopLevelLocked(userId, appKind, tokens, "401");
         getSchwabTokenMap(appKind).set(userId, refreshed);
         await saveSchwabTokensForUser(userId, refreshed, appKind);
-        resp = await fetch(`${SCHWAB_API_BASE}/accounts/accountNumbers`, {
+        resp = await schwabFetch(`${SCHWAB_API_BASE}/accounts/accountNumbers`, {
           headers: { Authorization: `Bearer ${refreshed.accessToken}` },
         });
         if (resp.status === 401) {
@@ -9723,7 +9787,7 @@ async function buildEmitTradeWithExecution(
       try {
         const tokens = await getValidSchwabTokensForUser(c.userId, c.appKind);
         const url = `${SCHWAB_MARKETDATA_BASE}${pathAndQuery}`;
-        let resp = await fetch(url, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
+        let resp = await schwabFetch(url, { headers: { Authorization: `Bearer ${tokens.accessToken}` } });
         if (resp.status === 401) {
           const body = await resp.text().catch(() => "");
           const isInvalidToken = /invalid_token/i.test(body);
@@ -9734,7 +9798,7 @@ async function buildEmitTradeWithExecution(
           getSchwabTokenMap(c.appKind).set(c.userId, refreshed);
           await saveSchwabTokensForUser(c.userId, refreshed, c.appKind);
           await sleep(150);
-          resp = await fetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
+          resp = await schwabFetch(url, { headers: { Authorization: `Bearer ${refreshed.accessToken}` } });
         }
         if (!resp.ok) continue;
         return await resp.json();
@@ -10497,7 +10561,7 @@ async function buildEmitTradeWithExecution(
       if (stored) {
         const url = `${SCHWAB_API_BASE}/accounts/accountNumbers`;
         schwabTraderCredentialTrace(app, userId, "GET /accounts/accountNumbers (debug)");
-        const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url });
+        const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url, timeoutMs: SCHWAB_HTTP_TIMEOUT_MS });
         const text = await resp.text().catch(() => "");
         let hash: string | null = null;
         if (resp.ok) {
