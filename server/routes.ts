@@ -2367,29 +2367,10 @@ let isFetchingPrices = false;
 async function fetchPriceForSymbol(symbol: string): Promise<number | null> {
   const js = await fetchSchwabJsonAnyUser(`/marketdata/v1/quotes?symbols=${encodeURIComponent(symbol)}&fields=quote`);
   if (!js || typeof js !== "object") return null;
-  const node = (js[symbol] ?? js[String(symbol).toUpperCase()] ?? Object.values(js)[0]) as any;
+  // Keyed lookup only — a positional fallback could return a different symbol's quote.
+  const node = (js[symbol] ?? js[String(symbol).toUpperCase()]) as any;
   if (!node || typeof node !== "object") return null;
-  const q = node.quote ?? node.regular ?? node.extended ?? node;
-  const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bestBidPrice);
-  const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.bestAskPrice);
-  const last = toQuoteNum(
-    q.lastPrice ??
-    q.last ??
-    q.mark ??
-    q.markPrice ??
-    q.regularMarketLastPrice ??
-    q.regularMarketTradePrice ??
-    q.closePrice,
-  );
-  const mid =
-    Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
-      ? (bid + ask) / 2
-      : NaN;
-  if (Number.isFinite(mid) && mid > 0) return mid;
-  if (Number.isFinite(last) && last > 0) return last;
-  if (Number.isFinite(bid) && bid > 0) return bid;
-  if (Number.isFinite(ask) && ask > 0) return ask;
-  return null;
+  return priceFromSchwabQuoteNode(node);
 }
 
 function priceFromSchwabQuoteNode(node: any): number | null {
@@ -2397,21 +2378,11 @@ function priceFromSchwabQuoteNode(node: any): number | null {
   const q = node.quote ?? node.regular ?? node.extended ?? node;
   const bid = toQuoteNum(q.bidPrice ?? q.bid ?? q.bestBidPrice);
   const ask = toQuoteNum(q.askPrice ?? q.ask ?? q.bestAskPrice);
-  const last = toQuoteNum(
-    q.lastPrice ??
-    q.last ??
-    q.mark ??
-    q.markPrice ??
-    q.regularMarketLastPrice ??
-    q.regularMarketTradePrice ??
-    q.closePrice,
-  );
-  const mid = Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0 ? (bid + ask) / 2 : NaN;
-  if (Number.isFinite(mid) && mid > 0) return mid;
-  if (Number.isFinite(last) && last > 0) return last;
-  if (Number.isFinite(bid) && bid > 0) return bid;
-  if (Number.isFinite(ask) && ask > 0) return ask;
-  return null;
+  // Midpoint only, and only when both sides came from this same quote. No last/mark/close
+  // substitution — a prior-session print must never stand in for a live spot price.
+  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0) return null;
+  const mid = (bid + ask) / 2;
+  return mid > 0 ? mid : null;
 }
 
 async function fetchLivePricesBatch(symbols: string[]): Promise<Record<string, number>> {
@@ -2728,11 +2699,11 @@ async function enrichContractsWithOptionsBook(contracts: OptionChainContract[]):
     for (const c of contracts) {
       const d = bookMap.get(norm(c.ticker));
       if (!d) continue;
-      const depth = Math.max(d.maxBidContracts ?? 0, d.maxAskContracts ?? 0);
-      if (depth > (c.volume ?? 0)) c.volume = depth;
+      // Resting book depth is not traded volume. Overwriting volume with it fabricated the
+      // input to the V/OI, notional, and block-size gates, so only the ask is refreshed here.
       if (d.bestAskPrice != null && d.bestAskPrice > 0) {
         const ask = d.bestAskPrice;
-        if (ask <= (c.premium ?? 0) * 1.08 || (c.premium ?? 0) <= 0) c.premium = ask;
+        if (ask <= (c.premium ?? 0) * 1.08) c.premium = ask;
       }
     }
   } catch (e) {
@@ -2811,14 +2782,13 @@ async function fetchSchwabOptionChain(
       const q = row.quote && typeof row.quote === "object" ? row.quote : {};
       const bid = toQuoteNum(row.bid ?? row.bidPrice ?? q.bidPrice ?? q.bid);
       const ask = toQuoteNum(row.ask ?? row.askPrice ?? q.askPrice ?? q.ask);
-      const mid =
-        Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
-          ? (bid + ask) / 2
-          : NaN;
-      const premium = Number.isFinite(ask) && ask > 0 ? ask : (Number.isFinite(mid) && mid > 0 ? mid : NaN);
+      // Entry is paid at the ask, so the premium feeding premium/notional gates must be the ask.
+      // A mid substitution understates cost and passes contracts on a price we cannot fill.
+      const premium = Number.isFinite(ask) && ask > 0 ? ask : NaN;
       if (!Number.isFinite(premium) || premium <= 0) continue;
+      // No assumed IV. A fabricated 25% silently satisfies the IV band gate.
       const ivRaw = toQuoteNum(row.volatility ?? row.iv ?? q.volatility);
-      const iv = Number.isFinite(ivRaw) && ivRaw > 0 ? (ivRaw > 1 ? ivRaw / 100 : ivRaw) : 0.25;
+      const iv = Number.isFinite(ivRaw) && ivRaw > 0 ? (ivRaw > 1 ? ivRaw / 100 : ivRaw) : NaN;
       const { vol, oi } = schwabOptionVolumeAndOi(row, q);
       const gamma = gammaFromSchwabChainRow({ ...row, greeks: row.greeks ?? q.greeks });
       const contractSym = String(
@@ -3060,10 +3030,8 @@ function findSchwabQuotesPayloadEntry(json: any, schwabSymbol: string): any {
     if (k === "errors" || k === "error" || k === "message") continue;
     if (normalizeSchwabSymbolKey(k) === want) return v;
   }
-  for (const [k, v] of Object.entries(json)) {
-    if (k === "errors" || k === "error") continue;
-    return v;
-  }
+  // No positional fallback: returning the first entry can hand back a different contract's
+  // quote, which would price a position off the wrong option entirely.
   return null;
 }
 
@@ -3130,13 +3098,13 @@ const OPTION_QUOTE_MAX_AGE_MS = Math.max(
 );
 
 /**
- * Fresh when the broker quote timestamp is within OPTION_QUOTE_MAX_AGE_MS of now.
- * When the broker timestamp is missing we cannot prove staleness, so we do not block (return true)
- * to avoid stranding positions that would otherwise never reprice; a present-but-old timestamp is stale.
+ * Fresh only when Schwab supplied a broker quote timestamp within OPTION_QUOTE_MAX_AGE_MS.
+ * A missing timestamp cannot be assumed current — treating it as fresh would let a frozen or
+ * prior-session quote look live.
  */
 function isOptionQuoteFresh(brokerQuoteTimeMs: number | null | undefined, nowMs: number = Date.now()): boolean {
   if (brokerQuoteTimeMs == null || !Number.isFinite(brokerQuoteTimeMs) || brokerQuoteTimeMs <= 0) {
-    return true;
+    return false;
   }
   return nowMs - brokerQuoteTimeMs <= OPTION_QUOTE_MAX_AGE_MS;
 }
@@ -3220,7 +3188,13 @@ async function quoteDebitSpreadForAlert(trade: {
       undefined,
       SPREAD_QUOTE_STRIKE_COUNT,
     );
-    const spot = Number.isFinite(spotFallback) && spotFallback > 0 ? spotFallback : strikeNum;
+    // The underlying spot must be real. Substituting the strike puts the spread at the money by
+    // definition and silently selects the wrong short wing.
+    if (!Number.isFinite(spotFallback) || spotFallback <= 0) {
+      console.warn(`SPREAD_QUOTE_DATA_UNAVAILABLE symbol=${trade.symbol} missing=stock_price`);
+      return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
+    }
+    const spot = spotFallback;
     const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
       chain,
       expiry,
@@ -3603,10 +3577,13 @@ function updateMarketBias(prices: Record<string, number>): void {
 function biasedOptionType(): "CALL" | "PUT" {
   if (currentBias === "bullish") return "CALL";
   if (currentBias === "bearish") return "PUT";
-  const spy = livePrices["SPY"] ?? 0;
-  const spyMove = sessionOpenSPY ? (spy - sessionOpenSPY) / sessionOpenSPY : 0;
-  if (spyMove > 0.0005) return "CALL";
-  if (spyMove < -0.0005) return "PUT";
+  // A missing SPY price must not be read as a −100% move, which would force PUT on every trade.
+  const spy = livePrices["SPY"];
+  if (Number.isFinite(spy) && spy > 0 && sessionOpenSPY != null && sessionOpenSPY > 0) {
+    const spyMove = (spy - sessionOpenSPY) / sessionOpenSPY;
+    if (spyMove > 0.0005) return "CALL";
+    if (spyMove < -0.0005) return "PUT";
+  }
   return Math.random() < 0.5 ? "CALL" : "PUT";
 }
 
@@ -7733,14 +7710,10 @@ async function buildEmitTradeWithExecution(
         if (q.ask != null && q.ask > 0) return q.ask;
         return null;
       }
-      if (mode === "spread_sell") {
-        if (q.bid != null && q.bid > 0) return q.bid;
-        return null;
-      }
-      const r = await fetchSchwabOptionSnapshotRow(optionContract);
-      if (!r) return null;
-      const price = pickOptionSnapshotMark(r);
-      return price > 0 ? price : null;
+      // Exit is a sell-to-close, so it prices at the bid. No last-trade or day-close
+      // substitution — a print from earlier is not a price we can exit at now.
+      if (q.bid != null && q.bid > 0) return q.bid;
+      return null;
     } catch { /* ignore */ }
     return null;
   }
@@ -7790,8 +7763,11 @@ async function buildEmitTradeWithExecution(
         expGte,
         expLte,
       );
-      const S = Number.isFinite(spot) && spot > 0 ? spot : strike;
-      const shortC = pickDebitSpreadShortContract(chain, expiry, strike, S, dir);
+      if (!Number.isFinite(spot) || spot <= 0) {
+        console.warn(`SPREAD_SHORTK_DATA_UNAVAILABLE symbol=${symbol} missing=stock_entry_price`);
+        return null;
+      }
+      const shortC = pickDebitSpreadShortContract(chain, expiry, strike, spot, dir);
       if (shortC == null || !Number.isFinite(shortC.strikePrice) || Math.abs(shortC.strikePrice - strike) < 1e-9) {
         return null;
       }
@@ -7891,7 +7867,7 @@ async function buildEmitTradeWithExecution(
         const naturalEntry = parseFloat(String(alertRow?.spreadNetDebit ?? ""));
         if (!Number.isFinite(naturalEntry) || naturalEntry <= 0) continue;
         const looksLikeLongLegOnly =
-          width > 0 && Number.isFinite(entryStored) && entryStored > width + 0.05;
+          width != null && Number.isFinite(entryStored) && entryStored > width + 0.05;
         const farFromNatural =
           Number.isFinite(entryStored) &&
           entryStored > 0 &&
@@ -8060,7 +8036,27 @@ async function buildEmitTradeWithExecution(
     strategy?: string | null;
   },
     preloadedQuotes?: Map<string, SchwabLegQuote>,
-  ): Promise<{ currentPremium: number; pnlPct: number; fromLive: boolean; quoteFresh: boolean }> {
+  ): Promise<{
+    currentPremium: number;
+    pnlPct: number;
+    fromLive: boolean;
+    quoteFresh: boolean;
+    dataUnavailable: string | null;
+  }> {
+    // Abort marker: no price, no P&L, and the exact field that was missing. Callers gate on
+    // `fromLive`, so nothing downstream can consume a substituted value.
+    const dataUnavailable = (field: string) => {
+      console.warn(
+        `POSITION_DATA_UNAVAILABLE id=${pos.id ?? "?"} symbol=${pos.symbol ?? "?"} missing=${field}`,
+      );
+      return {
+        currentPremium: NaN,
+        pnlPct: NaN,
+        fromLive: false,
+        quoteFresh: false,
+        dataUnavailable: field,
+      };
+    };
     const entryPremium = parseFloat(pos.entryPrice as string);
     const strike = parseFloat(pos.strikePrice as string);
     const expiry = pos.expirationDate as string;
@@ -8117,7 +8113,13 @@ async function buildEmitTradeWithExecution(
             );
           }
         }
-        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        return dataUnavailable(
+          longLeg == null && shortLeg == null
+            ? "spread_both_leg_quotes"
+            : longLeg == null
+              ? "spread_long_leg_quote"
+              : "spread_short_leg_quote",
+        );
       }
 
       // Entry is natural debit (long ask − short bid). Prefer that unit; fall back to mid / leg
@@ -8129,7 +8131,7 @@ async function buildEmitTradeWithExecution(
             `long[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"}] ` +
             `short[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"}]`,
         );
-        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        return dataUnavailable("spread_natural_debit(long_ask+short_bid)");
       }
 
       const spreadQuotesFresh =
@@ -8138,7 +8140,7 @@ async function buildEmitTradeWithExecution(
 
       if (!Number.isFinite(entryPremium) || entryPremium <= 0) {
         console.warn(`SPREAD_ENTRY_BASIS_MISSING id=${pos.id ?? "?"} symbol=${symbol}`);
-        return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+        return dataUnavailable("entry_basis");
       }
 
       const pnlSpreadPct = ((liveMark - entryPremium) / entryPremium) * 100;
@@ -8152,15 +8154,21 @@ async function buildEmitTradeWithExecution(
             `basis=${Number(entryPremium).toFixed(4)} pnlPct=${pnlSpreadPct.toFixed(2)} fresh=${spreadQuotesFresh}`,
         );
       }
-      return { currentPremium: liveMark, pnlPct: pnlSpreadPct, fromLive: true, quoteFresh: spreadQuotesFresh };
+      return {
+        currentPremium: liveMark,
+        pnlPct: pnlSpreadPct,
+        fromLive: true,
+        quoteFresh: spreadQuotesFresh,
+        dataUnavailable: null,
+      };
     }
 
     if (isSpreadBook) {
-      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+      return dataUnavailable("spread_short_strike");
     }
 
     if (!strike || !expiry || isNaN(entryPremium) || !symbol) {
-      return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+      return dataUnavailable("position_contract_fields");
     }
 
     const ticker = buildOccTicker(symbol, strike, expiry, pos.optionType as string);
@@ -8178,17 +8186,13 @@ async function buildEmitTradeWithExecution(
         : await fetchLiveOptionQuote(symbol, ticker);
     // Freshness reported separately (quoteFresh); the live mark still updates the UI, but a stale
     // broker timestamp prevents the monitor from closing on lagging/frozen data.
-    const singleQuoteFresh = qSingle == null ? true : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
+    const singleQuoteFresh = qSingle == null ? false : isOptionQuoteFresh(qSingle.brokerQuoteTimeMs);
     // Singles book entry at ask (scanner). Marking bid vs ask entry is phantom −10%+ at open.
     // Keep journal current on ask (same unit as entry); exit paths still use this mark consistently.
+    // Ask only. Substituting mark or bid when ask is absent switches pricing method
+    // mid-position against an ask-based entry basis and fabricates the P&L.
     const livePrice =
-      qSingle?.ask != null && qSingle.ask > 0
-        ? qSingle.ask
-        : qSingle?.mark != null && qSingle.mark > 0
-          ? qSingle.mark
-          : qSingle?.bid != null && qSingle.bid > 0
-            ? qSingle.bid
-            : null;
+      qSingle?.ask != null && Number(qSingle.ask) > 0 ? Number(qSingle.ask) : null;
     if (livePrice != null && livePrice > 0) {
       const pnlLongPct = ((livePrice - entryPremium) / entryPremium) * 100;
       const pnlPct = pnlLongPct;
@@ -8198,12 +8202,19 @@ async function buildEmitTradeWithExecution(
             `bid=${qSingle?.bid ?? "-"} ask=${qSingle?.ask ?? "-"} pnlPct=${pnlPct.toFixed(2)} fresh=${singleQuoteFresh}`,
         );
       }
-      return { currentPremium: livePrice, pnlPct, fromLive: true, quoteFresh: singleQuoteFresh };
+      return {
+        currentPremium: livePrice,
+        pnlPct,
+        fromLive: true,
+        quoteFresh: singleQuoteFresh,
+        dataUnavailable: null,
+      };
     }
 
-    console.warn(`SINGLE_QUOTE_UNAVAILABLE symbol=${symbol} ticker=${ticker}`);
-    if (POSITION_UPDATE_TRACE) console.warn(`POSITION_QUOTE_STALE symbol=${symbol}`);
-    return { currentPremium: entryPremium, pnlPct: 0, fromLive: false, quoteFresh: false };
+    console.warn(
+      `SINGLE_QUOTE_UNAVAILABLE symbol=${symbol} ticker=${ticker} ask=${qSingle?.ask ?? "-"}`,
+    );
+    return dataUnavailable("single_leg_ask");
   }
 
   // Sync version for callers that already have stock price (no model fallback)
@@ -8422,7 +8433,7 @@ async function buildEmitTradeWithExecution(
         const minTpPct = isDebitSpreadOpen ? spreadPreTrailPct : MIN_TP_PCT_SINGLE;
 
         const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
-        const markRounded = money2(Math.max(0.01, currentPremium));
+        const markRounded = money2(currentPremium);
         const markPnlRounded =
           Number.isFinite(entryPrem) && entryPrem > 0 ? pnlAt(entryPrem, markRounded) : pnlPct;
 
@@ -8430,17 +8441,15 @@ async function buildEmitTradeWithExecution(
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
 
         // Hard stop is enforced immediately on the live mark — no min-hold grace. A trade must never
-        // ride past the configured stop (−50% default). The booked P&L is still clamped to the stop
-        // below so a single transient mark cannot record worse than the intended risk.
+        // ride past the configured stop (−50% default). The booked P&L records the real mark: a gap
+        // through the stop is a fact about the fill, not something to round back up to the stop.
         if (pnlPct <= STOP_LOSS_PCT + EPS) {
           const exitPremiumLive = markRounded;
           const markPnl =
             Number.isFinite(entryPrem) && entryPrem > 0
               ? pnlAt(entryPrem, exitPremiumLive)
               : pnlPct;
-          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0
-            ? Math.max(STOP_LOSS_PCT, markPnl)
-            : pnlPct;
+          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0 ? markPnl : pnlPct;
           const exitStr = exitPremiumLive.toFixed(2);
           const pnlStr = bookedPnlPct.toFixed(2);
           await closePositionWithBrokerExit({
@@ -9949,22 +9958,42 @@ async function buildEmitTradeWithExecution(
 
       const creditQuotesValid =
         creditNetNatural != null &&
-        creditWidth > 0 &&
+        creditWidth != null &&
         creditNetNatural <= creditWidth * 1.05 + 0.01;
       const debitQuotesValid =
         debitNetNatural != null &&
-        debitWidth > 0 &&
+        debitWidth != null &&
         debitNetNatural <= debitWidth * 1.05 + 0.01;
 
+      const creditMetrics = creditQuotesValid
+        ? creditSpreadMetrics(creditWidth!, creditNetNatural!)
+        : null;
+      const debitMetrics = debitQuotesValid
+        ? debitSpreadMetrics(debitWidth!, debitNetNatural!)
+        : null;
+
+      // An unquotable spread reports null, never a $0 risk figure that reads like real data.
       const creditSpread =
-        creditQuotesValid
-          ? { ...creditSpreadMetrics(creditWidth, creditNetNatural!), legsComplete: true }
-          : { spreadWidth: creditWidth, netCredit: 0, maxProfitUsd: 0, maxRiskUsd: 0, legsComplete: false };
+        creditMetrics != null
+          ? { ...creditMetrics, legsComplete: true }
+          : {
+              spreadWidth: creditWidth,
+              netCredit: null,
+              maxProfitUsd: null,
+              maxRiskUsd: null,
+              legsComplete: false,
+            };
 
       const debitSpread =
-        debitQuotesValid
-          ? { ...debitSpreadMetrics(debitWidth, debitNetNatural!), legsComplete: true }
-          : { spreadWidth: debitWidth, netDebit: 0, maxRiskUsd: 0, maxProfitUsd: 0, legsComplete: false };
+        debitMetrics != null
+          ? { ...debitMetrics, legsComplete: true }
+          : {
+              spreadWidth: debitWidth,
+              netDebit: null,
+              maxRiskUsd: null,
+              maxProfitUsd: null,
+              legsComplete: false,
+            };
 
       const singleMid = mainLeg?.mid ?? null;
       const singleAsk = mainLeg?.ask ?? null;

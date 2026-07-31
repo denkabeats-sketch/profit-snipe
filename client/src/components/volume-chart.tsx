@@ -1149,10 +1149,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       Number(optionsChain.creditSoldStrike),
                       Number(optionsChain.creditBoughtStrike),
                     )
-                  : 0;
+                  : null;
               const creditFromLegs =
-                soldLeg != null && boughtLeg != null && creditWidthFromStrikes > 0
-                  ? creditSpreadMetrics(creditWidthFromStrikes, Math.max(0, soldLeg - boughtLeg))
+                soldLeg != null && boughtLeg != null && creditWidthFromStrikes != null
+                  ? creditSpreadMetrics(creditWidthFromStrikes, soldLeg - boughtLeg)
                   : null;
               const netCredit =
                 chainReady && optionsChain.creditSoldLeg && optionsChain.creditBoughtLeg
@@ -1177,10 +1177,10 @@ export function VolumeChart({ trades }: VolumeChartProps) {
                       Number(optionsChain.debitBoughtStrike),
                       Number(optionsChain.debitSoldStrike),
                     )
-                  : 0;
+                  : null;
               const debitFromLegs =
-                debitBuyLeg != null && debitSellLeg != null && debitWidthFromStrikes > 0
-                  ? debitSpreadMetrics(debitWidthFromStrikes, Math.max(0, debitBuyLeg - debitSellLeg))
+                debitBuyLeg != null && debitSellLeg != null && debitWidthFromStrikes != null
+                  ? debitSpreadMetrics(debitWidthFromStrikes, debitBuyLeg - debitSellLeg)
                   : null;
               const netDebit =
                 chainReady && optionsChain.debitBoughtLeg && optionsChain.debitSoldLeg

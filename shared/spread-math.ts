@@ -1,9 +1,13 @@
-/** Spread width in dollars per share (absolute strike distance). */
-export function spreadWidthUsd(strikeA: number, strikeB: number): number {
+/**
+ * Spread width in dollars per share (absolute strike distance).
+ * Returns null on unusable strikes — a 0 width would silently zero out max risk.
+ */
+export function spreadWidthUsd(strikeA: number, strikeB: number): number | null {
   const a = Number(strikeA);
   const b = Number(strikeB);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
-  return Math.abs(a - b);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) return null;
+  const width = Math.abs(a - b);
+  return width > 0 ? width : null;
 }
 
 export function legMid(
@@ -18,11 +22,11 @@ export function legMid(
 
 type SpreadLegQuote = { bid?: number | null; ask?: number | null; mark?: number | null } | null | undefined;
 
-function legMarkOrMid(leg: SpreadLegQuote): number | null {
+/** Broker leg mark, only when Schwab actually published one. No mid substitution. */
+function legMark(leg: SpreadLegQuote): number | null {
   if (!leg) return null;
   const m = leg.mark != null ? Number(leg.mark) : NaN;
-  if (Number.isFinite(m) && m > 0) return m;
-  return legMid(leg.bid, leg.ask);
+  return Number.isFinite(m) && m > 0 ? m : null;
 }
 
 /** Long leg of a debit spread — pay the ask (Schwab/TOS natural buy). */
@@ -81,20 +85,16 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
 }
 
 /**
- * Broker-style MTM for a debit spread (account valuation): leg marks → mid−mid → natural exit.
+ * Broker-style MTM for a debit spread (account valuation), from Schwab leg marks only.
  * Do NOT use this against a natural-debit entry basis — that produces phantom −10% / −30% at open.
  * Journal P&L must use {@link debitSpreadJournalMark} so entry and current share one unit.
  */
 export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  const lm = legMarkOrMid(longLeg);
-  const sm = legMarkOrMid(shortLeg);
-  if (lm != null && sm != null) {
-    const fromLegMarks = lm - sm;
-    if (fromLegMarks > 0) return fromLegMarks;
-  }
-  const mid = debitSpreadMidNet(longLeg, shortLeg);
-  if (mid != null && mid > 0) return mid;
-  return debitSpreadNaturalMark(longLeg, shortLeg);
+  const lm = legMark(longLeg);
+  const sm = legMark(shortLeg);
+  if (lm == null || sm == null) return null;
+  const net = lm - sm;
+  return net > 0 ? net : null;
 }
 
 /**
@@ -106,26 +106,30 @@ export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: Spread
 }
 
 /**
- * Live reprice mark: prefer natural (same unit as entry), then mid, then Schwab leg marks.
- * Never freeze P&L when Schwab publishes marks but one NBBO side is missing.
+ * Live reprice mark for an open debit spread. Locked to the natural debit — the same unit the
+ * position was booked at — so P&L and stop decisions never switch pricing basis mid-position.
+ * Returns null when either leg is not fully two-sided; callers must treat that as
+ * DATA_UNAVAILABLE rather than valuing the position on a substituted price.
  */
 export function debitSpreadRepriceMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  const natural = debitSpreadNaturalNet(longLeg, shortLeg);
-  if (natural != null && natural > 0) return natural;
-  const mid = debitSpreadMidNet(longLeg, shortLeg);
-  if (mid != null && mid > 0) return mid;
-  return debitSpreadLiveMark(longLeg, shortLeg);
+  return debitSpreadNaturalNet(longLeg, shortLeg);
 }
 
-/** Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100. */
+/**
+ * Credit spread: max profit = net credit × 100; max loss = (width − credit) × 100.
+ * Returns null on inconsistent inputs instead of clamping them into a plausible-looking
+ * range, which would hide a bad quote behind a valid-looking risk number.
+ */
 export function creditSpreadMetrics(spreadWidth: number, netCreditMid: number) {
-  const width = Math.max(0, spreadWidth);
-  const credit = Math.max(0, Math.min(netCreditMid, width));
+  const width = Number(spreadWidth);
+  const credit = Number(netCreditMid);
+  if (!Number.isFinite(width) || width <= 0) return null;
+  if (!Number.isFinite(credit) || credit <= 0 || credit > width) return null;
   return {
     spreadWidth: width,
     netCredit: credit,
     maxProfitUsd: credit * 100,
-    maxRiskUsd: Math.max(0, (width - credit) * 100),
+    maxRiskUsd: (width - credit) * 100,
   };
 }
 
@@ -174,14 +178,20 @@ export function validateSpreadOpenQuote(input: {
   return { ok: true, naturalNet: natural, midNet: mid };
 }
 
-/** Debit spread: max risk = net debit × 100; max profit = (width − debit) × 100. */
+/**
+ * Debit spread: max risk = net debit × 100; max profit = (width − debit) × 100.
+ * Returns null on inconsistent inputs instead of clamping them into a plausible-looking
+ * range, which would report a real risk figure for an unusable quote.
+ */
 export function debitSpreadMetrics(spreadWidth: number, netDebitMid: number) {
-  const width = Math.max(0, spreadWidth);
-  const debit = Math.max(0, Math.min(netDebitMid, width));
+  const width = Number(spreadWidth);
+  const debit = Number(netDebitMid);
+  if (!Number.isFinite(width) || width <= 0) return null;
+  if (!Number.isFinite(debit) || debit <= 0 || debit > width) return null;
   return {
     spreadWidth: width,
     netDebit: debit,
     maxRiskUsd: debit * 100,
-    maxProfitUsd: Math.max(0, (width - debit) * 100),
+    maxProfitUsd: (width - debit) * 100,
   };
 }
