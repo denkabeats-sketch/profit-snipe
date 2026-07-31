@@ -5784,8 +5784,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       source_alert_id integer NOT NULL,
       created_at timestamp NOT NULL DEFAULT now()
     )
-  `);
-  await ensureRuntimeStateTable();
+  `).catch((e) => {
+    console.warn("Could not ensure broker_paper_orders table:", String(e));
+  });
+  await ensureRuntimeStateTable().catch((e) => {
+    console.warn("Could not ensure app_runtime_state table:", String(e));
+  });
   void hydrateSchwabCloseSubmittedAlertIds();
   void warmSchwabExecTokensOnStartup();
 
