@@ -542,8 +542,12 @@ const SCHWAB_MARKETDATA_BASE = "https://api.schwabapi.com";
 type SchwabTokenSet = {
   accessToken: string;
   refreshToken: string;
-  expiresAt: number; // epoch ms
+  expiresAt: number; // epoch ms — access-token expiry
   scope?: string;
+  /** First successful OAuth authorize (epoch ms). Used for health / re-auth warnings. */
+  authorizedAt?: number;
+  /** Last successful refresh or authorize (epoch ms). */
+  lastRefreshedAt?: number;
 };
 type SchwabAppKind = "default" | "paper";
 type SchwabOAuthEnv = {
@@ -562,10 +566,19 @@ const SCHWAB_TOKEN_REFRESH_BUFFER_MS = Math.max(
   30_000,
   parseInt(process.env.SCHWAB_TOKEN_REFRESH_BUFFER_MS ?? "", 10) || 120_000,
 );
-// Proactive refresh loop to prevent token expiry during long scans.
+// Proactive refresh loop to prevent token expiry during long scans / idle weekends.
 const SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS = Math.max(
   60_000,
-  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 20 * 60_000,
+  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 15 * 60_000,
+);
+/**
+ * Force a refresh-token rotation even when the access token is still valid.
+ * Keeps the session alive across idle periods; Schwab rotates refresh tokens on refresh,
+ * and losing a rotated token to a failed DB write is the #1 cause of "random" logouts.
+ */
+const SCHWAB_TOKEN_KEEPALIVE_MS = Math.max(
+  30 * 60_000,
+  parseInt(process.env.SCHWAB_TOKEN_KEEPALIVE_MS ?? "", 10) || 6 * 60 * 60_000,
 );
 // Single-session control: prevent multiple concurrent refreshes per user/app in-process.
 const schwabTokenRefreshInFlight = new Map<string, Promise<SchwabTokenSet>>();
@@ -658,44 +671,81 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
       { headers: { Authorization: `Basic ${basicEncoded}`, "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() },
       { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `${body.toString()}&client_id=${enc(clientId)}&client_secret=${enc(clientSecret)}` },
     ];
+    let lastStatus = 0;
+    let lastBody = "";
     for (const a of attempts) {
       const resp = await schwabFetch(SCHWAB_TOKEN_URL, { method: "POST", headers: a.headers, body: a.body }, 15_000);
-      if (!resp.ok) continue;
+      lastStatus = resp.status;
+      if (!resp.ok) {
+        lastBody = await resp.text().catch(() => "");
+        continue;
+      }
       const json = await resp.json() as any;
       const accessToken = String(json?.access_token ?? "");
       const refreshToken = String(json?.refresh_token ?? old.refreshToken);
       const expiresInSec = Number(json?.expires_in ?? 1800);
       if (!accessToken) continue;
+      const nowMs = Date.now();
       return {
         accessToken,
         refreshToken,
-        expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
+        expiresAt: nowMs + Math.max(60, expiresInSec) * 1000,
         scope: typeof json?.scope === "string" ? json.scope : old.scope,
+        authorizedAt: old.authorizedAt ?? nowMs,
+        lastRefreshedAt: nowMs,
       };
     }
+    throw new Error(
+      `Schwab token refresh failed for app=${app} status=${lastStatus} body=${lastBody.slice(0, 220)}`,
+    );
   }
 
-  throw new Error(`Schwab token refresh failed for app=${app}`);
+  throw new Error(`Schwab token refresh failed for app=${app}: no refresh token`);
 }
 
+/**
+ * Single-flight refresh that always starts from the latest DB refresh token.
+ * Prevents deploy/race logouts where memory still holds an already-rotated (dead) refresh token.
+ */
 async function refreshSchwabTokensTopLevelLocked(
   userId: number,
   app: SchwabAppKind,
   old: SchwabTokenSet,
-  reason: "proactive" | "precall" | "401" | "background",
+  reason: "proactive" | "precall" | "401" | "background" | "keepalive",
 ): Promise<SchwabTokenSet> {
   const key = schwabRefreshLockKey(userId, app);
   const existing = schwabTokenRefreshInFlight.get(key);
   if (existing) return await existing;
   const p = (async () => {
     const now = new Date().toISOString();
+    // Prefer DB copy — another instance may have rotated the refresh token already.
+    let base = old;
+    try {
+      const fromDb = await loadSchwabTokensForUser(userId, app);
+      if (fromDb?.refreshToken) {
+        if (fromDb.refreshToken !== old.refreshToken) {
+          console.warn(
+            `⚠️ Schwab DB refresh token newer than memory [user=${userId} app=${app} reason=${reason}] — using DB`,
+          );
+        }
+        base = {
+          ...fromDb,
+          authorizedAt: fromDb.authorizedAt ?? old.authorizedAt,
+        };
+      }
+    } catch (e) {
+      console.warn(`Schwab DB reload before refresh failed [user=${userId} app=${app}]:`, e);
+    }
+
     console.log(`🔄 Schwab token refresh start [user=${userId} app=${app} reason=${reason}] at ${now}`);
     try {
-      const refreshed = await refreshSchwabTokensTopLevel(old, app);
+      const refreshed = await refreshSchwabTokensTopLevel(base, app);
+      getSchwabTokenMap(app).set(userId, refreshed);
+      await saveSchwabTokensForUser(userId, refreshed, app);
       console.log(
         `✅ Schwab token refresh success [user=${userId} app=${app} reason=${reason}] expiresAt=${new Date(
           refreshed.expiresAt,
-        ).toISOString()}`,
+        ).toISOString()} lastRefreshedAt=${new Date(refreshed.lastRefreshedAt ?? Date.now()).toISOString()}`,
       );
       return refreshed;
     } catch (e) {
@@ -867,46 +917,64 @@ function schwabTokenStatePrefix(app: SchwabAppKind): string {
   return app === "paper" ? SCHWAB_PAPER_TOKEN_KEY_PREFIX : SCHWAB_TOKEN_KEY_PREFIX;
 }
 
-async function loadSchwabTokensForUser(userId: number, app: SchwabAppKind = "default"): Promise<SchwabTokenSet | null> {
-  const raw = await getRuntimeStateValue(`${schwabTokenStatePrefix(app)}${userId}`);
-  if (!raw) return null;
+function parseSchwabTokenSet(raw: unknown): SchwabTokenSet | null {
   try {
-    const obj = JSON.parse(raw) as Partial<SchwabTokenSet>;
-    const accessToken = String(obj.accessToken ?? "");
-    const refreshToken = String(obj.refreshToken ?? "");
-    const expiresAt = Number(obj.expiresAt ?? 0);
+    const obj = (typeof raw === "string" ? JSON.parse(raw) : raw) as Partial<SchwabTokenSet>;
+    const accessToken = String(obj?.accessToken ?? "");
+    const refreshToken = String(obj?.refreshToken ?? "");
+    const expiresAt = Number(obj?.expiresAt ?? 0);
     if (!accessToken || !refreshToken || !Number.isFinite(expiresAt) || expiresAt <= 0) return null;
-    return { accessToken, refreshToken, expiresAt, scope: typeof obj.scope === "string" ? obj.scope : undefined };
+    const authorizedAt = Number(obj?.authorizedAt ?? 0);
+    const lastRefreshedAt = Number(obj?.lastRefreshedAt ?? 0);
+    return {
+      accessToken,
+      refreshToken,
+      expiresAt,
+      scope: typeof obj?.scope === "string" ? obj.scope : undefined,
+      authorizedAt: Number.isFinite(authorizedAt) && authorizedAt > 0 ? authorizedAt : undefined,
+      lastRefreshedAt: Number.isFinite(lastRefreshedAt) && lastRefreshedAt > 0 ? lastRefreshedAt : undefined,
+    };
   } catch {
     return null;
   }
 }
 
+async function loadSchwabTokensForUser(userId: number, app: SchwabAppKind = "default"): Promise<SchwabTokenSet | null> {
+  const raw = await getRuntimeStateValue(`${schwabTokenStatePrefix(app)}${userId}`);
+  if (!raw) return null;
+  return parseSchwabTokenSet(raw);
+}
+
 async function saveSchwabTokensForUser(userId: number, tokens: SchwabTokenSet, app: SchwabAppKind = "default"): Promise<void> {
   // Schwab invalidates the previous refresh token on every refresh, so losing this write
-  // leaves the stored token dead and forces the user to re-authorize. Retry hard, and if
-  // it still fails, keep serving from the in-memory token rather than failing the request.
+  // leaves the stored token dead and forces the user to re-authorize. Retry hard + verify
+  // read-back so we never silently keep a dead token in DB.
   const key = `${schwabTokenStatePrefix(app)}${userId}`;
   const payload = JSON.stringify(tokens);
   let lastErr: unknown = null;
-  for (let attempt = 1; attempt <= 5; attempt++) {
+  for (let attempt = 1; attempt <= 6; attempt++) {
     try {
       await setRuntimeStateValue(key, payload);
-      return;
+      const verifyRaw = await getRuntimeStateValue(key);
+      const verified = parseSchwabTokenSet(verifyRaw);
+      if (verified?.refreshToken === tokens.refreshToken && verified.accessToken === tokens.accessToken) {
+        return;
+      }
+      lastErr = new Error("persist verify mismatch");
     } catch (e) {
       lastErr = e;
-      if (attempt < 5) await sleep(attempt * 500);
     }
+    if (attempt < 6) await sleep(attempt * 400);
   }
   console.error(
-    `❌ SCHWAB_TOKEN_PERSIST_FAILED key=${key} — rotated refresh token could not be saved; ` +
+    `❌ SCHWAB_TOKEN_PERSIST_FAILED key=${key} — rotated refresh token could not be saved/verified; ` +
       `re-authorization will be required if this process restarts: ${String((lastErr as any)?.message ?? lastErr)}`,
   );
 }
 
 async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): Promise<void> {
   const targetMap = getSchwabTokenMap(app);
-  if (targetMap.size > 0) return;
+  // Always merge from DB so a fresh deploy / second instance picks up the latest rotated refresh token.
   await ensureRuntimeStateTable();
   const keyPrefix = schwabTokenStatePrefix(app);
   const rows = await db.execute(sql`
@@ -923,22 +991,55 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
     if (!m) continue;
     const userId = Number(m[1]);
     if (!Number.isFinite(userId) || userId <= 0) continue;
-    try {
-      const obj = JSON.parse(String(r?.value ?? "{}")) as Partial<SchwabTokenSet>;
-      const accessToken = String(obj.accessToken ?? "");
-      const refreshToken = String(obj.refreshToken ?? "");
-      const expiresAt = Number(obj.expiresAt ?? 0);
-      if (!accessToken || !refreshToken || !Number.isFinite(expiresAt) || expiresAt <= 0) continue;
-      targetMap.set(userId, {
-        accessToken,
-        refreshToken,
-        expiresAt,
-        scope: typeof obj.scope === "string" ? obj.scope : undefined,
-      });
-    } catch {
-      continue;
+    const parsed = parseSchwabTokenSet(r?.value);
+    if (!parsed) continue;
+    const mem = targetMap.get(userId);
+    // Prefer DB when it has a newer refresh rotation (or memory is empty).
+    if (
+      !mem ||
+      (parsed.lastRefreshedAt ?? 0) >= (mem.lastRefreshedAt ?? 0) ||
+      parsed.refreshToken !== mem.refreshToken
+    ) {
+      targetMap.set(userId, parsed);
     }
   }
+}
+
+function schwabTokenKeepAliveNeeded(tok: SchwabTokenSet, now = Date.now()): boolean {
+  if (now >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) return true;
+  const last = tok.lastRefreshedAt ?? tok.authorizedAt ?? 0;
+  if (!last) return true;
+  return now - last >= SCHWAB_TOKEN_KEEPALIVE_MS;
+}
+
+function schwabTokenHealthSummary(tok: SchwabTokenSet | null | undefined): {
+  connected: boolean;
+  accessExpiresInSec: number | null;
+  lastRefreshedAt: string | null;
+  authorizedAt: string | null;
+  ageDays: number | null;
+  keepAliveDue: boolean;
+} {
+  if (!tok?.refreshToken) {
+    return {
+      connected: false,
+      accessExpiresInSec: null,
+      lastRefreshedAt: null,
+      authorizedAt: null,
+      ageDays: null,
+      keepAliveDue: false,
+    };
+  }
+  const now = Date.now();
+  const authorizedAt = tok.authorizedAt ?? tok.lastRefreshedAt ?? null;
+  return {
+    connected: true,
+    accessExpiresInSec: Math.max(0, Math.round((tok.expiresAt - now) / 1000)),
+    lastRefreshedAt: tok.lastRefreshedAt ? new Date(tok.lastRefreshedAt).toISOString() : null,
+    authorizedAt: authorizedAt ? new Date(authorizedAt).toISOString() : null,
+    ageDays: authorizedAt != null ? Number(((now - authorizedAt) / 86_400_000).toFixed(2)) : null,
+    keepAliveDue: schwabTokenKeepAliveNeeded(tok, now),
+  };
 }
 const IS_PRODUCTION_DEPLOY = process.env.NODE_ENV === "production";
 type BrokerMode = "paper" | "live";
@@ -6566,16 +6667,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   void hydrateSchwabCloseSubmittedAlertIds();
   void warmSchwabExecTokensOnStartup();
 
-  // Schwab token proactively refresh loop (keeps long-running scanners stable).
-  // Refreshes only when tokens are within `SCHWAB_TOKEN_REFRESH_BUFFER_MS` of expiry.
+  // Schwab keep-alive: refresh near access expiry AND force-rotate at least every
+  // SCHWAB_TOKEN_KEEPALIVE_MS so idle weekends / deploys never leave a stale refresh token.
   setInterval(() => {
-    // Fire-and-forget, but we still log failures.
     void (async () => {
       try {
         const execId = schwabExecUserIdFromEnv();
         await hydrateSchwabTokenMapFromState("default");
         await hydrateSchwabTokenMapFromState("paper");
-        const now = Date.now();
         const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
           { app: "default", map: schwabTokensByUserId },
           { app: "paper", map: schwabPaperTokensByUserId },
@@ -6584,11 +6683,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           for (const [userId, tok] of src.map.entries()) {
             if (execId != null && userId !== execId) continue;
             if (!tok.refreshToken) continue;
-            if (now < tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) continue;
-            const refreshed = await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, "background");
-            src.map.set(userId, refreshed);
-            await saveSchwabTokensForUser(userId, refreshed, src.app);
-            await sleep(120);
+            if (!schwabTokenKeepAliveNeeded(tok)) continue;
+            const reason =
+              Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS ? "background" : "keepalive";
+            try {
+              await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, reason);
+            } catch (err) {
+              console.error(`Schwab keep-alive refresh failed user=${userId} app=${src.app}:`, err);
+            }
+            await sleep(150);
           }
         }
       } catch (err) {
@@ -6599,6 +6702,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   /** Render/proxy liveness — no DB, no auth; avoids false 502 when app is up but heavy routes time out. */
   app.get("/api/healthz", (_req, res) => {
+    const execId = schwabExecUserIdFromEnv();
+    const mdTok =
+      (execId != null ? schwabTokensByUserId.get(execId) : undefined) ??
+      schwabTokensByUserId.values().next().value;
+    const traderTok =
+      (execId != null ? getSchwabTokenMap(SCHWAB_TRADER_APP_KIND).get(execId) : undefined) ??
+      getSchwabTokenMap(SCHWAB_TRADER_APP_KIND).values().next().value;
     res.status(200).json({
       ok: true,
       service: "profit-snipe",
@@ -6618,6 +6728,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         schwabTraderRedirectUri: SCHWAB_TRADER_OAUTH.redirectUri || null,
         schwabTraderTokenKeyPrefix: schwabTokenStatePrefix(SCHWAB_TRADER_APP_KIND),
         schwabOrderContracts: SCHWAB_ORDER_CONTRACTS,
+        marketDataToken: schwabTokenHealthSummary(mdTok),
+        traderToken: schwabTokenHealthSummary(traderTok),
+        keepAliveIntervalMin: Math.round(SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS / 60_000),
+        forceRotateHours: Math.round(SCHWAB_TOKEN_KEEPALIVE_MS / 3_600_000),
       },
     });
   });
@@ -7107,7 +7221,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Keep Schwab apps strictly separated: authorization codes are app-specific
       // and must be exchanged with the same app credentials that created them.
       const appUsed: SchwabAppKind = pending.app;
-      const tokens = await exchangeSchwabCodeForTokens(code, appUsed);
+      const exchanged = await exchangeSchwabCodeForTokens(code, appUsed);
+      const nowMs = Date.now();
+      const tokens: SchwabTokenSet = {
+        ...exchanged,
+        authorizedAt: nowMs,
+        lastRefreshedAt: nowMs,
+      };
       const map = getSchwabTokenMap(appUsed);
       map.set(pending.userId, tokens);
       await saveSchwabTokensForUser(pending.userId, tokens, appUsed);
