@@ -14,6 +14,21 @@ interface Props {
   isAdmin?: boolean;
 }
 
+/** Must match CLEAR_CONFIRM_PHRASE in server/routes.ts; the server rejects anything else. */
+const CLEAR_CONFIRM_PHRASE = "DELETE ALL DATA";
+
+/**
+ * The clear buttons sit inches apart with identical icons, and a plain confirm() is one
+ * keystroke from "OK" — that is how the entire research dataset was wiped once already.
+ * Requiring the phrase to be typed means a destructive clear cannot happen by reflex.
+ */
+function confirmDestructive(what: string): boolean {
+  const typed = window.prompt(
+    `${what}\n\nRows are snapshotted to the archive first and can be restored, but this removes them from every live view.\n\nType ${CLEAR_CONFIRM_PHRASE} to proceed:`,
+  );
+  return (typed ?? "").trim() === CLEAR_CONFIRM_PHRASE;
+}
+
 interface BacktestTodaySummary {
   total: number;
   open: number;
@@ -366,7 +381,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   const clearLiveMutation = useMutation({
     mutationFn: async () => {
       // Clear selected backtest date positions and current live trades on the server
-      await apiRequest("POST", "/api/backtest/clear", { date: selectedDate });
+      await apiRequest("POST", "/api/backtest/clear", { date: selectedDate, confirm: CLEAR_CONFIRM_PHRASE });
       if (selectedDate === etDateOffset(0)) {
         await apiRequest("POST", "/api/trades/clear");
       }
@@ -385,14 +400,20 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
 
   const resetTestRunMutation = useMutation({
     mutationFn: async () => {
-      await apiRequest("POST", "/api/backtest/reset-test-run");
+      const res = await apiRequest("POST", "/api/backtest/reset-test-run", { confirm: CLEAR_CONFIRM_PHRASE });
+      return res.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       qc.invalidateQueries({ queryKey: ["/api/backtest/today", "all"] });
       qc.invalidateQueries({ queryKey: ["/api/backtest/today-summary", "all"] });
       qc.invalidateQueries({ queryKey: ["/api/trades"] });
       qc.invalidateQueries({ queryKey: ["/api/broker/orders"] });
-      toast({ title: "Test run reset", description: "Cleared positions, alerts, and broker paper orders." });
+      toast({
+        title: "Test run reset",
+        description: data?.archiveBatchId
+          ? `Cleared positions, alerts, and broker paper orders. Restorable from archive batch ${data.archiveBatchId}.`
+          : "Cleared positions, alerts, and broker paper orders.",
+      });
     },
     onError: (err: Error) => {
       toast({ title: "Reset failed", description: err.message, variant: "destructive" });
@@ -666,7 +687,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               </button>
               <button
                 onClick={() => {
-                  if (!window.confirm(`Clear all backtest positions for ${selectedDate}? This cannot be undone.`)) return;
+                  if (!confirmDestructive(`Clear all backtest positions for ${selectedDate}?`)) return;
                   clearLiveMutation.mutate();
                 }}
                 disabled={clearLiveMutation.isPending}
@@ -677,7 +698,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
               </button>
               <button
                 onClick={() => {
-                  if (!window.confirm("Reset full test run? This clears all positions, alerts, and broker paper orders.")) return;
+                  if (!confirmDestructive("Reset full test run? This clears ALL positions, alerts, and broker paper orders across every date.")) return;
                   resetTestRunMutation.mutate();
                 }}
                 disabled={resetTestRunMutation.isPending}

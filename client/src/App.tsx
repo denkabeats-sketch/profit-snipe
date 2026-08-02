@@ -9,6 +9,7 @@ import { Dashboard } from "@/pages/dashboard";
 import { HowToUse } from "@/pages/how-to-use";
 import { BacktestResults } from "@/pages/backtest-results";
 import { BacktestPreview } from "@/pages/backtest-preview";
+import { ResearchDashboard } from "@/pages/research";
 import { Landing } from "@/pages/landing";
 import { Login } from "@/pages/login";
 import { Signup } from "@/pages/signup";
@@ -134,6 +135,23 @@ function BacktestRoute() {
   );
 }
 
+function ResearchRoute() {
+  const { ready, content } = useAuthenticatedRoute();
+  if (!ready) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background">
+        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+  if (content !== "authenticated") return content;
+  return (
+    <AuthenticatedLayout>
+      <ResearchDashboard />
+    </AuthenticatedLayout>
+  );
+}
+
 function Router() {
   return (
     <Switch>
@@ -143,6 +161,7 @@ function Router() {
       <Route path="/checkout/success" component={CheckoutSuccess} />
       <Route path="/checkout" component={Checkout} />
       <Route path="/guide" component={GuideRoute} />
+      <Route path="/research" component={ResearchRoute} />
       <Route path="/backtest-results" component={BacktestRoute} />
       <Route path="/backtest" component={BacktestRoute} />
       <Route path="/">

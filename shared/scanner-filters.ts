@@ -385,6 +385,31 @@ export function contractFlowPickScore(input: {
   return hitScore * 0.35 + notionalScore * 0.35 + volOiScore * 0.3;
 }
 
+/**
+ * How far each gate's actual value sat from its threshold at emit (capture only).
+ *
+ * A boolean records that gamma cleared 0.02; it cannot distinguish 0.021 from 0.21.
+ * These margins make the five gates measurable without changing any of them — nothing
+ * in the live path reads these values.
+ */
+export type AlertFilterMargins = {
+  gammaActual: number;
+  gammaThreshold: number;
+  gammaMargin: number;
+  volOiActual: number;
+  volOiThreshold: number;
+  volOiMargin: number;
+  blockVolumeActual: number;
+  blockVolumeThreshold: number;
+  blockVolumeMargin: number;
+  notionalActual: number;
+  notionalThreshold: number;
+  notionalMargin: number;
+  orbExtensionActual: number | null;
+  orbExtensionThreshold: number;
+  orbExtensionMargin: number | null;
+};
+
 /** Emit-time snapshot of every filter input and boolean result (immutable audit record). */
 export type AlertFilterSnapshot = {
   scanLegPremium: number;
@@ -398,6 +423,8 @@ export type AlertFilterSnapshot = {
   filterNotional: boolean;
   filterBlock: boolean;
   filterHits: number;
+  /** Capture-only; absent on snapshots built by older callers. */
+  margins?: AlertFilterMargins;
 };
 
 export function buildAlertFilterSnapshot(input: {
@@ -406,6 +433,11 @@ export function buildAlertFilterSnapshot(input: {
   volume: number;
   openInterest: number;
   premium: number;
+  /** Capture-only context for the ORB-extension margin. Does not affect any filter result. */
+  optionType?: string | null;
+  stockPrice?: number | null;
+  openingHigh?: number | null;
+  openingLow?: number | null;
 }): AlertFilterSnapshot {
   const v = input.volume ?? 0;
   const oi = input.openInterest ?? 0;
@@ -418,6 +450,23 @@ export function buildAlertFilterSnapshot(input: {
   const filterNotional = notional >= COND_NOTIONAL_MIN;
   const filterBlock = v >= COND_BLOCK_MIN;
   const filterHits = [filterOrb, filterGamma, filterVolOi, filterNotional, filterBlock].filter(Boolean).length;
+
+  const volOiRatio = oi > 0 ? v / oi : null;
+  const canScoreOrb =
+    input.optionType != null &&
+    Number.isFinite(Number(input.stockPrice)) &&
+    Number(input.stockPrice) > 0 &&
+    Number.isFinite(Number(input.openingHigh)) &&
+    Number.isFinite(Number(input.openingLow));
+  const orbExt = canScoreOrb
+    ? computeOrbExtensionPct({
+        optionType: String(input.optionType),
+        stockPrice: Number(input.stockPrice),
+        openingHigh: Number(input.openingHigh),
+        openingLow: Number(input.openingLow),
+      })
+    : null;
+
   return {
     scanLegPremium: prem,
     scanVolume: v,
@@ -430,11 +479,33 @@ export function buildAlertFilterSnapshot(input: {
     filterNotional,
     filterBlock,
     filterHits,
+    margins: {
+      gammaActual: gamma,
+      gammaThreshold: COND_GAMMA_MIN,
+      gammaMargin: gamma - COND_GAMMA_MIN,
+      // The V/OI gate is `volume > openInterest`, so the ratio threshold is 1.0.
+      volOiActual: volOiRatio ?? 0,
+      volOiThreshold: COND_VOL_OI_MIN_MULTIPLE,
+      volOiMargin: (volOiRatio ?? 0) - COND_VOL_OI_MIN_MULTIPLE,
+      blockVolumeActual: v,
+      blockVolumeThreshold: COND_BLOCK_MIN,
+      blockVolumeMargin: v - COND_BLOCK_MIN,
+      notionalActual: notional,
+      notionalThreshold: COND_NOTIONAL_MIN,
+      notionalMargin: notional - COND_NOTIONAL_MIN,
+      orbExtensionActual: orbExt,
+      orbExtensionThreshold: LIVE_MIN_ORB_EXTENSION_PCT,
+      orbExtensionMargin: orbExt != null ? orbExt - LIVE_MIN_ORB_EXTENSION_PCT : null,
+    },
   };
 }
 
+const num = (v: number | null | undefined, dp: number): string | undefined =>
+  v != null && Number.isFinite(v) ? v.toFixed(dp) : undefined;
+
 /** Map emit snapshot to option_trades insert columns (strings for numeric fields). */
 export function alertSnapshotToDbColumns(snapshot: AlertFilterSnapshot) {
+  const m = snapshot.margins;
   return {
     scanLegPremium: snapshot.scanLegPremium.toFixed(4),
     scanVolume: snapshot.scanVolume,
@@ -447,6 +518,25 @@ export function alertSnapshotToDbColumns(snapshot: AlertFilterSnapshot) {
     filterNotional: snapshot.filterNotional,
     filterBlock: snapshot.filterBlock,
     filterHits: snapshot.filterHits,
+    ...(m
+      ? {
+          gammaActual: num(m.gammaActual, 6),
+          gammaThreshold: num(m.gammaThreshold, 6),
+          gammaMargin: num(m.gammaMargin, 6),
+          volOiActual: num(m.volOiActual, 6),
+          volOiThreshold: num(m.volOiThreshold, 6),
+          volOiMargin: num(m.volOiMargin, 6),
+          blockVolumeActual: num(m.blockVolumeActual, 2),
+          blockVolumeThreshold: num(m.blockVolumeThreshold, 2),
+          blockVolumeMargin: num(m.blockVolumeMargin, 2),
+          notionalActual: num(m.notionalActual, 2),
+          notionalThreshold: num(m.notionalThreshold, 2),
+          notionalMargin: num(m.notionalMargin, 2),
+          orbExtensionActual: num(m.orbExtensionActual, 6),
+          orbExtensionThreshold: num(m.orbExtensionThreshold, 6),
+          orbExtensionMargin: num(m.orbExtensionMargin, 6),
+        }
+      : {}),
   };
 }
 

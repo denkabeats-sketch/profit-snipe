@@ -24,6 +24,7 @@ import {
   minMsBetweenRankedAlerts,
   MIN_CAPITAL_TARGET_USD,
   minutesSinceMarketOpenEt,
+  type LiveSignalScoreComponents,
 } from "./live-signal-rank";
 import {
   creditSpreadMetrics,
@@ -78,9 +79,38 @@ import {
 import { mapPool } from "./async-pool";
 import { db, pool } from "./db";
 import { optionTradeIsVisible } from "./option-trade-visible";
+import {
+  archiveAndDeleteRows,
+  newArchiveBatchId,
+  listArchiveBatches,
+  restoreArchiveBatch,
+} from "./row-archive";
+import { buildCompletenessReport } from "./capture-completeness";
+import { buildMondayReadinessReport } from "./live-readiness";
+import { startNightlyBackupScheduler, runBackupNow, getLastBackupStatus } from "./db-backup";
+import { runResearchEngine } from "./research-engine";
+import {
+  listResearchRunSummaries,
+  getResearchRun,
+  analyzeStability,
+  runDailyResearchNow,
+  saveResearchRun,
+  startDailyResearchScheduler,
+  getResearchSchedulerStatus,
+} from "./research-history";
 import { registerTradeFeedInvalidator } from "./trade-feed-sync";
 import { lt, desc, asc, inArray, and, eq, gt, gte, sql, max, isNull } from "drizzle-orm";
-import { optionTrades, backtestPositions, users, brokerPaperOrders, type InsertTradeLog } from "@shared/schema";
+import {
+  optionTrades,
+  backtestPositions,
+  users,
+  brokerPaperOrders,
+  scannerCandidates,
+  ivHistory,
+  type InsertScannerCandidate,
+  type InsertIvHistory,
+  type InsertTradeLog,
+} from "@shared/schema";
 import { hashPassword, sessionPlanFromDb, isAdminEmail } from "./auth";
 import { startBacktestJob, backtestJob } from "./historical-backtest";
 import {
@@ -2343,6 +2373,179 @@ function symbolIV(symbol: string): number {
   return Math.max(0.05, Math.min(1.5, cachedVix * mult * noise));
 }
 
+// ---------------------------------------------------------------------------
+// Volatility regime capture (Phase 13) — stamped on every alert, read by nothing.
+//
+// Deliberately separate from `fetchVix`/`cachedVix`, which drive the UI IV baseline. This
+// provider only fills capture columns, so it must never block a scan or throw into one:
+// refreshes happen in the background and `getVixContext()` returns null until one succeeds.
+// ---------------------------------------------------------------------------
+type VixContext = {
+  level: number;
+  change1d: number | null;
+  change5d: number | null;
+  /** Date of the latest daily bar used, YYYY-MM-DD. */
+  asOf: string;
+  fetchedAtMs: number;
+};
+
+let vixContext: VixContext | null = null;
+let vixContextInFlight: Promise<void> | null = null;
+const VIX_CONTEXT_TTL_MS = 10 * 60 * 1000;
+
+function getVixContext(): VixContext | null {
+  return vixContext;
+}
+
+async function refreshVixContext(): Promise<void> {
+  if (vixContext && Date.now() - vixContext.fetchedAtMs < VIX_CONTEXT_TTL_MS) return;
+  if (vixContextInFlight) return vixContextInFlight;
+  vixContextInFlight = (async () => {
+    try {
+      const res = await fetch(
+        "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX?interval=1d&range=1mo",
+        { headers: { "User-Agent": "Mozilla/5.0 (compatible; GammaScout/1.0)" } },
+      );
+      if (!res.ok) return;
+      const json = (await res.json()) as any;
+      const result = json?.chart?.result?.[0];
+      const stamps = result?.timestamp;
+      const closesRaw = result?.indicators?.quote?.[0]?.close;
+      if (!Array.isArray(stamps) || !Array.isArray(closesRaw)) return;
+      const series: Array<{ t: number; c: number }> = [];
+      for (let i = 0; i < stamps.length; i++) {
+        const t = Number(stamps[i]);
+        const c = Number(closesRaw[i]);
+        if (Number.isFinite(t) && t > 0 && Number.isFinite(c) && c > 0) series.push({ t: t * 1000, c });
+      }
+      if (series.length === 0) return;
+      const live = Number(result?.meta?.regularMarketPrice);
+      const last = series[series.length - 1]!;
+      const level = Number.isFinite(live) && live > 0 ? live : last.c;
+      const closeNBack = (n: number): number | null => {
+        const idx = series.length - 1 - n;
+        return idx >= 0 ? series[idx]!.c : null;
+      };
+      const prev1 = closeNBack(1);
+      const prev5 = closeNBack(5);
+      vixContext = {
+        level,
+        change1d: prev1 != null ? level - prev1 : null,
+        change5d: prev5 != null ? level - prev5 : null,
+        asOf: new Date(last.t).toISOString().slice(0, 10),
+        fetchedAtMs: Date.now(),
+      };
+    } catch {
+      /* capture-only: a missing VIX context leaves the columns null */
+    } finally {
+      vixContextInFlight = null;
+    }
+  })();
+  return vixContextInFlight;
+}
+
+// ---------------------------------------------------------------------------
+// Write-only capture tables (Phase 14 + 16).
+//
+// Both writers are called after the scan decision is already final and are always invoked
+// fire-and-forget. They swallow their own errors: a failed observability insert must never
+// surface as a scanner error, delay a tick, or block an alert.
+// ---------------------------------------------------------------------------
+
+/** One row per candidate per closed 5m bar — not per tick, or a sustained breakout floods the table. */
+const scannerCandidateBatchesWritten = new Map<string, number>();
+const SCANNER_CANDIDATE_MAX_ROWS_PER_BATCH = 20;
+
+function shouldWriteCandidateBatch(key: string): boolean {
+  if (scannerCandidateBatchesWritten.has(key)) return false;
+  scannerCandidateBatchesWritten.set(key, Date.now());
+  if (scannerCandidateBatchesWritten.size > 400) {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [k, at] of scannerCandidateBatchesWritten) {
+      if (at < cutoff) scannerCandidateBatchesWritten.delete(k);
+    }
+  }
+  return true;
+}
+
+async function recordScannerCandidates(rows: InsertScannerCandidate[]): Promise<void> {
+  if (rows.length === 0) return;
+  try {
+    await db.insert(scannerCandidates).values(rows.slice(0, SCANNER_CANDIDATE_MAX_ROWS_PER_BATCH));
+  } catch (e) {
+    if (Date.now() % 300_000 < 10_000) {
+      console.warn(`SCANNER_CANDIDATE_CAPTURE_FAIL ${String((e as Error)?.message ?? e)}`);
+    }
+  }
+}
+
+/** Stamps the emitted alert id onto the batch this alert came from, for later joins. */
+async function linkScannerCandidateBatch(batchKey: string, alertId: number): Promise<void> {
+  try {
+    await db
+      .update(scannerCandidates)
+      .set({ emittedAlertId: alertId })
+      .where(eq(scannerCandidates.scanBatchId, batchKey));
+  } catch {
+    /* capture-only: the batch remains queryable by symbol + scan_at_ms */
+  }
+}
+
+/** IV Rank/Percentile need months of history and cannot be backfilled — start the series now. */
+const ivSampleLastAtBySymbol = new Map<string, number>();
+const IV_SAMPLE_INTERVAL_MS = 10 * 60 * 1000;
+
+async function recordIvObservations(rows: InsertIvHistory[]): Promise<void> {
+  if (rows.length === 0) return;
+  try {
+    await db.insert(ivHistory).values(rows);
+  } catch (e) {
+    if (Date.now() % 300_000 < 10_000) {
+      console.warn(`IV_HISTORY_CAPTURE_FAIL ${String((e as Error)?.message ?? e)}`);
+    }
+  }
+}
+
+/**
+ * Periodic per-symbol IV sample taken from a chain the scanner already fetched.
+ * Throttled to one observation per symbol per 10 minutes; adds no API calls.
+ */
+function sampleChainIvHistory(
+  symbol: string,
+  contracts: OptionChainContract[],
+  spot: number,
+  optionType: "CALL" | "PUT",
+): void {
+  const sym = symbol.toUpperCase();
+  const last = ivSampleLastAtBySymbol.get(sym);
+  const now = Date.now();
+  if (last != null && now - last < IV_SAMPLE_INTERVAL_MS) return;
+  const usable = contracts.filter((c) => Number.isFinite(c.impliedVolatility) && c.impliedVolatility > 0);
+  if (usable.length === 0) return;
+  ivSampleLastAtBySymbol.set(sym, now);
+  const atm = usable.reduce((best, c) =>
+    Math.abs(c.strikePrice - spot) < Math.abs(best.strikePrice - spot) ? c : best,
+  );
+  const vix = getVixContext();
+  void recordIvObservations([
+    {
+      symbol: sym,
+      tradeDate: todayET(),
+      observedAtMs: String(now),
+      occSymbol: atm.ticker,
+      optionType,
+      strikePrice: atm.strikePrice.toFixed(2),
+      expirationDate: atm.expirationDate,
+      daysToExpiration: Math.round(atm.daysToExpiration),
+      impliedVolatility: atm.impliedVolatility.toFixed(6),
+      atmImpliedVolatility: atm.impliedVolatility.toFixed(6),
+      stockPrice: spot.toFixed(4),
+      vixLevel: vix != null ? vix.level.toFixed(4) : null,
+      source: "sample",
+    },
+  ]);
+}
+
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 // In-memory only: return fresh Polygon quotes, never reboot-stale disk values.
@@ -2558,7 +2761,38 @@ interface OptionChainContract {
   gamma: number;
   premium: number;
   impliedVolatility: number;
+  /**
+   * Everything else Schwab already sends back on each chain row (Phase 13).
+   *
+   * Capture only. No filter, threshold, ranking, pick, or emit gate reads this object —
+   * `volume`, `openInterest`, `gamma`, `premium`, and `impliedVolatility` above remain the
+   * sole decision inputs. Fields are `null` when Schwab omitted them; nothing is inferred.
+   */
+  capture?: OptionChainContractCapture;
 }
+
+type OptionChainContractCapture = {
+  delta: number | null;
+  gamma: number | null;
+  theta: number | null;
+  vega: number | null;
+  rho: number | null;
+  bid: number | null;
+  ask: number | null;
+  mark: number | null;
+  bidSize: number | null;
+  askSize: number | null;
+  spread: number | null;
+  spreadPct: number | null;
+  intrinsicValue: number | null;
+  extrinsicValue: number | null;
+  theoreticalOptionValue: number | null;
+  theoreticalVolatility: number | null;
+  inTheMoney: boolean | null;
+  /** Resting depth from the OPTIONS_BOOK stream; null when the book was not sampled. */
+  bookDepth: number | null;
+  bookSampled: boolean;
+};
 
 const SCHWAB_OPTIONS_DEBUG = false;
 
@@ -2705,6 +2939,10 @@ async function enrichContractsWithOptionsBook(contracts: OptionChainContract[]):
         const ask = d.bestAskPrice;
         if (ask <= (c.premium ?? 0) * 1.08) c.premium = ask;
       }
+      if (c.capture) {
+        c.capture.bookDepth = Math.max(d.maxBidContracts ?? 0, d.maxAskContracts ?? 0);
+        c.capture.bookSampled = true;
+      }
     }
   } catch (e) {
     if (Date.now() % 60_000 < 10_000) {
@@ -2739,6 +2977,64 @@ function slimChainContract(c: OptionChainContract): OptionChainContract {
     gamma: c.gamma,
     premium: c.premium,
     impliedVolatility: c.impliedVolatility,
+    capture: c.capture,
+  };
+}
+
+/** `null` unless Schwab sent a finite number — a missing greek must not read as 0. */
+function captureNum(v: unknown): number | null {
+  const n = toQuoteNum(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function captureBool(v: unknown): boolean | null {
+  if (typeof v === "boolean") return v;
+  if (v === "true") return true;
+  if (v === "false") return false;
+  return null;
+}
+
+/**
+ * Pulls every remaining field off a Schwab `/chains` row (Phase 13).
+ *
+ * Purely additive: the caller's decision inputs are already computed before this runs and
+ * are not passed back through here. Schwab quotes greeks per share and IV in percent.
+ */
+function buildChainContractCapture(
+  row: any,
+  q: any,
+  bid: number,
+  ask: number,
+): OptionChainContractCapture {
+  const g = (row?.greeks && typeof row.greeks === "object" ? row.greeks : null)
+    ?? (q?.greeks && typeof q.greeks === "object" ? q.greeks : null)
+    ?? {};
+  const bidOk = Number.isFinite(bid) && bid > 0;
+  const askOk = Number.isFinite(ask) && ask > 0;
+  const spread = bidOk && askOk ? ask - bid : null;
+  const theoVolRaw = captureNum(row?.theoreticalVolatility ?? q?.theoreticalVolatility);
+  return {
+    delta: captureNum(row?.delta ?? g.delta ?? q?.delta),
+    gamma: captureNum(row?.gamma ?? g.gamma ?? q?.gamma),
+    theta: captureNum(row?.theta ?? g.theta ?? q?.theta),
+    vega: captureNum(row?.vega ?? g.vega ?? q?.vega),
+    rho: captureNum(row?.rho ?? g.rho ?? q?.rho),
+    bid: bidOk ? bid : null,
+    ask: askOk ? ask : null,
+    mark: captureNum(row?.mark ?? row?.markPrice ?? q?.mark ?? q?.markPrice),
+    bidSize: captureNum(row?.bidSize ?? q?.bidSize),
+    askSize: captureNum(row?.askSize ?? q?.askSize),
+    spread,
+    spreadPct: spread != null && askOk ? spread / ask : null,
+    intrinsicValue: captureNum(row?.intrinsicValue ?? q?.intrinsicValue),
+    extrinsicValue: captureNum(row?.extrinsicValue ?? q?.extrinsicValue),
+    theoreticalOptionValue: captureNum(row?.theoreticalOptionValue ?? q?.theoreticalOptionValue),
+    // Schwab reports this in percent like `volatility`; store it on the same 0–1 scale as IV.
+    theoreticalVolatility:
+      theoVolRaw != null && theoVolRaw > 0 ? (theoVolRaw > 1 ? theoVolRaw / 100 : theoVolRaw) : null,
+    inTheMoney: captureBool(row?.inTheMoney ?? q?.inTheMoney),
+    bookDepth: null,
+    bookSampled: false,
   };
 }
 
@@ -2806,6 +3102,7 @@ async function fetchSchwabOptionChain(
         gamma: Number.isFinite(gamma) ? gamma : 0,
         premium,
         impliedVolatility: iv,
+        capture: buildChainContractCapture(row, q, bid, ask),
       });
     }
   }
@@ -3109,7 +3406,38 @@ function isOptionQuoteFresh(brokerQuoteTimeMs: number | null | undefined, nowMs:
   return nowMs - brokerQuoteTimeMs <= OPTION_QUOTE_MAX_AGE_MS;
 }
 
-type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
+type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null; greeks?: SchwabQuoteGreeks | null };
+
+/**
+ * Greeks off a `/marketdata/v1/quotes` option node (Phase 17) — display/capture only.
+ *
+ * Pricing, repricing, and stop-loss decisions read `bid`/`ask`/`mark` only; this field is
+ * additive so `delta` stops being reported as a hardcoded zero. `MIN_DELTA` remains unused:
+ * making delta real is not the same as filtering on it.
+ */
+type SchwabQuoteGreeks = {
+  delta: number | null;
+  gamma: number | null;
+  theta: number | null;
+  vega: number | null;
+  rho: number | null;
+};
+
+function extractGreeksFromSchwabQuoteNode(node: any): SchwabQuoteGreeks | null {
+  if (!node || typeof node !== "object") return null;
+  for (const bucket of [node.quote, node.greeks, node.regular, node]) {
+    if (!bucket || typeof bucket !== "object") continue;
+    const g: SchwabQuoteGreeks = {
+      delta: captureNum(bucket.delta),
+      gamma: captureNum(bucket.gamma),
+      theta: captureNum(bucket.theta),
+      vega: captureNum(bucket.vega),
+      rho: captureNum(bucket.rho),
+    };
+    if (g.delta != null || g.gamma != null || g.theta != null || g.vega != null) return g;
+  }
+  return null;
+}
 
 /** Batch Schwab option NBBO — single snapshot for all legs (module scope: backfill + live). */
 async function fetchSchwabOptionQuotesBatch(
@@ -3138,13 +3466,40 @@ async function fetchSchwabOptionQuotesBatch(
       const mark = extractMarkFromSchwabQuoteNode(entry);
       if (bid == null && ask == null && mark == null) continue;
       const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-      out.set(occ, { bid, ask, mark, quotedAtMs, brokerQuoteTimeMs });
+      out.set(occ, {
+        bid,
+        ask,
+        mark,
+        quotedAtMs,
+        brokerQuoteTimeMs,
+        greeks: extractGreeksFromSchwabQuoteNode(entry),
+      });
     }
   }
   return out;
 }
 
 /** Quote debit spread for alert emit + commit + backfill. */
+/**
+ * The short leg of a committed debit spread (Phase 18) — capture only.
+ *
+ * Only `spreadCommitShortK` was ever persisted, which made the risk actually taken on a
+ * vertical unreconstructable after the fact. Recording the wing does not change how it is
+ * chosen: the selection loop below is untouched.
+ */
+type SpreadShortLegCapture = {
+  occSymbol: string;
+  strikePrice: number;
+  contract: OptionChainContractCapture | null;
+  impliedVolatility: number | null;
+  gamma: number | null;
+  volume: number | null;
+  openInterest: number | null;
+  quoteBid: number | null;
+  quoteAsk: number | null;
+  quoteMark: number | null;
+};
+
 async function quoteDebitSpreadForAlert(trade: {
   symbol: string;
   strikePrice: string | number;
@@ -3160,6 +3515,8 @@ async function quoteDebitSpreadForAlert(trade: {
   netDebitMid: number | null;
   spreadCommitShortK: number | null;
   spreadCommitExpiry: string | null;
+  /** Capture only (Phase 18) — the short wing that previously survived as a bare strike. */
+  shortLegCapture: SpreadShortLegCapture | null;
 }> {
   const strikeNum = parseFloat(String(trade.strikePrice));
   const expiry = String(trade.expirationDate ?? "").trim();
@@ -3171,9 +3528,10 @@ async function quoteDebitSpreadForAlert(trade: {
   let spreadCommitExpiry: string | null = null;
   let netDebitQuoted: number | null = null;
   let netDebitMid: number | null = null;
+  let shortLegCapture: SpreadShortLegCapture | null = null;
 
   if (!liveDebitSpreadExecutionEnabled() || !Number.isFinite(strikeNum) || strikeNum <= 0 || !expiry) {
-    return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
+    return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
   }
 
   try {
@@ -3192,7 +3550,7 @@ async function quoteDebitSpreadForAlert(trade: {
     // definition and silently selects the wrong short wing.
     if (!Number.isFinite(spotFallback) || spotFallback <= 0) {
       console.warn(`SPREAD_QUOTE_DATA_UNAVAILABLE symbol=${trade.symbol} missing=stock_price`);
-      return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
+      return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
     }
     const spot = spotFallback;
     const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
@@ -3242,6 +3600,18 @@ async function quoteDebitSpreadForAlert(trade: {
         usedDebitSpread = true;
         spreadCommitShortK = shortK;
         spreadCommitExpiry = expiry;
+        shortLegCapture = {
+          occSymbol: occShort,
+          strikePrice: shortK,
+          contract: shortPick.capture ?? null,
+          impliedVolatility: Number.isFinite(shortPick.impliedVolatility) ? shortPick.impliedVolatility : null,
+          gamma: Number.isFinite(shortPick.gamma) ? shortPick.gamma : null,
+          volume: Number.isFinite(shortPick.volume) ? shortPick.volume : null,
+          openInterest: Number.isFinite(shortPick.openInterest) ? shortPick.openInterest : null,
+          quoteBid: captureNum((shortLegQ as any)?.bid),
+          quoteAsk: captureNum((shortLegQ as any)?.ask),
+          quoteMark: captureNum((shortLegQ as any)?.mark),
+        };
         break;
       }
     }
@@ -3254,7 +3624,7 @@ async function quoteDebitSpreadForAlert(trade: {
     console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
   }
 
-  return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry };
+  return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
 }
 
 function extractGammaFromSchwabQuoteNode(node: any): number | null {
@@ -3849,6 +4219,9 @@ interface FiveMinBar {
   low: number;
   /** When set: candle end time (ms). Used to drop stale history when the API omits recent bars. */
   barEndMs?: number;
+  /** Capture only (Phase 15) — breakout candle body/volume. No signal logic reads these. */
+  open?: number;
+  volume?: number;
 }
 
 interface FiveMinBarExt extends FiveMinBar {
@@ -3887,7 +4260,7 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
   });
   const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
   try {
-    const bars = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; close?: number; c?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
+    const bars = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; close?: number; c?: number; high?: number; h?: number; low?: number; l?: number; open?: number; o?: number; volume?: number; v?: number }> | undefined;
     if (!bars?.length) return null;
 
     const now = Date.now();
@@ -3909,7 +4282,16 @@ async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> 
     const high = Number(last.high ?? last.h);
     const low = Number(last.low ?? last.l);
     if (!Number.isFinite(close) || !Number.isFinite(high) || !Number.isFinite(low)) return null;
-    const bar = { close, high, low, barEndMs };
+    const open = Number(last.open ?? last.o);
+    const volume = Number(last.volume ?? last.v);
+    const bar: FiveMinBar = {
+      close,
+      high,
+      low,
+      barEndMs,
+      ...(Number.isFinite(open) ? { open } : {}),
+      ...(Number.isFinite(volume) ? { volume } : {}),
+    };
     closedFiveMinBarCache[sym] = { bar, ts: now };
     return bar;
   } catch {
@@ -4305,8 +4687,87 @@ function isOrbLockedSymbol(symbol: string): boolean {
 
 type OrbSnapshotPayload = {
   etDate: string;
-  symbols: Record<string, { high: number; low: number; schwab: true }>;
+  symbols: Record<string, { high: number; low: number; schwab: true; metrics?: OrbMetrics }>;
 };
+
+/**
+ * Structure of the 9:30–9:44 ET opening range (Phase 15) — capture only.
+ *
+ * Derived from the same 1-minute candles already fetched to lock the ORB high/low, so it
+ * costs no extra API calls. `getOrbBoundsForScanner` remains the only thing the scanner
+ * reads; nothing here feeds a gate.
+ */
+type OrbMetrics = {
+  width: number;
+  widthPct: number;
+  volume: number;
+  barCount: number;
+  touchesHigh: number;
+  touchesLow: number;
+};
+
+const orbMetricsBySymbol: Record<string, OrbMetrics> = {};
+
+/** 9:30–9:44 ET. Matches the bar window used to lock the range. */
+const ORB_WINDOW_MINUTES = 15;
+
+/**
+ * Consecutive closed 5m bars that held outside the ORB, from already-cached bars only.
+ *
+ * Returns null when this symbol's bars are not in cache — this runs inside the scan loop,
+ * so it must never trigger a price-history fetch and slow the tick or burn rate limit.
+ */
+function countCachedBarsOutsideOrb(
+  symbol: string,
+  isCall: boolean,
+  orbHigh: number,
+  orbLow: number,
+): number | null {
+  let bars: FiveMinBarExt[] | null = null;
+  for (const [key, row] of recentFiveMinBarsCache) {
+    if (key.startsWith(`${symbol.toUpperCase()}_`)) {
+      bars = row.bars;
+      break;
+    }
+  }
+  if (!bars || bars.length === 0) return null;
+  let streak = 0;
+  for (let i = bars.length - 1; i >= 0; i--) {
+    const c = bars[i]!.close;
+    const outside = isCall ? c > orbHigh : c < orbLow;
+    if (!outside) break;
+    streak++;
+  }
+  return streak;
+}
+
+/** A bar "touches" an extreme when it comes within 5% of the range's width of it. */
+function computeOrbMetrics(
+  bars: Array<{ high: number; low: number; volume: number }>,
+  high: number,
+  low: number,
+): OrbMetrics | null {
+  if (bars.length === 0 || !(high > 0) || !(low > 0) || high < low) return null;
+  const width = high - low;
+  const mid = (high + low) / 2;
+  const eps = width * 0.05;
+  let touchesHigh = 0;
+  let touchesLow = 0;
+  let volume = 0;
+  for (const b of bars) {
+    if (Number.isFinite(b.high) && b.high >= high - eps) touchesHigh++;
+    if (Number.isFinite(b.low) && b.low <= low + eps) touchesLow++;
+    if (Number.isFinite(b.volume) && b.volume > 0) volume += b.volume;
+  }
+  return {
+    width,
+    widthPct: mid > 0 ? (width / mid) * 100 : 0,
+    volume,
+    barCount: bars.length,
+    touchesHigh,
+    touchesLow,
+  };
+}
 
 function isSchwabOrbLocked(symbol: string): boolean {
   return lockedOrbSchwab[symbol] === true && isOrbLockedSymbol(symbol);
@@ -4331,6 +4792,7 @@ async function restoreOrbSnapshotFromDb(etDate: string): Promise<number> {
       if (!Number.isFinite(bounds.high) || !Number.isFinite(bounds.low)) continue;
       if (bounds.high <= 0 || bounds.low <= 0 || bounds.high < bounds.low) continue;
       applyOrbBounds(sym, bounds.high, bounds.low, true);
+      if (bounds.metrics) orbMetricsBySymbol[sym] = bounds.metrics;
       n++;
     }
     if (n > 0) {
@@ -4347,10 +4809,15 @@ let lastOrbPersistAt = 0;
 async function persistOrbSnapshotToDb(etDate: string, force = false): Promise<void> {
   const now = Date.now();
   if (!force && now - lastOrbPersistAt < 30_000) return;
-  const symbols: Record<string, { high: number; low: number; schwab: true }> = {};
+  const symbols: OrbSnapshotPayload["symbols"] = {};
   for (const s of SYMBOLS) {
     if (!isSchwabOrbLocked(s)) continue;
-    symbols[s] = { high: lockedOrbHigh[s]!, low: lockedOrbLow[s]!, schwab: true };
+    symbols[s] = {
+      high: lockedOrbHigh[s]!,
+      low: lockedOrbLow[s]!,
+      schwab: true,
+      ...(orbMetricsBySymbol[s] ? { metrics: orbMetricsBySymbol[s] } : {}),
+    };
   }
   if (Object.keys(symbols).length === 0) return;
   try {
@@ -4467,7 +4934,7 @@ async function fetchAndLockRealOrb(maxSymbols = SYMBOLS.length): Promise<number>
         endDate: String(end),
       });
       const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
-      const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; high?: number; h?: number; low?: number; l?: number }> | undefined;
+      const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; high?: number; h?: number; low?: number; l?: number; volume?: number; v?: number }> | undefined;
       if (!candles?.length) continue;
       // Opening range: first 15 min — 9:30–9:45 ET (bars 9:30, 9:31, … 9:44)
       const orbBars = candles.filter((b: any) => {
@@ -4487,6 +4954,16 @@ async function fetchAndLockRealOrb(maxSymbols = SYMBOLS.length): Promise<number>
           orbL <= orbH
         ) {
           applyOrbBounds(symbol, orbH, orbL, true);
+          const metrics = computeOrbMetrics(
+            orbBars.map((b: any) => ({
+              high: Number(b.high ?? b.h),
+              low: Number(b.low ?? b.l),
+              volume: Number(b.volume ?? b.v ?? 0),
+            })),
+            orbH,
+            orbL,
+          );
+          if (metrics) orbMetricsBySymbol[symbol] = metrics;
           locked++;
         }
       }
@@ -4754,6 +5231,35 @@ type ScannerQualifiedTrade = {
   breakoutBarEndMs: number;
   /** Immutable filter snapshot at qualification (single-leg premium, enriched volume, booleans). */
   emitSnapshot: AlertFilterSnapshot;
+  /** Capture-only context (Phase 13/15/16). Stripped before insert into decision columns. */
+  capture: ScannerTradeCapture;
+};
+
+/**
+ * Everything measurable at qualification that the scanner does not act on (Phase 13/15/16).
+ *
+ * Assembled after every gate has already run, from values the pipeline had anyway. Carried
+ * on the qualified trade purely so `commitLiveRankedAlert` can persist it.
+ */
+type ScannerTradeCapture = {
+  contract: OptionChainContractCapture | null;
+  occSymbol: string;
+  daysToExpiration: number;
+  orb: OrbMetrics | null;
+  breakoutBar: {
+    open: number | null;
+    high: number;
+    low: number;
+    close: number;
+    size: number | null;
+    sizePct: number | null;
+    volume: number | null;
+  };
+  minutesSinceOpen: number;
+  minutesAfterOrb: number;
+  confirmationTicksOutsideOrb: number;
+  confirmationBarsOutsideOrb: number | null;
+  vix: VixContext | null;
 };
 
 /** Qualify every active symbol each tick when possible; emits flow fans out from this list. */
@@ -4763,6 +5269,8 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   lastScannerCycleAt = Date.now();
   const now = Date.now();
   pruneLiveEmitMemory(now);
+  // Capture-only VIX refresh; deliberately not awaited so it cannot delay or fail a scan.
+  void refreshVixContext();
   await restoreOrbBoundsFast(getOrbFetchDate());
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
@@ -5067,6 +5575,154 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return conditionsMet(score);
     });
 
+    sampleChainIvHistory(symbol, contracts, S, optionType);
+
+    /**
+     * First stage that excluded a contract, in the same order the pipeline applies them.
+     * Pure re-evaluation of predicates already run above — it mutates nothing and its result
+     * is never consulted by the scanner.
+     */
+    const candidateRejectReason = (c: OptionChainContract): string | null => {
+      const dte = contractDte(c);
+      if (dte === 0) return "zero_dte";
+      if (dte < MIN_DTE || dte > MAX_DTE) return "dte_range";
+      if (c.premium < dynamicMinPremium || c.premium > MAX_PREMIUM) return "premium_band";
+      const atmDist = Math.abs(c.strikePrice - S) / S;
+      if (atmDist < MIN_ATM_DISTANCE || atmDist > MAX_ATM_DISTANCE) return "atm_distance";
+      if (c.volume < MIN_CONTRACT_VOLUME || c.openInterest < MIN_CONTRACT_OI) return "liquidity";
+      if (!(c.impliedVolatility <= MAX_IV && c.impliedVolatility >= 0.05)) return "iv_band";
+      const hits = alertFilterHitCount({
+        orbBreakout: true,
+        gamma: c.gamma,
+        volume: c.volume,
+        openInterest: c.openInterest,
+        premium: c.premium,
+      });
+      if (hits < 3) return "filters_below_3";
+      if (hits < LIVE_ALERT_FILTER_HITS_REQUIRED) return "filter_hits";
+      if (c.premium < COND_MIN_PREMIUM) return "min_premium";
+      if (!contractInEmitSweetSpot({ volume: c.volume, premium: c.premium })) return "thin_notional";
+      return "not_selected";
+    };
+
+    /**
+     * Records what the scanner looked at and skipped (Phase 14). Called at every exit from
+     * the chain stage so rejections are captured even when nothing is emitted.
+     */
+    const captureScannerCandidates = (selectedTicker: string | null): void => {
+      if (contracts.length === 0) return;
+      const batchKey = `${symbol.toUpperCase()}_${optionType}_${breakoutBarEndMs}`;
+      if (!shouldWriteCandidateBatch(batchKey)) return;
+
+      const ordered = [...contracts].sort((a, b) => {
+        if (selectedTicker) {
+          if (a.ticker === selectedTicker) return -1;
+          if (b.ticker === selectedTicker) return 1;
+        }
+        return b.volume * b.premium - a.volume * a.premium;
+      });
+      const orbMetrics = orbMetricsBySymbol[symbol] ?? null;
+      const vix = getVixContext();
+      const minsOpen = getMarketMinutesSinceOpen();
+      const tradeDate = todayET();
+      const dec = (v: number | null | undefined, dp: number): string | null =>
+        v != null && Number.isFinite(v) ? Number(v).toFixed(dp) : null;
+      const int = (v: number | null | undefined): number | null =>
+        v != null && Number.isFinite(v) ? Math.round(v) : null;
+
+      const rows: InsertScannerCandidate[] = ordered
+        .slice(0, SCANNER_CANDIDATE_MAX_ROWS_PER_BATCH)
+        .map((c) => {
+          const cap = c.capture ?? null;
+          const isSelected = selectedTicker != null && c.ticker === selectedTicker;
+          const snap = buildAlertFilterSnapshot({
+            orbBreakout: true,
+            gamma: c.gamma,
+            volume: c.volume,
+            openInterest: c.openInterest,
+            premium: c.premium,
+            optionType,
+            stockPrice: S,
+            openingHigh: orbHigh,
+            openingLow: orbLow,
+          });
+          const ranked = computeLiveSignalScore(
+            {
+              gamma: c.gamma,
+              volume: c.volume,
+              openInterest: c.openInterest,
+              premium: c.premium,
+              filterHits: snap.filterHits,
+              stockPrice: S,
+              openingHigh: orbHigh,
+              openingLow: orbLow,
+              optionType,
+            },
+            now,
+          );
+          return {
+            scanBatchId: batchKey,
+            scanAtMs: String(now),
+            tradeDate,
+            symbol: symbol.toUpperCase(),
+            optionType,
+            selected: isSelected,
+            rejectReason: isSelected ? null : candidateRejectReason(c),
+            occSymbol: c.ticker,
+            strikePrice: c.strikePrice.toFixed(2),
+            expirationDate: c.expirationDate,
+            daysToExpiration: Math.round(c.daysToExpiration),
+            premium: c.premium.toFixed(4),
+            bid: dec(cap?.bid, 4),
+            ask: dec(cap?.ask, 4),
+            mark: dec(cap?.mark, 4),
+            bidSize: int(cap?.bidSize),
+            askSize: int(cap?.askSize),
+            spread: dec(cap?.spread, 4),
+            spreadPct: dec(cap?.spreadPct, 6),
+            volume: Math.round(c.volume),
+            openInterest: Math.round(c.openInterest),
+            impliedVolatility: dec(c.impliedVolatility, 6),
+            delta: dec(cap?.delta, 6),
+            gamma: dec(c.gamma, 6),
+            theta: dec(cap?.theta, 6),
+            vega: dec(cap?.vega, 6),
+            rho: dec(cap?.rho, 6),
+            intrinsicValue: dec(cap?.intrinsicValue, 4),
+            extrinsicValue: dec(cap?.extrinsicValue, 4),
+            theoreticalValue: dec(cap?.theoreticalOptionValue, 4),
+            inTheMoney: cap?.inTheMoney ?? null,
+            bookDepth: int(cap?.bookDepth),
+            notionalUsd: snap.scanNotionalUsd.toFixed(2),
+            volOiRatio: c.openInterest > 0 ? (c.volume / c.openInterest).toFixed(6) : null,
+            filterOrb: snap.filterOrb,
+            filterGamma: snap.filterGamma,
+            filterVolOi: snap.filterVolOi,
+            filterNotional: snap.filterNotional,
+            filterBlock: snap.filterBlock,
+            filterHits: snap.filterHits,
+            flowPickScore: contractFlowPickScore({
+              volume: c.volume,
+              openInterest: c.openInterest,
+              premium: c.premium,
+              filterHits: snap.filterHits,
+            }).toFixed(4),
+            rankScore: ranked.score,
+            rankLabel: ranked.label,
+            stockPrice: S.toFixed(4),
+            openingHigh: orbHigh.toFixed(4),
+            openingLow: orbLow.toFixed(4),
+            orbWidthPct: dec(orbMetrics?.widthPct, 6),
+            orbExtensionPct: dec(snap.margins?.orbExtensionActual, 6),
+            minutesSinceOpen: int(minsOpen),
+            vixLevel: dec(vix?.level, 4),
+            vixChange1d: dec(vix?.change1d, 4),
+            vixChange5d: dec(vix?.change5d, 4),
+          };
+        });
+      void recordScannerCandidates(rows);
+    };
+
     if (qualifying.length === 0) {
       b.noQualifying++;
       if (Date.now() % 90000 < 5000 && contracts.length > 0) {
@@ -5102,6 +5758,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
           },
         );
       }
+      captureScannerCandidates(null);
       return { trade: null, b, sigDelta };
     }
 
@@ -5127,6 +5784,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (eligibleHits.length === 0) {
       b.finalGate++;
       sigDelta++;
+      captureScannerCandidates(null);
       return { trade: null, b, sigDelta };
     }
     // Only $$$-clearing contracts (≥$150k notional) — no thin 4/5 fallback.
@@ -5145,14 +5803,21 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     if (!selectedBest) {
       b.finalGate++;
       sigDelta++;
+      captureScannerCandidates(null);
       return { trade: null, b, sigDelta };
     }
+    captureScannerCandidates(selectedBest.ticker);
     const emitSnapshot = buildAlertFilterSnapshot({
       orbBreakout: true,
       gamma: selectedBest.gamma,
       volume: selectedBest.volume,
       openInterest: selectedBest.openInterest,
       premium: selectedBest.premium,
+      // Capture-only context for the ORB-extension margin; does not affect any filter result.
+      optionType,
+      stockPrice: S,
+      openingHigh: orbHigh,
+      openingLow: orbLow,
     });
     const finalHits = emitSnapshot.filterHits;
 
@@ -5177,6 +5842,31 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       filterHits: finalHits,
     });
 
+    const minutesSinceOpen = getMarketMinutesSinceOpen();
+    const barOpen = Number.isFinite(lastClosedBar.open) ? (lastClosedBar.open as number) : null;
+    const barVolume = Number.isFinite(lastClosedBar.volume) ? (lastClosedBar.volume as number) : null;
+    const barSize = barOpen != null ? close5m - barOpen : null;
+    const capture: ScannerTradeCapture = {
+      contract: selectedBest.capture ?? null,
+      occSymbol: selectedBest.ticker,
+      daysToExpiration: selectedDte,
+      orb: orbMetricsBySymbol[symbol] ?? null,
+      breakoutBar: {
+        open: barOpen,
+        high: high5m,
+        low: low5m,
+        close: close5m,
+        size: barSize,
+        sizePct: barSize != null && barOpen != null && barOpen > 0 ? (barSize / barOpen) * 100 : null,
+        volume: barVolume,
+      },
+      minutesSinceOpen,
+      minutesAfterOrb: minutesSinceOpen - ORB_WINDOW_MINUTES,
+      confirmationTicksOutsideOrb: (isCall ? ticksAboveOrb[symbol] : ticksBelowOrb[symbol]) ?? 0,
+      confirmationBarsOutsideOrb: countCachedBarsOutsideOrb(symbol, isCall, orbHigh, orbLow),
+      vix: getVixContext(),
+    };
+
     const row: ScannerQualifiedTrade = {
       symbol,
       strikePrice:       selectedBest.strikePrice.toFixed(2),
@@ -5194,6 +5884,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       filterHits:        finalHits,
       breakoutBarEndMs,
       emitSnapshot,
+      capture,
     };
     return { trade: row, b, sigDelta };
   };
@@ -5828,9 +6519,50 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   `).catch((e) => {
     console.warn("Could not ensure broker_paper_orders table:", String(e));
   });
+  // Must exist before any destructive admin endpoint runs, or a clear would have nowhere to
+  // snapshot to and would fail closed (which is the correct outcome, but noisy).
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS archived_rows (
+      id serial PRIMARY KEY,
+      source_table text NOT NULL,
+      source_id text NOT NULL,
+      batch_id text NOT NULL,
+      reason text NOT NULL,
+      payload jsonb NOT NULL,
+      restored_at timestamp,
+      archived_at timestamp NOT NULL DEFAULT now()
+    )
+  `).catch((e) => {
+    console.warn("Could not ensure archived_rows table:", String(e));
+  });
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS archived_rows_batch_idx ON archived_rows (batch_id)`).catch(() => {});
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS archived_rows_table_idx ON archived_rows (source_table)`).catch(() => {});
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS research_runs (
+      id serial PRIMARY KEY,
+      run_date text NOT NULL,
+      window_days integer NOT NULL DEFAULT 90,
+      sample_size integer NOT NULL,
+      total_wins integer NOT NULL DEFAULT 0,
+      total_losses integer NOT NULL DEFAULT 0,
+      baseline_win_rate numeric,
+      baseline_avg_return numeric,
+      baseline_profit_factor numeric,
+      variable_rankings jsonb NOT NULL,
+      interaction_rankings jsonb NOT NULL,
+      recommendations jsonb NOT NULL,
+      validation_metrics jsonb NOT NULL,
+      created_at timestamp NOT NULL DEFAULT now()
+    )
+  `).catch((e) => {
+    console.warn("Could not ensure research_runs table:", String(e));
+  });
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS research_runs_date_window_idx ON research_runs (run_date, window_days)`).catch(() => {});
   await ensureRuntimeStateTable().catch((e) => {
     console.warn("Could not ensure app_runtime_state table:", String(e));
   });
+  startNightlyBackupScheduler();
+  startDailyResearchScheduler();
   void hydrateSchwabCloseSubmittedAlertIds();
   void warmSchwabExecTokensOnStartup();
 
@@ -6216,7 +6948,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return null;
   }
 
-  type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null };
+  type SchwabLegQuote = { bid: number | null; ask: number | null; mark: number | null; quotedAtMs: number; brokerQuoteTimeMs: number | null; greeks?: SchwabQuoteGreeks | null };
 
   /** Batch Schwab option NBBO — single API round-trip so all legs share the same snapshot. */
   async function fetchSchwabOptionQuotesBatch(
@@ -6264,7 +6996,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             const mark = extractMarkFromSchwabQuoteNode(entry);
             if (bid == null && ask == null && mark == null) continue;
             const brokerQuoteTimeMs = extractQuoteTimeMsFromSchwabQuoteNode(entry);
-            out.set(occ, { bid, ask, mark, quotedAtMs, brokerQuoteTimeMs });
+            out.set(occ, {
+              bid,
+              ask,
+              mark,
+              quotedAtMs,
+              brokerQuoteTimeMs,
+              greeks: extractGreeksFromSchwabQuoteNode(entry),
+            });
           }
           filled = true;
           break;
@@ -6803,6 +7542,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return false;
   };
 
+  /**
+   * Second gate on the clear endpoints: the caller must echo an exact phrase.
+   *
+   * The three admin clear buttons sit side by side with identical icons, and one mis-click on
+   * "Reset Test Run" destroyed the entire research dataset. A browser confirm() is one
+   * keystroke away from "OK"; typing the phrase is not something you do by accident.
+   */
+  const CLEAR_CONFIRM_PHRASE = "DELETE ALL DATA";
+  const requireClearConfirmation = (req: any, res: any): boolean => {
+    const given = String(req?.body?.confirm ?? "").trim();
+    if (given === CLEAR_CONFIRM_PHRASE) return true;
+    res.status(400).json({
+      message: `Confirmation required. Send { "confirm": "${CLEAR_CONFIRM_PHRASE}" } to proceed.`,
+      requiredConfirmation: CLEAR_CONFIRM_PHRASE,
+    });
+    return false;
+  };
+
   // Preserve all prior trades/positions across restarts.
   // Manual cleanup remains available via /api/trades/clear.
 
@@ -7073,6 +7830,119 @@ async function buildEmitTradeWithExecution(
 
   
   /** Persist alert + paper/backtest hooks (shared by ranked and LIVE_RANK_DISABLED paths). */
+  /**
+   * Flattens the capture payloads into `option_trades` columns (Phase 13–18).
+   *
+   * Every column produced here is write-only. A `null`/`undefined` means Schwab did not
+   * send the field on this alert — nothing is defaulted, inferred, or carried over from a
+   * previous quote, because a fabricated zero in a greek would poison the very analysis
+   * these columns exist to enable.
+   */
+  function buildAlertCaptureColumns(input: {
+    scan: ScannerTradeCapture | null;
+    rankComponents: LiveSignalScoreComponents | null;
+    shortLeg: SpreadShortLegCapture | null;
+    longStrike: number;
+    shortStrike: number | null;
+    netDebit: number | null;
+    netDebitMid: number | null;
+    // Typed against the insert shape so a mistyped column name fails to compile rather than
+    // being silently dropped by the driver.
+  }): Partial<typeof optionTrades.$inferInsert> {
+    const dec = (v: number | null | undefined, dp: number): string | undefined =>
+      v != null && Number.isFinite(v) ? Number(v).toFixed(dp) : undefined;
+    const int = (v: number | null | undefined): number | undefined =>
+      v != null && Number.isFinite(v) ? Math.round(v) : undefined;
+
+    const c = input.scan?.contract ?? null;
+    const orb = input.scan?.orb ?? null;
+    const bar = input.scan?.breakoutBar ?? null;
+    const vix = input.scan?.vix ?? null;
+    const rc = input.rankComponents;
+    const sl = input.shortLeg;
+    const slc = sl?.contract ?? null;
+
+    // Spread geometry: width per share, risk/profit per contract (×100 multiplier).
+    const width =
+      input.shortStrike != null && Number.isFinite(input.shortStrike)
+        ? Math.abs(input.shortStrike - input.longStrike)
+        : null;
+    const maxRisk = input.netDebit != null ? input.netDebit * 100 : null;
+    const maxProfit = width != null && input.netDebit != null ? (width - input.netDebit) * 100 : null;
+
+    return {
+      legDelta: dec(c?.delta, 6),
+      legGamma: dec(c?.gamma, 6),
+      legTheta: dec(c?.theta, 6),
+      legVega: dec(c?.vega, 6),
+      legRho: dec(c?.rho, 6),
+      legBid: dec(c?.bid, 4),
+      legAsk: dec(c?.ask, 4),
+      legMark: dec(c?.mark, 4),
+      legBidSize: int(c?.bidSize),
+      legAskSize: int(c?.askSize),
+      legSpread: dec(c?.spread, 4),
+      legSpreadPct: dec(c?.spreadPct, 6),
+      legIntrinsicValue: dec(c?.intrinsicValue, 4),
+      legExtrinsicValue: dec(c?.extrinsicValue, 4),
+      legTheoreticalValue: dec(c?.theoreticalOptionValue, 4),
+      legTheoreticalVolatility: dec(c?.theoreticalVolatility, 6),
+      legInTheMoney: c?.inTheMoney ?? undefined,
+      legOccSymbol: input.scan?.occSymbol || undefined,
+      legDaysToExpiration: int(input.scan?.daysToExpiration),
+      scanBookDepth: int(c?.bookDepth),
+      scanBookDepthSampled: c ? c.bookSampled : undefined,
+
+      vixLevel: dec(vix?.level, 4),
+      vixChange1d: dec(vix?.change1d, 4),
+      vixChange5d: dec(vix?.change5d, 4),
+      vixAsOf: vix?.asOf,
+
+      rankGammaScore: dec(rc?.gammaScore, 4),
+      rankFilterScore: dec(rc?.filterScore, 4),
+      rankNotionalScore: dec(rc?.notionalScore, 4),
+      rankVolOiScore: dec(rc?.volOiScore, 4),
+      rankOrbScore: dec(rc?.orbScore, 4),
+      rankTimeScore: dec(rc?.timeScore, 4),
+
+      orbWidth: dec(orb?.width, 4),
+      orbWidthPct: dec(orb?.widthPct, 6),
+      orbVolume: dec(orb?.volume, 0),
+      orbBarCount: int(orb?.barCount),
+      orbTouchesHigh: int(orb?.touchesHigh),
+      orbTouchesLow: int(orb?.touchesLow),
+
+      breakoutBarOpen: dec(bar?.open, 4),
+      breakoutBarHigh: dec(bar?.high, 4),
+      breakoutBarLow: dec(bar?.low, 4),
+      breakoutBarClose: dec(bar?.close, 4),
+      breakoutBarSize: dec(bar?.size, 4),
+      breakoutBarSizePct: dec(bar?.sizePct, 6),
+      breakoutBarVolume: dec(bar?.volume, 0),
+      minutesAfterOrb: int(input.scan?.minutesAfterOrb),
+      minutesSinceOpenAtEmit: int(input.scan?.minutesSinceOpen),
+      confirmationBarsOutsideOrb: int(input.scan?.confirmationBarsOutsideOrb),
+      confirmationTicksOutsideOrb: int(input.scan?.confirmationTicksOutsideOrb),
+
+      shortLegOccSymbol: sl?.occSymbol,
+      shortLegDelta: dec(slc?.delta, 6),
+      shortLegGamma: dec(slc?.gamma ?? sl?.gamma, 6),
+      shortLegTheta: dec(slc?.theta, 6),
+      shortLegVega: dec(slc?.vega, 6),
+      shortLegRho: dec(slc?.rho, 6),
+      shortLegIv: dec(sl?.impliedVolatility, 6),
+      shortLegBid: dec(sl?.quoteBid ?? slc?.bid, 4),
+      shortLegAsk: dec(sl?.quoteAsk ?? slc?.ask, 4),
+      shortLegMark: dec(sl?.quoteMark ?? slc?.mark, 4),
+      shortLegVolume: int(sl?.volume),
+      shortLegOpenInterest: int(sl?.openInterest),
+      spreadWidth: dec(width, 4),
+      spreadMaxRisk: dec(maxRisk, 2),
+      spreadMaxProfit: dec(maxProfit, 2),
+      spreadNetDebitMid: dec(input.netDebitMid, 4),
+    };
+  }
+
   async function commitLiveRankedAlert(
     trade: any,
     rankScore: number,
@@ -7225,13 +8095,29 @@ async function buildEmitTradeWithExecution(
       }
     }
 
-    const { _spreadResolved: _omitSpread, emitSnapshot: snap, rankInputs, ...tradeForDb } =
-      tradeForInsert as Record<string, unknown>;
+    const {
+      _spreadResolved: _omitSpread,
+      emitSnapshot: snap,
+      rankInputs,
+      scanCapture: _omitScanCapture,
+      rankComponents: _omitRankComponents,
+      capture: _omitCapture,
+      ...tradeForDb
+    } = tradeForInsert as Record<string, unknown>;
 
     const liveEmittedAt = new Date();
     const inserted = await storage.insertTrade({
       ...(tradeForDb as typeof tradeForInsert),
       ...(snap ? alertSnapshotToDbColumns(snap as AlertFilterSnapshot) : {}),
+      ...buildAlertCaptureColumns({
+        scan: (tradeForInsert as any).scanCapture ?? null,
+        rankComponents: (tradeForInsert as any).rankComponents ?? null,
+        shortLeg: usedDebitSpread ? spreadQuote.shortLegCapture : null,
+        longStrike: strikeNum,
+        shortStrike: usedDebitSpread ? spreadCommitShortK : null,
+        netDebit: usedDebitSpread ? netDebitQuoted : null,
+        netDebitMid: usedDebitSpread ? netDebitMid : null,
+      }),
       rankInputsJson: rankInputs != null ? JSON.stringify(rankInputs) : undefined,
       rankScore,
       rankLabel,
@@ -7242,6 +8128,35 @@ async function buildEmitTradeWithExecution(
         ? `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} exec=debit_spread short=${spreadCommitShortK} at=${liveEmittedAt.toISOString()}`
         : `ALERT_EMITTED id=${inserted.id} symbol=${trade.symbol} direction=${trade.optionType} score=${rankScore} at=${liveEmittedAt.toISOString()}`,
     );
+    // Capture only (Phase 14 + 16) — both are fire-and-forget so a failure cannot affect the alert.
+    if (Number.isFinite(barEndMs) && barEndMs > 0) {
+      void linkScannerCandidateBatch(`${symU}_${optNorm}_${barEndMs}`, Number(inserted.id));
+    }
+    {
+      const scanCap = (tradeForInsert as any).scanCapture as ScannerTradeCapture | null | undefined;
+      const emitIv = parseFloat(String(trade.impliedVolatility ?? ""));
+      if (Number.isFinite(emitIv) && emitIv > 0) {
+        const spotNum = parseFloat(String(trade.stockPrice ?? ""));
+        void recordIvObservations([
+          {
+            symbol: symU,
+            tradeDate: todayET(),
+            observedAtMs: String(liveEmittedAt.getTime()),
+            occSymbol: scanCap?.occSymbol ?? null,
+            optionType: optNorm,
+            strikePrice: Number.isFinite(strikeNum) ? strikeNum.toFixed(2) : null,
+            expirationDate: expiry || null,
+            daysToExpiration: scanCap?.daysToExpiration ?? null,
+            impliedVolatility: emitIv.toFixed(6),
+            atmImpliedVolatility: null,
+            stockPrice: Number.isFinite(spotNum) ? spotNum.toFixed(4) : null,
+            vixLevel: scanCap?.vix != null ? scanCap.vix.level.toFixed(4) : null,
+            source: "emit",
+          },
+        ]);
+      }
+    }
+
     const emitMs = liveEmittedAt.getTime();
     lastAlertTime[trade.symbol] = emitMs;
     lastAlertDirection[trade.symbol] = trade.optionType.toUpperCase().startsWith("C") ? "CALL" : "PUT";
@@ -7632,6 +8547,8 @@ async function buildEmitTradeWithExecution(
             {
               ...execTrade,
               emitSnapshot: trade.emitSnapshot,
+              scanCapture: trade.capture,
+              rankComponents: ranked.components,
               rankInputs: {
                 gamma: parseFloat(String(trade.gamma)),
                 volume: Number(trade.volume),
@@ -8716,25 +9633,34 @@ async function buildEmitTradeWithExecution(
   });
 
   // Reset a full multi-day test run into a clean slate.
+  // Every removed row is snapshotted to `archived_rows` first and is restorable by batch id.
   app.post("/api/backtest/reset-test-run", async (req, res) => {
     if (!requireDestructiveClear(res)) return;
     const email = (req.user as { email?: string })?.email ?? "";
     if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    if (!requireClearConfirmation(req, res)) return;
     try {
-      const [positions, alerts, broker] = await Promise.all([
-        db.delete(backtestPositions).returning({ id: backtestPositions.id }),
-        db.delete(optionTrades).returning({ id: optionTrades.id }),
-        db.delete(brokerPaperOrders).returning({ id: brokerPaperOrders.id }),
-      ]);
+      const batchId = newArchiveBatchId("reset-test-run");
+      const reason = `reset-test-run by ${email || "admin"}`;
+      // Sequential, not parallel: each table's snapshot+delete is its own transaction, and
+      // running them in order keeps the archive batch readable if one fails.
+      const positions = await archiveAndDeleteRows({ table: "backtest_positions", batchId, reason });
+      const alerts = await archiveAndDeleteRows({ table: "option_trades", batchId, reason });
+      const broker = await archiveAndDeleteRows({ table: "broker_paper_orders", batchId, reason });
       await setRunStartAt(new Date());
       lastLiveAlertsClearAtMs = Date.now();
       clearPostResetEntryMemory();
+      console.warn(
+        `ADMIN_RESET_TEST_RUN batch=${batchId} positions=${positions.deleted} alerts=${alerts.deleted} broker=${broker.deleted} restorable=1`,
+      );
       res.json({
         ok: true,
+        archiveBatchId: batchId,
+        restorable: true,
         deleted: {
-          positions: positions.length,
-          alerts: alerts.length,
-          brokerOrders: broker.length,
+          positions: positions.deleted,
+          alerts: alerts.deleted,
+          brokerOrders: broker.deleted,
         },
       });
     } catch (e) {
@@ -8749,12 +9675,212 @@ async function buildEmitTradeWithExecution(
     if (!isAdminEmail(email)) {
       return res.status(403).json({ message: "Admin only" });
     }
+    if (!requireClearConfirmation(req, res)) return;
     try {
       const date = selectedBacktestDate(req.body?.date);
-      const count = await storage.clearBacktestPositions(date);
-      res.json({ cleared: count, date });
+      const batchId = newArchiveBatchId("backtest-clear");
+      const result = await archiveAndDeleteRows({
+        table: "backtest_positions",
+        batchId,
+        reason: `backtest-clear date=${date} by ${email || "admin"}`,
+        where: sql`t.trade_date = ${date}`,
+      });
+      console.warn(
+        `ADMIN_BACKTEST_CLEAR batch=${batchId} date=${date} cleared=${result.deleted} restorable=1`,
+      );
+      res.json({ cleared: result.deleted, date, archiveBatchId: batchId, restorable: true });
     } catch (err) {
       res.status(500).json({ message: String(err) });
+    }
+  });
+
+  // ── Data-capture completeness (admin) ────────────────────────────────────
+  // Read-only: verifies the Phase 13–18 columns actually populate. No scanner involvement.
+  app.get("/api/admin/capture-completeness", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const date = typeof req.query.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : undefined;
+      res.json(await buildCompletenessReport(date));
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  // Phase 25 — Monday readiness (E2E validation, integrity, replay, dashboards)
+  app.get("/api/admin/readiness", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      let priced = 0;
+      let locked = 0;
+      try {
+        const prices = await fetchLivePrices();
+        priced = Object.keys(prices).length;
+        locked = SYMBOLS.filter((s) => isOrbLockedSymbol(s)).length;
+      } catch {
+        // DB-only checks still run when live prices unavailable
+      }
+      const report = await buildMondayReadinessReport({
+        lastScanCycleAt: lastScannerCycleAt || undefined,
+        schwabConnectedUsers: schwabTokensByUserId.size + schwabPaperTokensByUserId.size,
+        marketOpen: isMarketOpen(),
+        pricedSymbols: priced,
+        orbLockedSymbols: locked,
+      });
+      res.json(report);
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  // ── Research Engine (Phases 19–22) ───────────────────────────────────────
+  // Read-only analysis of captured variables vs closed trade outcomes.
+  // Does NOT modify scanner, filters, thresholds, or trading behavior.
+  let researchCache: { at: number; days: number; report: Awaited<ReturnType<typeof runResearchEngine>> } | null = null;
+  const RESEARCH_CACHE_MS = 5 * 60 * 1000;
+
+  app.get("/api/research/report", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const reqDays = parseInt(String(req.query.days ?? "90"), 10);
+      const days = Number.isFinite(reqDays) ? Math.min(365, Math.max(7, reqDays)) : 90;
+      const now = Date.now();
+      if (researchCache && researchCache.days === days && now - researchCache.at < RESEARCH_CACHE_MS) {
+        return res.json(researchCache.report);
+      }
+      const report = await runResearchEngine(days);
+      researchCache = { at: now, days, report };
+      res.json(report);
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  app.get("/api/research/status", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const report = await runResearchEngine(90);
+      const historyRuns = await listResearchRunSummaries(999);
+      res.json({
+        totalClosed: report.totalClosed,
+        baselineWinRate: report.baselineWinRate,
+        dataReadiness: report.dataReadiness,
+        scheduler: getResearchSchedulerStatus(),
+        historyRunCount: historyRuns.length,
+        topVariables: report.variables.filter((v) => v.sufficient).slice(0, 5).map((v) => ({
+          id: v.variable.id,
+          label: v.variable.label,
+          predictivePower: v.predictivePower,
+          auc: v.auc,
+        })),
+        recommendationCount: report.recommendations.length,
+        validatedRecommendationCount: report.recommendations.filter((r) => r.validated).length,
+      });
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  // Phase 23: research history
+  app.get("/api/research/history", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const limit = Math.min(120, Math.max(1, parseInt(String(req.query.limit ?? "60"), 10) || 60));
+      res.json({ runs: await listResearchRunSummaries(limit) });
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  app.get("/api/research/history/:id", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid id" });
+      const run = await getResearchRun(id);
+      if (!run) return res.status(404).json({ message: "Run not found" });
+      res.json(run);
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  // Phase 24: stability analysis across historical runs
+  app.get("/api/research/stability", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const maxRuns = Math.min(120, Math.max(3, parseInt(String(req.query.runs ?? "60"), 10) || 60));
+      res.json(await analyzeStability(maxRuns));
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  app.post("/api/admin/research/run", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const days = Math.min(365, Math.max(7, parseInt(String(req.body?.days ?? "90"), 10) || 90));
+      const { runId, sampleSize } = await runDailyResearchNow(days);
+      researchCache = null;
+      res.json({ ok: true, runId, sampleSize });
+    } catch (e) {
+      res.status(500).json({ ok: false, message: String(e) });
+    }
+  });
+
+  // ── Backup status + manual trigger (admin) ───────────────────────────────
+  app.get("/api/admin/backup/status", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    res.json(getLastBackupStatus());
+  });
+
+  app.post("/api/admin/backup/run", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      res.json({ ok: true, run: await runBackupNow() });
+    } catch (e) {
+      res.status(500).json({ ok: false, message: String(e) });
+    }
+  });
+
+  // ── Archive inspection + restore (admin) ─────────────────────────────────
+  app.get("/api/admin/archive/batches", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      res.json({ batches: await listArchiveBatches(50) });
+    } catch (e) {
+      res.status(500).json({ message: String(e) });
+    }
+  });
+
+  app.post("/api/admin/archive/restore", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    const batchId = String(req.body?.batchId ?? "").trim();
+    if (!batchId) return res.status(400).json({ message: "batchId required" });
+    try {
+      const restored = await restoreArchiveBatch(batchId);
+      if (restored.length === 0) {
+        return res.status(404).json({ message: "No unrestored rows for that batch id" });
+      }
+      console.warn(
+        `ADMIN_ARCHIVE_RESTORE batch=${batchId} ${restored.map((r) => `${r.table}=${r.restored}`).join(" ")}`,
+      );
+      res.json({ ok: true, batchId, restored });
+    } catch (e) {
+      res.status(500).json({ ok: false, message: String(e) });
     }
   });
 
@@ -9938,8 +11064,12 @@ async function buildEmitTradeWithExecution(
           last: mid,
           mid,
           iv,
-          delta: 0,
-          gamma: 0,
+          // Real Schwab greeks when the quote carried them; null (not 0) when it did not.
+          delta: q.greeks?.delta ?? null,
+          gamma: q.greeks?.gamma ?? null,
+          theta: q.greeks?.theta ?? null,
+          vega: q.greeks?.vega ?? null,
+          rho: q.greeks?.rho ?? null,
           quotedAtMs: q.quotedAtMs,
         };
       };

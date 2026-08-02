@@ -14,6 +14,13 @@
     "verify:tracker": "node script/verify-tracker-pricing.mjs",
     "verify:symbol-cooldown": "tsx script/verify-symbol-cooldown.ts",
     "verify:ranked-alert-insert": "tsx script/verify-ranked-alert-insert.ts",
+    "verify:capture": "tsx script/verify-capture-no-behavior-change.ts",
+    "migrate:capture": "tsx script/migrate-capture-columns.ts",
+    "capture:report": "tsx script/capture-completeness.ts",
+    "readiness:report": "tsx script/monday-readiness.ts",
+    "research:report": "tsx script/research-report.ts",
+    "backup:tables": "tsx script/backup-tables.ts",
+    "restore:archive": "tsx script/restore-archive.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {

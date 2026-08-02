@@ -123,6 +123,29 @@ export function labelFromScore(score: number): RankLabel {
   return "B";
 }
 
+/**
+ * The six weighted sub-scores behind `score` (capture only).
+ *
+ * Returned so the components can be persisted alongside rank_score. Nothing in the live
+ * path reads them — the score itself is computed exactly as before.
+ */
+export type LiveSignalScoreComponents = {
+  gammaScore: number;
+  filterScore: number;
+  notionalScore: number;
+  volOiScore: number;
+  orbScore: number;
+  timeScore: number;
+  weights: {
+    gamma: number;
+    filters: number;
+    notional: number;
+    volOi: number;
+    orb: number;
+    time: number;
+  };
+};
+
 export function computeLiveSignalScore(trade: {
   gamma: string | number;
   volume: number;
@@ -133,7 +156,7 @@ export function computeLiveSignalScore(trade: {
   openingHigh?: string | number | null;
   openingLow?: string | number | null;
   optionType: string;
-}, atMs: number): { score: number; label: RankLabel } {
+}, atMs: number): { score: number; label: RankLabel; components: LiveSignalScoreComponents } {
   const gamma = toNum(trade.gamma);
   const volume = toNum(trade.volume);
   const oi = toNum(trade.openInterest);
@@ -172,7 +195,26 @@ export function computeLiveSignalScore(trade: {
   );
 
   const clamped = Math.max(0, Math.min(100, score));
-  return { score: clamped, label: labelFromScore(clamped) };
+  return {
+    score: clamped,
+    label: labelFromScore(clamped),
+    components: {
+      gammaScore: sGamma,
+      filterScore: sHits,
+      notionalScore: sNotional,
+      volOiScore: sVolOi,
+      orbScore: sOrb,
+      timeScore: sTime,
+      weights: {
+        gamma: W_GAMMA,
+        filters: W_FILTERS,
+        notional: W_NOTIONAL,
+        volOi: W_VOL_OI,
+        orb: W_ORB,
+        time: W_TIME,
+      },
+    },
+  };
 }
 
 export async function countRankedAlertsEtDate(db: Db, etDate: string): Promise<number> {

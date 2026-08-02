@@ -1,8 +1,9 @@
 import { db } from "./db";
 import { optionTrades, watchlist, tradeLogs, backtestPositions, type Watchlist, type InsertWatchlist, type TradeLog, type InsertTradeLog, type BacktestPosition, type InsertBacktestPosition } from "@shared/schema";
 import type { OptionTradeResponse } from "@shared/routes";
-import { desc, eq, and } from "drizzle-orm";
+import { desc, eq, and, sql } from "drizzle-orm";
 import { optionTradeIsVisible } from "./option-trade-visible";
+import { archiveAndDeleteRows, newArchiveBatchId } from "./row-archive";
 import { notifyTradeFeedPersisted } from "./trade-feed-sync";
 import { recordTradeInserted } from "./trades-feed-diagnostics";
 import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN } from "@shared/scanner-filters";
@@ -183,13 +184,18 @@ export class DatabaseStorage implements IStorage {
     return updated;
   }
 
+  /** Routed through the row archive so no code path can hard-delete positions. */
   async clearBacktestPositions(tradeDate?: string): Promise<number> {
-    const deleted = tradeDate
-      ? await db.delete(backtestPositions)
-          .where(eq(backtestPositions.tradeDate, tradeDate))
-          .returning({ id: backtestPositions.id })
-      : await db.delete(backtestPositions).returning({ id: backtestPositions.id });
-    return deleted.length;
+    const batchId = newArchiveBatchId("storage-clear-positions");
+    const { deleted } = await archiveAndDeleteRows({
+      table: "backtest_positions",
+      batchId,
+      reason: tradeDate
+        ? `storage.clearBacktestPositions date=${tradeDate}`
+        : "storage.clearBacktestPositions all",
+      where: tradeDate ? sql`t.trade_date = ${tradeDate}` : undefined,
+    });
+    return deleted;
   }
 }
 

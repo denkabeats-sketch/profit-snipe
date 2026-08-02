@@ -146,3 +146,6 @@ server/public
 
 # Replit / editor local cache (can be huge — never push)
 .local/
+
+# Nightly database exports (see server/db-backup.ts). Local research data, not source.
+backups/

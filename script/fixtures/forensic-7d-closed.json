@@ -1,0 +1,1424 @@
+{
+  "window": {
+    "days": 7,
+    "etCutoff": "rolling 7 ET sessions incl today",
+    "tradesAnalyzed": 43
+  },
+  "baseline": {
+    "n": 43,
+    "wins": 30,
+    "losses": 13,
+    "winRatePct": 69.76744186046511
+  },
+  "avgPnlPct": 16.425348837209306,
+  "medianPnlPct": 30,
+  "winnerProfile": {
+    "n": 30,
+    "avgPnlPct": 45.20966666666666,
+    "medianPnlPct": 30.555,
+    "avgOrbExt": 0.45962117103141237,
+    "avgNotional": 107307,
+    "avgVolOi": 0.5682576847396983,
+    "avgGamma": 0.03498666666666667,
+    "avgIv": 0.36499999999999994,
+    "avgFilterHits": 4,
+    "avgRank": 60.06666666666667,
+    "avgMinsSinceOpen": 118.6,
+    "putPct": 53.333333333333336,
+    "callPct": 46.666666666666664
+  },
+  "loserProfile": {
+    "n": 13,
+    "avgPnlPct": -50,
+    "avgOrbExt": 0.5967919693637277,
+    "avgNotional": 127109.23076923077,
+    "avgVolOi": 0.6231915042674786,
+    "avgGamma": 0.03424615384615384,
+    "avgIv": 0.3130769230769231,
+    "avgFilterHits": 4.153846153846154,
+    "avgRank": 63.07692307692308,
+    "avgMinsSinceOpen": 86.53846153846153,
+    "putPct": 30.76923076923077,
+    "callPct": 69.23076923076923
+  },
+  "predictivePowerRanked": [
+    {
+      "metric": "filterHits",
+      "winnerMean": 4,
+      "loserMean": 4.153846153846154,
+      "delta": -0.1538461538461542,
+      "cohensD": -0.7572493469304387,
+      "absEffect": 0.7572493469304387
+    },
+    {
+      "metric": "holdMin",
+      "winnerMean": 672.887645,
+      "loserMean": 1407.7824076923077,
+      "delta": -734.8947626923077,
+      "cohensD": -0.687530934111861,
+      "absEffect": 0.687530934111861
+    },
+    {
+      "metric": "notional",
+      "winnerMean": 107307,
+      "loserMean": 127109.23076923077,
+      "delta": -19802.230769230766,
+      "cohensD": -0.5255968249806997,
+      "absEffect": 0.5255968249806997
+    },
+    {
+      "metric": "volume",
+      "winnerMean": 804.7666666666667,
+      "loserMean": 955.5384615384615,
+      "delta": -150.7717948717949,
+      "cohensD": -0.4922576278722467,
+      "absEffect": 0.4922576278722467
+    },
+    {
+      "metric": "openInterest",
+      "winnerMean": 2119.4333333333334,
+      "loserMean": 3286.6923076923076,
+      "delta": -1167.2589743589742,
+      "cohensD": -0.46012422589892565,
+      "absEffect": 0.46012422589892565
+    },
+    {
+      "metric": "orbExtPct",
+      "winnerMean": 0.45962117103141237,
+      "loserMean": 0.5967919693637277,
+      "delta": -0.13717079833231532,
+      "cohensD": -0.45184659657333215,
+      "absEffect": 0.45184659657333215
+    },
+    {
+      "metric": "iv",
+      "winnerMean": 0.36499999999999994,
+      "loserMean": 0.3130769230769231,
+      "delta": 0.05192307692307685,
+      "cohensD": 0.4369965287709188,
+      "absEffect": 0.4369965287709188
+    },
+    {
+      "metric": "rankScore",
+      "winnerMean": 60.06666666666667,
+      "loserMean": 63.07692307692308,
+      "delta": -3.01025641025641,
+      "cohensD": -0.3066574072288692,
+      "absEffect": 0.3066574072288692
+    },
+    {
+      "metric": "minsSinceOpen",
+      "winnerMean": 118.6,
+      "loserMean": 86.53846153846153,
+      "delta": 32.06153846153846,
+      "cohensD": 0.2995552275131461,
+      "absEffect": 0.2995552275131461
+    },
+    {
+      "metric": "dte",
+      "winnerMean": 11.8,
+      "loserMean": 10.615384615384615,
+      "delta": 1.1846153846153857,
+      "cohensD": 0.2210137738516807,
+      "absEffect": 0.2210137738516807
+    },
+    {
+      "metric": "orbRangePct",
+      "winnerMean": 1.8024092295147154,
+      "loserMean": 1.5895052129736622,
+      "delta": 0.21290401654105318,
+      "cohensD": 0.19458101475057518,
+      "absEffect": 0.19458101475057518
+    },
+    {
+      "metric": "moneynessPct",
+      "winnerMean": 1.3708573866175038,
+      "loserMean": 1.627516751470964,
+      "delta": -0.2566593648534603,
+      "cohensD": -0.17048787610564886,
+      "absEffect": 0.17048787610564886
+    },
+    {
+      "metric": "volOiRatio",
+      "winnerMean": 0.5682576847396983,
+      "loserMean": 0.6231915042674786,
+      "delta": -0.054933819527780314,
+      "cohensD": -0.14370352246735613,
+      "absEffect": 0.14370352246735613
+    },
+    {
+      "metric": "premium",
+      "winnerMean": 1.3640000000000003,
+      "loserMean": 1.3461538461538463,
+      "delta": 0.017846153846154067,
+      "cohensD": 0.08419999423089387,
+      "absEffect": 0.08419999423089387
+    },
+    {
+      "metric": "gamma",
+      "winnerMean": 0.03498666666666667,
+      "loserMean": 0.03424615384615384,
+      "delta": 0.00074051282051283,
+      "cohensD": 0.04181553731943073,
+      "absEffect": 0.04181553731943073
+    },
+    {
+      "metric": "bidAskSpreadPct",
+      "winnerMean": null,
+      "loserMean": null,
+      "delta": null,
+      "cohensD": 0,
+      "absEffect": 0
+    }
+  ],
+  "filterSweep": [
+    {
+      "filter": "PUT only",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 20,
+        "wins": 16,
+        "losses": 4,
+        "winRatePct": 80
+      },
+      "blockedWinners": 14,
+      "blockedLosers": 9,
+      "winnerRetentionPct": 53.333333333333336,
+      "loserRemovalPct": 69.23076923076923,
+      "liftPp": 10.232558139534888
+    },
+    {
+      "filter": "rank <=68",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 32,
+        "wins": 23,
+        "losses": 9,
+        "winRatePct": 71.875
+      },
+      "blockedWinners": 7,
+      "blockedLosers": 4,
+      "winnerRetentionPct": 76.66666666666667,
+      "loserRemovalPct": 30.76923076923077,
+      "liftPp": 2.1075581395348877
+    },
+    {
+      "filter": "filterHits>=4",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "orbExt 0.05-1.0%",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "orbExt <=1.0%",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "volOi <=2",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "volOi <=8",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "rank <=82",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "premium <=2.5",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "blockedWinners": 0,
+      "blockedLosers": 0,
+      "winnerRetentionPct": 100,
+      "loserRemovalPct": 0,
+      "liftPp": 0
+    },
+    {
+      "filter": "premium <=1.5",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 34,
+        "wins": 23,
+        "losses": 11,
+        "winRatePct": 67.64705882352942
+      },
+      "blockedWinners": 7,
+      "blockedLosers": 2,
+      "winnerRetentionPct": 76.66666666666667,
+      "loserRemovalPct": 15.384615384615385,
+      "liftPp": -2.120383036935692
+    },
+    {
+      "filter": "minsSinceOpen <=180",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 35,
+        "wins": 23,
+        "losses": 12,
+        "winRatePct": 65.71428571428571
+      },
+      "blockedWinners": 7,
+      "blockedLosers": 1,
+      "winnerRetentionPct": 76.66666666666667,
+      "loserRemovalPct": 7.6923076923076925,
+      "liftPp": -4.053156146179404
+    },
+    {
+      "filter": "orbExt >=0.45%",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 23,
+        "wins": 15,
+        "losses": 8,
+        "winRatePct": 65.21739130434783
+      },
+      "blockedWinners": 15,
+      "blockedLosers": 5,
+      "winnerRetentionPct": 50,
+      "loserRemovalPct": 38.46153846153847,
+      "liftPp": -4.550050556117284
+    },
+    {
+      "filter": "CALL only",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 23,
+        "wins": 14,
+        "losses": 9,
+        "winRatePct": 60.86956521739131
+      },
+      "blockedWinners": 16,
+      "blockedLosers": 4,
+      "winnerRetentionPct": 46.666666666666664,
+      "loserRemovalPct": 30.76923076923077,
+      "liftPp": -8.8978766430738
+    },
+    {
+      "filter": "notional 150k-400k",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 9,
+        "wins": 4,
+        "losses": 5,
+        "winRatePct": 44.44444444444444
+      },
+      "blockedWinners": 26,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 13.333333333333334,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -25.32299741602067
+    },
+    {
+      "filter": "notional 150k-650k",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 9,
+        "wins": 4,
+        "losses": 5,
+        "winRatePct": 44.44444444444444
+      },
+      "blockedWinners": 26,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 13.333333333333334,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -25.32299741602067
+    },
+    {
+      "filter": "4/5 + sweet notional + orb>=0.05",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 9,
+        "wins": 4,
+        "losses": 5,
+        "winRatePct": 44.44444444444444
+      },
+      "blockedWinners": 26,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 13.333333333333334,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -25.32299741602067
+    },
+    {
+      "filter": "4/5 + sweet + orb 0.05-1 + volOi<=2",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 9,
+        "wins": 4,
+        "losses": 5,
+        "winRatePct": 44.44444444444444
+      },
+      "blockedWinners": 26,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 13.333333333333334,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -25.32299741602067
+    },
+    {
+      "filter": "4/5 + sweet + orb 0.05-1 + volOi<=2 + rank<=82",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 9,
+        "wins": 4,
+        "losses": 5,
+        "winRatePct": 44.44444444444444
+      },
+      "blockedWinners": 26,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 13.333333333333334,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -25.32299741602067
+    },
+    {
+      "filter": "passesLiveQualityEmitGate",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 8,
+        "wins": 3,
+        "losses": 5,
+        "winRatePct": 37.5
+      },
+      "blockedWinners": 27,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 10,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -32.26744186046511
+    },
+    {
+      "filter": "4/5 + sweet + orb 0.05-1 + volOi<=2 + mins<=180",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 8,
+        "wins": 3,
+        "losses": 5,
+        "winRatePct": 37.5
+      },
+      "blockedWinners": 27,
+      "blockedLosers": 8,
+      "winnerRetentionPct": 10,
+      "loserRemovalPct": 61.53846153846154,
+      "liftPp": -32.26744186046511
+    },
+    {
+      "filter": "filterHits>=5",
+      "baseline": {
+        "n": 43,
+        "wins": 30,
+        "losses": 13,
+        "winRatePct": 69.76744186046511
+      },
+      "after": {
+        "n": 2,
+        "wins": 0,
+        "losses": 2,
+        "winRatePct": 0
+      },
+      "blockedWinners": 30,
+      "blockedLosers": 11,
+      "winnerRetentionPct": 0,
+      "loserRemovalPct": 84.61538461538461,
+      "liftPp": -69.76744186046511
+    }
+  ],
+  "bySymbol": [
+    {
+      "key": "GOOGL",
+      "n": 2,
+      "wins": 2,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 54.6
+    },
+    {
+      "key": "MSFT",
+      "n": 2,
+      "wins": 2,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 30.17
+    },
+    {
+      "key": "IWM",
+      "n": 1,
+      "wins": 1,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 181.99
+    },
+    {
+      "key": "JNJ",
+      "n": 1,
+      "wins": 1,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 30
+    },
+    {
+      "key": "ORCL",
+      "n": 1,
+      "wins": 1,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 105.34
+    },
+    {
+      "key": "NOW",
+      "n": 1,
+      "wins": 1,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 30
+    },
+    {
+      "key": "NFLX",
+      "n": 7,
+      "wins": 6,
+      "losses": 1,
+      "winRatePct": 85.71428571428571,
+      "avgPnl": 34.15428571428571
+    },
+    {
+      "key": "PLTR",
+      "n": 4,
+      "wins": 3,
+      "losses": 1,
+      "winRatePct": 75,
+      "avgPnl": 24.48
+    },
+    {
+      "key": "AAPL",
+      "n": 7,
+      "wins": 5,
+      "losses": 2,
+      "winRatePct": 71.42857142857143,
+      "avgPnl": 7.252857142857143
+    },
+    {
+      "key": "NVDA",
+      "n": 6,
+      "wins": 4,
+      "losses": 2,
+      "winRatePct": 66.66666666666666,
+      "avgPnl": 4.303333333333332
+    },
+    {
+      "key": "AMZN",
+      "n": 4,
+      "wins": 2,
+      "losses": 2,
+      "winRatePct": 50,
+      "avgPnl": -10
+    },
+    {
+      "key": "SPY",
+      "n": 4,
+      "wins": 2,
+      "losses": 2,
+      "winRatePct": 50,
+      "avgPnl": -8.5425
+    },
+    {
+      "key": "DIA",
+      "n": 1,
+      "wins": 0,
+      "losses": 1,
+      "winRatePct": 0,
+      "avgPnl": -50
+    },
+    {
+      "key": "GDX",
+      "n": 1,
+      "wins": 0,
+      "losses": 1,
+      "winRatePct": 0,
+      "avgPnl": -50
+    },
+    {
+      "key": "GLD",
+      "n": 1,
+      "wins": 0,
+      "losses": 1,
+      "winRatePct": 0,
+      "avgPnl": -50
+    }
+  ],
+  "byStrategy": [
+    {
+      "key": "DEBIT_SPREAD",
+      "n": 43,
+      "wins": 30,
+      "losses": 13,
+      "winRatePct": 69.76744186046511,
+      "avgPnl": 16.425348837209306
+    }
+  ],
+  "byDow": [
+    {
+      "key": "Wed",
+      "n": 10,
+      "wins": 8,
+      "losses": 2,
+      "winRatePct": 80,
+      "avgPnl": 21.407
+    },
+    {
+      "key": "Thu",
+      "n": 10,
+      "wins": 8,
+      "losses": 2,
+      "winRatePct": 80,
+      "avgPnl": 38.779999999999994
+    },
+    {
+      "key": "Fri",
+      "n": 9,
+      "wins": 7,
+      "losses": 2,
+      "winRatePct": 77.77777777777779,
+      "avgPnl": 14.479999999999999
+    },
+    {
+      "key": "Tue",
+      "n": 6,
+      "wins": 4,
+      "losses": 2,
+      "winRatePct": 66.66666666666666,
+      "avgPnl": 13.696666666666667
+    },
+    {
+      "key": "Mon",
+      "n": 8,
+      "wins": 3,
+      "losses": 5,
+      "winRatePct": 37.5,
+      "avgPnl": -13.51
+    }
+  ],
+  "byHour": [
+    {
+      "key": "15:00 ET",
+      "n": 4,
+      "wins": 4,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 46.515
+    },
+    {
+      "key": "12:00 ET",
+      "n": 3,
+      "wins": 3,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 50.96
+    },
+    {
+      "key": "13:00 ET",
+      "n": 1,
+      "wins": 1,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 34.71
+    },
+    {
+      "key": "9:00 ET",
+      "n": 8,
+      "wins": 7,
+      "losses": 1,
+      "winRatePct": 87.5,
+      "avgPnl": 50.088750000000005
+    },
+    {
+      "key": "10:00 ET",
+      "n": 18,
+      "wins": 11,
+      "losses": 7,
+      "winRatePct": 61.111111111111114,
+      "avgPnl": 2.007777777777777
+    },
+    {
+      "key": "11:00 ET",
+      "n": 8,
+      "wins": 4,
+      "losses": 4,
+      "winRatePct": 50,
+      "avgPnl": -6.776249999999999
+    },
+    {
+      "key": "14:00 ET",
+      "n": 1,
+      "wins": 0,
+      "losses": 1,
+      "winRatePct": 0,
+      "avgPnl": -50
+    }
+  ],
+  "byFilterHits": [
+    {
+      "key": "4/5",
+      "n": 41,
+      "wins": 30,
+      "losses": 11,
+      "winRatePct": 73.17073170731707,
+      "avgPnl": 19.665609756097567
+    },
+    {
+      "key": "5/5",
+      "n": 2,
+      "wins": 0,
+      "losses": 2,
+      "winRatePct": 0,
+      "avgPnl": -50
+    }
+  ],
+  "byRankLabel": [
+    {
+      "key": "B",
+      "n": 31,
+      "wins": 22,
+      "losses": 9,
+      "winRatePct": 70.96774193548387,
+      "avgPnl": 19.03225806451613
+    },
+    {
+      "key": "A",
+      "n": 12,
+      "wins": 8,
+      "losses": 4,
+      "winRatePct": 66.66666666666666,
+      "avgPnl": 9.690833333333336
+    }
+  ],
+  "byOptionType": [
+    {
+      "key": "PUT",
+      "n": 20,
+      "wins": 16,
+      "losses": 4,
+      "winRatePct": 80,
+      "avgPnl": 33.338499999999996
+    },
+    {
+      "key": "CALL",
+      "n": 23,
+      "wins": 14,
+      "losses": 9,
+      "winRatePct": 60.86956521739131,
+      "avgPnl": 1.7182608695652173
+    }
+  ],
+  "byExitReason": [
+    {
+      "key": "PROFIT_TARGET",
+      "n": 30,
+      "wins": 30,
+      "losses": 0,
+      "winRatePct": 100,
+      "avgPnl": 45.20966666666666
+    },
+    {
+      "key": "STOP_LOSS",
+      "n": 13,
+      "wins": 0,
+      "losses": 13,
+      "winRatePct": 0,
+      "avgPnl": -50
+    }
+  ],
+  "allLosers": [
+    {
+      "symbol": "NVDA",
+      "type": "CALL",
+      "date": "2026-06-23",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 54,
+      "notional": 98735,
+      "orbExt": 0.42,
+      "volOi": 0.33,
+      "minsOpen": 35,
+      "prem": 1.55
+    },
+    {
+      "symbol": "SPY",
+      "type": "CALL",
+      "date": "2026-06-23",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 50,
+      "notional": 110052,
+      "orbExt": 0.351,
+      "volOi": 0.87,
+      "minsOpen": 35,
+      "prem": 1.08
+    },
+    {
+      "symbol": "AAPL",
+      "type": "CALL",
+      "date": "2026-06-24",
+      "hourEt": 11,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 67,
+      "notional": 153748,
+      "orbExt": 0.867,
+      "volOi": 0.36,
+      "minsOpen": 120,
+      "prem": 1.33
+    },
+    {
+      "symbol": "AMZN",
+      "type": "CALL",
+      "date": "2026-06-24",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 61,
+      "notional": 129664,
+      "orbExt": 0.767,
+      "volOi": 0.42,
+      "minsOpen": 82,
+      "prem": 1.28
+    },
+    {
+      "symbol": "DIA",
+      "type": "CALL",
+      "date": "2026-06-25",
+      "hourEt": 11,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 5,
+      "rank": 74,
+      "notional": 214894,
+      "orbExt": 0.413,
+      "volOi": 1.76,
+      "minsOpen": 92,
+      "prem": 1.39
+    },
+    {
+      "symbol": "PLTR",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "hourEt": 9,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 70,
+      "notional": 177711,
+      "orbExt": 0.13,
+      "volOi": 0.44,
+      "minsOpen": 23,
+      "prem": 1.11
+    },
+    {
+      "symbol": "GDX",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "hourEt": 11,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 65,
+      "notional": 69430,
+      "orbExt": 0.836,
+      "volOi": 0.08,
+      "minsOpen": 133,
+      "prem": 1.31
+    },
+    {
+      "symbol": "GLD",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 61,
+      "notional": 152395,
+      "orbExt": 0.472,
+      "volOi": 1.16,
+      "minsOpen": 63,
+      "prem": 1.45
+    },
+    {
+      "symbol": "AAPL",
+      "type": "PUT",
+      "date": "2026-06-29",
+      "hourEt": 14,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 57,
+      "notional": 114985,
+      "orbExt": 0.775,
+      "volOi": 0.06,
+      "minsOpen": 300,
+      "prem": 1.45
+    },
+    {
+      "symbol": "AMZN",
+      "type": "CALL",
+      "date": "2026-06-29",
+      "hourEt": 11,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 5,
+      "rank": 70,
+      "notional": 172872,
+      "orbExt": 0.994,
+      "volOi": 1.42,
+      "minsOpen": 110,
+      "prem": 1.47
+    },
+    {
+      "symbol": "NFLX",
+      "type": "CALL",
+      "date": "2026-06-29",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 61,
+      "notional": 83025,
+      "orbExt": 0.637,
+      "volOi": 0.12,
+      "minsOpen": 40,
+      "prem": 1.35
+    },
+    {
+      "symbol": "NVDA",
+      "type": "PUT",
+      "date": "2026-06-29",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 81,
+      "notional": 101120,
+      "orbExt": 0.786,
+      "volOi": 0.84,
+      "minsOpen": 47,
+      "prem": 1.6
+    },
+    {
+      "symbol": "SPY",
+      "type": "PUT",
+      "date": "2026-06-29",
+      "hourEt": 10,
+      "pnlPct": -50,
+      "exitReason": "STOP_LOSS",
+      "filterHits": 4,
+      "rank": 49,
+      "notional": 73789,
+      "orbExt": 0.31,
+      "volOi": 0.24,
+      "minsOpen": 45,
+      "prem": 1.13
+    }
+  ],
+  "allWinnersSummary": [
+    {
+      "symbol": "AMZN",
+      "type": "CALL",
+      "date": "2026-06-23",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 83083,
+      "orbExt": 0.655
+    },
+    {
+      "symbol": "NFLX",
+      "type": "PUT",
+      "date": "2026-06-23",
+      "pnlPct": 67.5,
+      "filterHits": 4,
+      "notional": 71280,
+      "orbExt": 0.218
+    },
+    {
+      "symbol": "PLTR",
+      "type": "PUT",
+      "date": "2026-06-23",
+      "pnlPct": 54.68,
+      "filterHits": 4,
+      "notional": 145824,
+      "orbExt": 0.219
+    },
+    {
+      "symbol": "AAPL",
+      "type": "CALL",
+      "date": "2026-06-24",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 114948,
+      "orbExt": 0.216
+    },
+    {
+      "symbol": "GOOGL",
+      "type": "CALL",
+      "date": "2026-06-24",
+      "pnlPct": 59.84,
+      "filterHits": 4,
+      "notional": 115570,
+      "orbExt": 0.108
+    },
+    {
+      "symbol": "NFLX",
+      "type": "PUT",
+      "date": "2026-06-24",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 114070,
+      "orbExt": 0.592
+    },
+    {
+      "symbol": "NFLX",
+      "type": "PUT",
+      "date": "2026-06-24",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 64307,
+      "orbExt": 0.881
+    },
+    {
+      "symbol": "NFLX",
+      "type": "PUT",
+      "date": "2026-06-24",
+      "pnlPct": 44.14,
+      "filterHits": 4,
+      "notional": 70876,
+      "orbExt": 0.991
+    },
+    {
+      "symbol": "NVDA",
+      "type": "PUT",
+      "date": "2026-06-24",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 112536,
+      "orbExt": 0.847
+    },
+    {
+      "symbol": "NVDA",
+      "type": "PUT",
+      "date": "2026-06-24",
+      "pnlPct": 34.71,
+      "filterHits": 4,
+      "notional": 169184,
+      "orbExt": 0.552
+    },
+    {
+      "symbol": "PLTR",
+      "type": "PUT",
+      "date": "2026-06-24",
+      "pnlPct": 55.38,
+      "filterHits": 4,
+      "notional": 83475,
+      "orbExt": 0.457
+    },
+    {
+      "symbol": "AAPL",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "pnlPct": 30.77,
+      "filterHits": 4,
+      "notional": 174264,
+      "orbExt": 0.058
+    },
+    {
+      "symbol": "GOOGL",
+      "type": "CALL",
+      "date": "2026-06-25",
+      "pnlPct": 49.36,
+      "filterHits": 4,
+      "notional": 92082,
+      "orbExt": 0.279
+    },
+    {
+      "symbol": "IWM",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "pnlPct": 181.99,
+      "filterHits": 4,
+      "notional": 72324,
+      "orbExt": 0.097
+    },
+    {
+      "symbol": "JNJ",
+      "type": "CALL",
+      "date": "2026-06-25",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 80190,
+      "orbExt": 0.692
+    },
+    {
+      "symbol": "MSFT",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 86240,
+      "orbExt": 0.374
+    },
+    {
+      "symbol": "MSFT",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "pnlPct": 30.34,
+      "filterHits": 4,
+      "notional": 132734,
+      "orbExt": 0.959
+    },
+    {
+      "symbol": "NVDA",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 170004,
+      "orbExt": 0.72
+    },
+    {
+      "symbol": "ORCL",
+      "type": "PUT",
+      "date": "2026-06-25",
+      "pnlPct": 105.34,
+      "filterHits": 4,
+      "notional": 73515,
+      "orbExt": 0.829
+    },
+    {
+      "symbol": "AAPL",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 99456,
+      "orbExt": 0.198
+    },
+    {
+      "symbol": "NFLX",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 35.52,
+      "filterHits": 4,
+      "notional": 115652,
+      "orbExt": 0.054
+    },
+    {
+      "symbol": "NOW",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 83360,
+      "orbExt": 0.936
+    },
+    {
+      "symbol": "NVDA",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 31.11,
+      "filterHits": 4,
+      "notional": 122256,
+      "orbExt": 0.362
+    },
+    {
+      "symbol": "PLTR",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 37.86,
+      "filterHits": 4,
+      "notional": 95900,
+      "orbExt": 0.054
+    },
+    {
+      "symbol": "SPY",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 35.83,
+      "filterHits": 4,
+      "notional": 62280,
+      "orbExt": 0.356
+    },
+    {
+      "symbol": "SPY",
+      "type": "CALL",
+      "date": "2026-06-26",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 84378,
+      "orbExt": 0.87
+    },
+    {
+      "symbol": "AAPL",
+      "type": "PUT",
+      "date": "2026-06-29",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 100389,
+      "orbExt": 0.522
+    },
+    {
+      "symbol": "AMZN",
+      "type": "CALL",
+      "date": "2026-06-29",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 102883,
+      "orbExt": 0.557
+    },
+    {
+      "symbol": "NFLX",
+      "type": "PUT",
+      "date": "2026-06-29",
+      "pnlPct": 81.92,
+      "filterHits": 4,
+      "notional": 146162,
+      "orbExt": 0.054
+    },
+    {
+      "symbol": "AAPL",
+      "type": "CALL",
+      "date": "2026-06-30",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 179988,
+      "orbExt": 0.081
+    }
+  ],
+  "dataAvailabilityNote": {
+    "capturedAtAlert": [
+      "orbExtPct",
+      "notional",
+      "volOiRatio",
+      "gamma",
+      "iv",
+      "premium",
+      "volume",
+      "openInterest",
+      "filterHits",
+      "rankScore",
+      "minsSinceOpen",
+      "orbRangePct",
+      "bidAskSpreadPct",
+      "moneynessPct",
+      "dte",
+      "holdMin"
+    ],
+    "notCaptured": [
+      "VWAP",
+      "EMA 9/20/50/200",
+      "MACD",
+      "RSI",
+      "Stochastic",
+      "ADX",
+      "Bollinger Bands",
+      "Support/Resistance",
+      "Supply/Demand",
+      "Order Blocks",
+      "FVG",
+      "Liquidity sweeps",
+      "Gamma exposure (GEX)",
+      "Delta",
+      "Theta",
+      "Market internals",
+      "SPY/QQQ trend at alert",
+      "VIX level",
+      "Sector strength",
+      "SPY correlation",
+      "News",
+      "Earnings proximity",
+      "Candlestick patterns",
+      "Weekly/Monthly levels",
+      "Market regime (BULL/BEAR/NEUTRAL)"
+    ],
+    "partialProxies": {
+      "openingRange": "openingHigh/openingLow + orbExtPct",
+      "gapSize": "orbRangePct (ORB width proxy, not overnight gap)",
+      "optionsFlow": "volume, OI, notional, vol/OI ratio, block filter hit",
+      "impliedVolatility": "impliedVolatility field on contract",
+      "bidAskSpread": "bidPrice/askPrice when Schwab returned them",
+      "timeOfDay": "alert timestamp ET"
+    }
+  }
+}

@@ -1,19 +1,24 @@
 import { Link, useLocation } from "wouter";
 import { Button } from "@/components/ui-elements";
-import { Radar, BookOpen, BarChart2, LogOut, LayoutDashboard } from "lucide-react";
+import { Radar, BookOpen, BarChart2, LogOut, LayoutDashboard, FlaskConical } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { cn } from "@/lib/utils";
 
-const TABS = [
+const BASE_TABS = [
   { path: "/", label: "Dashboard", icon: LayoutDashboard },
   { path: "/guide", label: "How to Use", icon: BookOpen },
   { path: "/backtest-results", label: "Backtest Results", icon: BarChart2 },
+] as const;
+
+const ADMIN_TABS = [
+  { path: "/research", label: "Research", icon: FlaskConical },
 ] as const;
 
 export function AuthenticatedLayout({ children }: { children: React.ReactNode }) {
   const [location] = useLocation();
   const { user, logout } = useAuth();
   const plan = user?.plan ?? "starter";
+  const tabs = user?.isAdmin ? [...BASE_TABS, ...ADMIN_TABS] : [...BASE_TABS];
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -53,7 +58,7 @@ export function AuthenticatedLayout({ children }: { children: React.ReactNode })
           <div className="flex items-center gap-3 min-w-0">
             <nav className="flex-1 min-w-0 overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none]" aria-label="Main navigation">
               <div className="flex items-center gap-1 w-max pr-1">
-              {TABS.map(({ path, label, icon: Icon }) => {
+              {tabs.map(({ path, label, icon: Icon }) => {
                 const isActive = path === "/" ? location === "/" : location.startsWith(path);
                 return (
                   <Link key={path} href={path}>

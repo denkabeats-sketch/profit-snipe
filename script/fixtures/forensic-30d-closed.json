@@ -1,0 +1,86 @@
+{
+  "window": {
+    "days": 30,
+    "tradesAnalyzed": 6
+  },
+  "baseline": {
+    "n": 6,
+    "wins": 3,
+    "losses": 3,
+    "winRatePct": 50
+  },
+  "allWinnersSummary": [
+    {
+      "symbol": "IWM",
+      "type": "PUT",
+      "date": "2026-07-08",
+      "pnlPct": 38.52,
+      "filterHits": 4,
+      "notional": 273000,
+      "orbExt": 0.249
+    },
+    {
+      "symbol": "XLF",
+      "type": "PUT",
+      "date": "2026-07-08",
+      "pnlPct": 33.68,
+      "filterHits": 4,
+      "notional": 160310,
+      "orbExt": 0.506
+    },
+    {
+      "symbol": "NVDA",
+      "type": "CALL",
+      "date": "2026-07-08",
+      "pnlPct": 30,
+      "filterHits": 4,
+      "notional": 162504,
+      "orbExt": 0.171
+    }
+  ],
+  "allLosers": [
+    {
+      "symbol": "IWM",
+      "type": "PUT",
+      "date": "2026-07-08",
+      "pnlPct": -50,
+      "filterHits": 4,
+      "notional": 231163,
+      "orbExt": 0.484,
+      "rank": 63,
+      "volOi": 0.21600405165864775,
+      "minsOpen": 174,
+      "prem": 1.07,
+      "hourEt": 12
+    },
+    {
+      "symbol": "SPY",
+      "type": "PUT",
+      "date": "2026-07-08",
+      "pnlPct": -50,
+      "filterHits": 4,
+      "notional": 165375,
+      "orbExt": 0.261,
+      "rank": 46,
+      "volOi": 1.0334645669291338,
+      "minsOpen": 106,
+      "prem": 1.48,
+      "hourEt": 11
+    },
+    {
+      "symbol": "GLD",
+      "type": "PUT",
+      "date": "2026-07-08",
+      "pnlPct": -50,
+      "filterHits": 4,
+      "notional": 493290,
+      "orbExt": 0.568,
+      "rank": 59,
+      "volOi": 0.19020462931902046,
+      "minsOpen": 178,
+      "prem": 1.59,
+      "hourEt": 12
+    }
+  ],
+  "exportedAt": "2026-07-09T14:21:47.505Z"
+}
