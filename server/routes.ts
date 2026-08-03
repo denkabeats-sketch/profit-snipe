@@ -86,6 +86,11 @@ import {
   restoreArchiveBatch,
 } from "./row-archive";
 import { buildCompletenessReport } from "./capture-completeness";
+import {
+  startDailyCaptureReportScheduler,
+  runCaptureReportNow,
+  getCaptureReportSchedulerStatus,
+} from "./capture-completeness-scheduler";
 import { buildMondayReadinessReport } from "./live-readiness";
 import { startNightlyBackupScheduler, runBackupNow, getLastBackupStatus } from "./db-backup";
 import { runResearchEngine } from "./research-engine";
@@ -6751,6 +6756,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
   startNightlyBackupScheduler();
   startDailyResearchScheduler();
+  startDailyCaptureReportScheduler();
   void hydrateSchwabCloseSubmittedAlertIds();
   void warmAllSchwabTokensOnStartup();
 
@@ -9921,6 +9927,26 @@ async function buildEmitTradeWithExecution(
       res.json(await buildCompletenessReport(date));
     } catch (e) {
       res.status(500).json({ message: String(e) });
+    }
+  });
+
+  app.get("/api/admin/capture-completeness/status", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    res.json(getCaptureReportSchedulerStatus());
+  });
+
+  app.post("/api/admin/capture-completeness/run", async (req, res) => {
+    const email = (req.user as { email?: string })?.email ?? "";
+    if (!isAdminEmail(email)) return res.status(403).json({ message: "Admin only" });
+    try {
+      const date =
+        typeof req.body?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
+          ? req.body.date
+          : undefined;
+      res.json({ ok: true, summary: await runCaptureReportNow(date) });
+    } catch (e) {
+      res.status(500).json({ ok: false, message: String(e) });
     }
   });
 
