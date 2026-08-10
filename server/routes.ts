@@ -553,6 +553,8 @@ type SchwabTokenSet = {
   authorizedAt?: number;
   /** Last successful refresh or authorize (epoch ms). */
   lastRefreshedAt?: number;
+  /** When Schwab last issued a new refresh token (rolling grant anchor). */
+  refreshRotatedAt?: number;
 };
 type SchwabAppKind = "default" | "paper";
 type SchwabOAuthEnv = {
@@ -571,20 +573,22 @@ const SCHWAB_TOKEN_REFRESH_BUFFER_MS = Math.max(
   30_000,
   parseInt(process.env.SCHWAB_TOKEN_REFRESH_BUFFER_MS ?? "", 10) || 120_000,
 );
-// Proactive refresh loop — same pattern that kept sessions alive for weeks when healthy.
+// Proactive refresh loop — poll frequently; actual rotation cadence is KEEPALIVE (25 min).
 const SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS = Math.max(
   60_000,
-  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 10 * 60_000,
+  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 5 * 60_000,
 );
 /**
- * Force a refresh-token rotation even when the access token is still valid.
- * Idle weekends + deploys used to leave a near-expiry access token that then raced a
- * failed DB write and killed the session. Rotate on a cadence regardless.
+ * Lumibot-style rolling grant: refresh the refresh-token often (default 25 min) so Schwab
+ * keeps issuing new tokens and the session stays alive for months while the process runs.
+ * A 2-hour cadence let the 7-day grant window expire on Aug 10.
  */
 const SCHWAB_TOKEN_KEEPALIVE_MS = Math.max(
-  30 * 60_000,
-  parseInt(process.env.SCHWAB_TOKEN_KEEPALIVE_MS ?? "", 10) || 2 * 60 * 60_000,
+  15 * 60_000,
+  parseInt(process.env.SCHWAB_TOKEN_KEEPALIVE_MS ?? "", 10) || 25 * 60_000,
 );
+/** Schwab refresh grants roll forward on each successful refresh — anchor from last refresh. */
+const SCHWAB_REFRESH_GRANT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 /** In-memory tokens waiting for a successful DB persist after Schwab rotated the refresh token. */
 const schwabPersistRetryByKey = new Map<string, SchwabTokenSet>();
 /** Session health for live-order gating. Cleared on successful refresh; set on hard auth failure. */
@@ -727,6 +731,7 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
       const expiresInSec = Number(json?.expires_in ?? 1800);
       if (!accessToken) continue;
       const nowMs = Date.now();
+      const rotated = refreshToken !== old.refreshToken;
       return {
         accessToken,
         refreshToken,
@@ -734,6 +739,7 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
         scope: typeof json?.scope === "string" ? json.scope : old.scope,
         authorizedAt: old.authorizedAt ?? nowMs,
         lastRefreshedAt: nowMs,
+        refreshRotatedAt: rotated ? nowMs : old.refreshRotatedAt ?? old.lastRefreshedAt,
       };
     }
     throw new Error(
@@ -976,6 +982,7 @@ function parseSchwabTokenSet(raw: unknown): SchwabTokenSet | null {
     if (!accessToken || !refreshToken || !Number.isFinite(expiresAt) || expiresAt <= 0) return null;
     const authorizedAt = Number(obj?.authorizedAt ?? 0);
     const lastRefreshedAt = Number(obj?.lastRefreshedAt ?? 0);
+    const refreshRotatedAt = Number(obj?.refreshRotatedAt ?? 0);
     return {
       accessToken,
       refreshToken,
@@ -983,6 +990,7 @@ function parseSchwabTokenSet(raw: unknown): SchwabTokenSet | null {
       scope: typeof obj?.scope === "string" ? obj.scope : undefined,
       authorizedAt: Number.isFinite(authorizedAt) && authorizedAt > 0 ? authorizedAt : undefined,
       lastRefreshedAt: Number.isFinite(lastRefreshedAt) && lastRefreshedAt > 0 ? lastRefreshedAt : undefined,
+      refreshRotatedAt: Number.isFinite(refreshRotatedAt) && refreshRotatedAt > 0 ? refreshRotatedAt : undefined,
     };
   } catch {
     return null;
@@ -1082,11 +1090,19 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
   }
 }
 
+function schwabGrantAnchorMs(tok: SchwabTokenSet): number {
+  return tok.refreshRotatedAt ?? tok.lastRefreshedAt ?? tok.authorizedAt ?? 0;
+}
+
 function schwabTokenKeepAliveNeeded(tok: SchwabTokenSet, now = Date.now()): boolean {
   if (now >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS) return true;
-  const last = tok.lastRefreshedAt ?? tok.authorizedAt ?? 0;
-  if (!last) return true;
-  return now - last >= SCHWAB_TOKEN_KEEPALIVE_MS;
+  const anchor = schwabGrantAnchorMs(tok);
+  if (!anchor) return true;
+  // Rolling grant: rotate refresh token on a short cadence (default 25 min).
+  if (now - anchor >= SCHWAB_TOKEN_KEEPALIVE_MS) return true;
+  // Last-chance refresh in the final 12h of the 7-day grant window.
+  if (now - anchor >= SCHWAB_REFRESH_GRANT_LIFETIME_MS - 12 * 60 * 60 * 1000) return true;
+  return false;
 }
 
 function schwabTokenHealthSummary(tok: SchwabTokenSet | null | undefined): {
@@ -1095,6 +1111,8 @@ function schwabTokenHealthSummary(tok: SchwabTokenSet | null | undefined): {
   lastRefreshedAt: string | null;
   authorizedAt: string | null;
   ageDays: number | null;
+  grantExpiresAt: string | null;
+  grantExpiresInHours: number | null;
   keepAliveDue: boolean;
 } {
   if (!tok?.refreshToken) {
@@ -1104,19 +1122,54 @@ function schwabTokenHealthSummary(tok: SchwabTokenSet | null | undefined): {
       lastRefreshedAt: null,
       authorizedAt: null,
       ageDays: null,
+      grantExpiresAt: null,
+      grantExpiresInHours: null,
       keepAliveDue: false,
     };
   }
   const now = Date.now();
-  const authorizedAt = tok.authorizedAt ?? tok.lastRefreshedAt ?? null;
+  const authorizedAt = tok.authorizedAt ?? null;
+  const anchor = schwabGrantAnchorMs(tok);
+  const grantExpiresMs = anchor > 0 ? anchor + SCHWAB_REFRESH_GRANT_LIFETIME_MS : 0;
   return {
     connected: true,
     accessExpiresInSec: Math.max(0, Math.round((tok.expiresAt - now) / 1000)),
     lastRefreshedAt: tok.lastRefreshedAt ? new Date(tok.lastRefreshedAt).toISOString() : null,
     authorizedAt: authorizedAt ? new Date(authorizedAt).toISOString() : null,
-    ageDays: authorizedAt != null ? Number(((now - authorizedAt) / 86_400_000).toFixed(2)) : null,
+    ageDays: anchor > 0 ? Number(((now - anchor) / 86_400_000).toFixed(2)) : null,
+    grantExpiresAt: grantExpiresMs > 0 ? new Date(grantExpiresMs).toISOString() : null,
+    grantExpiresInHours: grantExpiresMs > 0 ? Number(((grantExpiresMs - now) / 3_600_000).toFixed(1)) : null,
     keepAliveDue: schwabTokenKeepAliveNeeded(tok, now),
   };
+}
+
+/** Refresh every stored Schwab token — market-data + trader, all users. */
+async function runSchwabTokenGuardianPass(reason: "boot" | "interval" | "panic"): Promise<void> {
+  await flushSchwabPersistRetries();
+  await hydrateSchwabTokenMapFromState("default");
+  await hydrateSchwabTokenMapFromState("paper");
+  const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
+    { app: "default", map: schwabTokensByUserId },
+    { app: "paper", map: schwabPaperTokensByUserId },
+  ];
+  for (const src of sources) {
+    for (const [userId, tok] of src.map.entries()) {
+      if (!tok.refreshToken) continue;
+      if (reason !== "panic" && !schwabTokenKeepAliveNeeded(tok)) continue;
+      const refreshReason =
+        reason === "panic"
+          ? "keepalive"
+          : Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS
+            ? "background"
+            : "keepalive";
+      try {
+        await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, refreshReason);
+      } catch (err) {
+        console.error(`Schwab guardian refresh failed user=${userId} app=${src.app} reason=${reason}:`, err);
+      }
+      await sleep(150);
+    }
+  }
 }
 const IS_PRODUCTION_DEPLOY = process.env.NODE_ENV === "production";
 type BrokerMode = "paper" | "live";
@@ -6759,38 +6812,30 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   startDailyCaptureReportScheduler();
   void hydrateSchwabCloseSubmittedAlertIds();
   void warmAllSchwabTokensOnStartup();
+  void runSchwabTokenGuardianPass("boot");
 
-  // Schwab keep-alive (restored): refresh EVERY connected user/app — not only SCHWAB_EXEC_USER_ID.
-  // That exec-only filter was a regression that could skip the live token and look like a logout.
+  // Schwab token guardian — refresh every connected user/app on a rolling 25-min cadence.
+  setInterval(() => {
+    void runSchwabTokenGuardianPass("interval").catch((err) => {
+      console.error("Schwab token guardian failed:", err);
+    });
+  }, SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS);
+
+  // Hourly panic pass inside the last 12h of the 7-day grant window.
   setInterval(() => {
     void (async () => {
-      try {
-        await flushSchwabPersistRetries();
-        await hydrateSchwabTokenMapFromState("default");
-        await hydrateSchwabTokenMapFromState("paper");
-        const sources: Array<{ app: SchwabAppKind; map: Map<number, SchwabTokenSet> }> = [
-          { app: "default", map: schwabTokensByUserId },
-          { app: "paper", map: schwabPaperTokensByUserId },
-        ];
-        for (const src of sources) {
-          for (const [userId, tok] of src.map.entries()) {
-            if (!tok.refreshToken) continue;
-            if (!schwabTokenKeepAliveNeeded(tok)) continue;
-            const reason =
-              Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS ? "background" : "keepalive";
-            try {
-              await refreshSchwabTokensTopLevelLocked(userId, src.app, tok, reason);
-            } catch (err) {
-              console.error(`Schwab keep-alive refresh failed user=${userId} app=${src.app}:`, err);
-            }
-            await sleep(150);
+      const now = Date.now();
+      for (const map of [schwabTokensByUserId, schwabPaperTokensByUserId]) {
+        for (const tok of map.values()) {
+          const anchor = schwabGrantAnchorMs(tok);
+          if (anchor > 0 && now - anchor >= SCHWAB_REFRESH_GRANT_LIFETIME_MS - 12 * 60 * 60 * 1000) {
+            await runSchwabTokenGuardianPass("panic");
+            return;
           }
         }
-      } catch (err) {
-        console.error("Schwab background token refresh failed:", err);
       }
-    })();
-  }, SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS);
+    })().catch((err) => console.error("Schwab panic grant refresh failed:", err));
+  }, 60 * 60 * 1000);
 
   /** Render/proxy liveness — no DB, no auth; avoids false 502 when app is up but heavy routes time out. */
   app.get("/api/healthz", (_req, res) => {
@@ -6827,8 +6872,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         sessionLastOkAt: schwabSessionLastOkAt ? new Date(schwabSessionLastOkAt).toISOString() : null,
         sessionLastFailAt: schwabSessionLastFailAt ? new Date(schwabSessionLastFailAt).toISOString() : null,
         persistRetryQueue: schwabPersistRetryByKey.size,
-        keepAliveIntervalMin: Math.round(SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS / 60_000),
-        forceRotateHours: Math.round(SCHWAB_TOKEN_KEEPALIVE_MS / 3_600_000),
+        keepAliveIntervalMin: Math.round(SCHWAB_TOKEN_KEEPALIVE_MS / 60_000),
+        grantLifetimeDays: 7,
       },
     });
   });
@@ -7324,6 +7369,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         ...exchanged,
         authorizedAt: nowMs,
         lastRefreshedAt: nowMs,
+        refreshRotatedAt: nowMs,
       };
       const map = getSchwabTokenMap(appUsed);
       map.set(pending.userId, tokens);
