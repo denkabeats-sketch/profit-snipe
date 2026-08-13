@@ -6936,8 +6936,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/strategy/exit-settings", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ ok: false, message: "Not logged in" });
     const c = resolvePositionExitConfig();
-    const spreadPreTrail = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
-    const spreadTrailArm = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
     res.json({
       ok: true,
       stopLossPct: c.stopLossPct,
@@ -6945,9 +6943,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       trailDrawdownPct: c.trailDrawdownPct,
       preTrailTakeProfitPct: c.preTrailTakeProfitPct,
       minTakeProfitExitPct: minTakeProfitExitPct(c),
-      /** Debit-spread TARGET floor / trail arm (CRM closed ~25% under the +30% floor before the guard). */
-      spreadPreTrailTakeProfitPct: Number.isFinite(spreadPreTrail) ? spreadPreTrail : 30,
-      spreadTrailActivatePct: Number.isFinite(spreadTrailArm) ? spreadTrailArm : 35,
+      spreadPreTrailTakeProfitPct: c.spreadPreTrailTakeProfitPct,
+      spreadTrailActivatePct: c.spreadTrailActivatePct,
       fixedTakeProfitPct: c.fixedTakeProfitPct,
       maxHoldDays: c.maxHoldDays,
       trailingDisabled: c.trailingDisabled,
@@ -9553,7 +9550,7 @@ async function buildEmitTradeWithExecution(
       const exitCfg = resolvePositionExitConfig();
       const now = new Date();
       const etToday = todayET();
-      // Rules match shared/position-exit-config.ts for SINGLE; DEBIT_SPREAD uses later trail arm (+35% peak default) and higher pre-trail bank (+30% default).
+      // Rules match shared/position-exit-config.ts (singles + debit spreads).
       const TRAIL_PCT = exitCfg.trailDrawdownPct;
       const STOP_LOSS_PCT = exitCfg.stopLossPct;
       // Epsilon-tolerant comparison: pnlPct = ((cur-entry)/entry)*100 has FP
@@ -9562,10 +9559,8 @@ async function buildEmitTradeWithExecution(
       // price granularity but absorbs the FP error.
       const EPS = 1e-9;
       const MIN_TP_PCT_SINGLE = minTakeProfitExitPct(exitCfg);
-      const SPREAD_PRE_TRAIL_RAW = Number(process.env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT ?? "30");
-      const SPREAD_TRAIL_ARM_RAW = Number(process.env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT ?? "35");
-      const spreadPreTrailPct = Number.isFinite(SPREAD_PRE_TRAIL_RAW) ? SPREAD_PRE_TRAIL_RAW : 30;
-      const spreadTrailArmPct = Number.isFinite(SPREAD_TRAIL_ARM_RAW) ? SPREAD_TRAIL_ARM_RAW : 35;
+      const spreadPreTrailPct = exitCfg.spreadPreTrailTakeProfitPct;
+      const spreadTrailArmPct = exitCfg.spreadTrailActivatePct;
       /** Money rounding used by the UI (`normalizeClosedPositionDisplayPnl`) — TARGET must clear the floor AFTER this. */
       const money2 = (n: number) => Math.round(n * 100) / 100;
       const pnlAt = (entry: number, exit: number) =>
