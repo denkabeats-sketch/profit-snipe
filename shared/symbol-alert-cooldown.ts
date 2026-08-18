@@ -1,6 +1,6 @@
 /** Default minimum gap between live alerts for the same underlying symbol (any strike/expiry). */
-/** Lowered to 5m so a symbol can re-enter sooner after a close — more concurrent throughput. */
-export const DEFAULT_SYMBOL_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+/** 20m same-symbol gap — 5m was letting the same name re-fire into losing follow-ons. */
+export const DEFAULT_SYMBOL_ALERT_COOLDOWN_MS = 20 * 60 * 1000;
 
 const MIN_MS = 60 * 1000;
 const MAX_MS = 24 * 60 * 60 * 1000;

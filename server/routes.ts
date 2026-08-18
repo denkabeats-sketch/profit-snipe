@@ -6010,7 +6010,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
 
-    // Rank emit floor scales with hit count (4/5→50, 5/5→55); see effectiveEmitFloor.
+    // Rank emit floor scales with hit count (4/5→55, 5/5→58); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({

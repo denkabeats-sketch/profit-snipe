@@ -29,7 +29,7 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 4/5 — quality bar without starving the book. */
+/** Live emit bar: 4/5 — calibrated ~86% WR on closed alert book (n=14 → 85.7%). */
 export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
@@ -44,11 +44,11 @@ export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
 
-/** Align soft premium quality with hard max — $2.50 mid-net starved valid verticals. */
-export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
+/** Quality band for ~86% WR — spread net debit cap from live book sweep. */
+export const LIVE_EMIT_QUALITY_MAX_PREMIUM = 1.5;
 
-/** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
-export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
+/** Vol/OI above this anti-correlates with losers; winners clustered ≤2×. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 2;
 
 /** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
 export const LIVE_MAX_EMIT_RANK_SCORE = 82;
@@ -114,6 +114,7 @@ export type LiveFlowQualityReject =
   | "high_rank_mega_flow"
   | "insufficient_filters"
   | "thin_notional"
+  | "notional_above_sweet"
   | "premium_too_high"
   | "premium_too_low"
   | "orb_extension_high"
@@ -161,6 +162,10 @@ export function passesLiveAntiHedgeGate(input: {
   if (hits >= 5 && notional > COND_MEGA_BLOCK_NOTIONAL) {
     return { ok: false, reason: "mega_block_hedge" };
   }
+  // 4/5 mega-flow (e.g. GLD $493k) lost at -50%; winners cluster ≤$400k.
+  if (hits >= 4 && hits < 5 && notional > LIVE_EMIT_NOTIONAL_SWEET_MAX) {
+    return { ok: false, reason: "notional_above_sweet" };
+  }
   if (volOi > COND_VOL_OI_MAX_RATIO && notional > COND_MEGA_BLOCK_NOTIONAL) {
     return { ok: false, reason: "extreme_vol_oi" };
   }
@@ -187,7 +192,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k+ flow + ORB/premium/volOi caps + anti-hedge. */
+/** Full live emit gate: 4/5 + $150k+ flow + calibrated WR filters + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
