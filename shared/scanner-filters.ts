@@ -36,8 +36,11 @@ export const LIVE_EMIT_MIN_FILTER_HITS = 4;
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
-/** Must be outside ORB (blocks 0% extension prints); fresh breakouts can be ~0.05%+. */
-export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
+/**
+ * Real breakout floor (blocks 0% extensions and marginal ≤0.14% prints).
+ * Sweep on 69 closed alert-linked positions: raising this from 0.05 → 0.15 drops 4 losers.
+ */
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
 /** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
@@ -47,11 +50,26 @@ export const LIVE_MAX_EMIT_PREMIUM = 5;
 /** Align soft premium quality with hard max — $1.50–$2.50 mid-net starved valid verticals. */
 export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
 
+/**
+ * Real momentum flow floor: volume must reach at least half of open interest.
+ * Sweep on closed alert book: losers cluster at volOi < 0.5 (hedging prints, not momentum).
+ */
+export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.5;
+
 /** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
 
-/** Rank ceiling — was 68 after Jul 9 tighten; that + floor 68 made post-target emits impossible. */
-export const LIVE_MAX_EMIT_RANK_SCORE = 82;
+/**
+ * Emit-time gamma floor. `COND_GAMMA_MIN` (0.02) still governs scanner qualification;
+ * this raises the bar only at emit so contracts with barely-there gamma cannot fire alerts.
+ */
+export const LIVE_EMIT_MIN_GAMMA = 0.025;
+
+/**
+ * Rank ceiling — sweep on closed book shows losers cluster ≤72 with a long tail up to 82;
+ * raising to 78 keeps the cluster while dropping the mega-flow/hedge outliers above.
+ */
+export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 
 /** Hard emit cutoff: 180 min after 9:30 ET → 12:30 PM ET — no new alerts after this. */
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
@@ -118,7 +136,9 @@ export type LiveFlowQualityReject =
   | "premium_too_low"
   | "orb_extension_high"
   | "vol_oi_too_high_emit"
+  | "vol_oi_too_low_emit"
   | "rank_too_high_emit"
+  | "weak_gamma"
   | "late_session";
 
 /**
@@ -198,6 +218,8 @@ export function passesLiveQualityEmitGate(input: {
   premium: number;
   filterHits: number;
   rankScore?: number | null;
+  /** Long-leg gamma at emit (defaults to 0 when omitted). Used for the emit-only gamma floor. */
+  gamma?: number | null;
   /** Minutes since 9:30 ET at alert time; omit to skip session-time check. */
   minsSinceOpenEt?: number | null;
   /**
@@ -216,6 +238,7 @@ export function passesLiveQualityEmitGate(input: {
   const prem = input.premium ?? 0;
   const v = input.volume ?? 0;
   const oi = Math.max(1, input.openInterest ?? 0);
+  const gamma = input.gamma != null && Number.isFinite(Number(input.gamma)) ? Number(input.gamma) : 0;
   const premFloor =
     input.premiumFloor != null && Number.isFinite(Number(input.premiumFloor)) && Number(input.premiumFloor) > 0
       ? Number(input.premiumFloor)
@@ -255,10 +278,16 @@ export function passesLiveQualityEmitGate(input: {
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
   }
-  // Prefer V/OI via pick scoring — hard-rejecting volume≤OI here zeroed morning emits
-  // while 4/5 could still qualify on orb+gamma+notional+block without V/OI.
+  // Blocks hedging prints (volume ≤ 0.5× open interest) — historical losers cluster below 0.5.
+  if (volOi < LIVE_MIN_VOL_OI_EMIT_RATIO) {
+    return { ok: false, reason: "vol_oi_too_low_emit" };
+  }
   if (volOi > LIVE_MAX_VOL_OI_EMIT_RATIO) {
     return { ok: false, reason: "vol_oi_too_high_emit" };
+  }
+  // Emit-only gamma floor (scanner qualification stays at COND_GAMMA_MIN=0.02).
+  if (gamma > 0 && gamma < LIVE_EMIT_MIN_GAMMA) {
+    return { ok: false, reason: "weak_gamma" };
   }
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };

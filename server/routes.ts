@@ -8714,6 +8714,7 @@ async function buildEmitTradeWithExecution(
             isDebitSpreadExec ? LIVE_SPREAD_MIN_NET_DEBIT : COND_MIN_PREMIUM,
           filterHits: Number(execTrade.filterHits ?? trade.filterHits ?? 0),
           rankScore: ranked.score,
+          gamma: parseFloat(String(execTrade.gamma ?? trade.gamma ?? 0)),
           minsSinceOpenEt: minutesSinceMarketOpenEt(atMs),
         });
         if (!flowGate.ok) {
