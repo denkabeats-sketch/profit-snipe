@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.48-wr-reset";
+export const ALERT_SYSTEM_VERSION = "v3.49-unclog-quality";
 
 /**
  * One live alert per scanner tick — prevents burst duplicates on the same cycle.
@@ -301,15 +301,14 @@ export const MIN_CAPITAL_TARGET_USD = Math.max(
 function filterHitsEmitFloor(filterHits: number | null | undefined): number {
   const hits = filterHits != null ? Number(filterHits) : NaN;
   if (!Number.isFinite(hits)) return STATIC_RANK_FLOOR;
-  if (hits >= 5) return 58;
-  if (hits >= 4) return 55;
-  if (hits >= 3) return 50;
+  if (hits >= 5) return 55;
+  if (hits >= 4) return 50;
+  if (hits >= 3) return 48;
   return STATIC_RANK_FLOOR;
 }
 
 /**
- * Hit-based emit floor (4/5→55, 5/5→58). Raised to block marginal rank-46/50 setups
- * that stopped at -50%, without restoring the post-target floor=68 knife-edge.
+ * Hit-based emit floor (4/5→50, 5/5→55). Prefer stronger ranks without the old post-target floor=68 knife-edge.
  */
 export function effectiveEmitFloor(
   trade: { filterHits?: number | null },
