@@ -4,19 +4,19 @@
  *
  * Intended flow (defaults below):
  *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — premium touches adverse extreme for the bar.
- *   2. Pre-trail bank: peak reached POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20% single / +20% debit spread)
+ *   2. Pre-trail bank: peak reached POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20% single / +30% debit spread)
  *      but trailing not armed yet; exit when close retraces through that bank level.
- *   3. Trailing arms after peak ≥ POSITION_TRAIL_ACTIVATE_PCT (+25% single / +25% debit spread); then exit
+ *   3. Trailing arms after peak ≥ POSITION_TRAIL_ACTIVATE_PCT (+25% single / +35% debit spread); then exit
  *      when profit gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
- *      TARGET exits never fire while live P&L is below the bank floor (spreads ≥ +20%).
+ *      TARGET exits never fire while live P&L is below the bank floor (spreads ≥ +30%).
  *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
  *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this (singles)
  *   POSITION_TRAIL_DRAWDOWN_PCT    default 5    — exit when current ≤ peak − this (percentage points)
  *   POSITION_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — singles bank level / TARGET floor
- *   POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — debit-spread bank / TARGET floor
- *   POSITION_SPREAD_TRAIL_ACTIVATE_PCT default 25 — debit-spread trail arm
+ *   POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT default 30 — debit-spread bank / TARGET floor
+ *   POSITION_SPREAD_TRAIL_ACTIVATE_PCT default 35 — debit-spread trail arm
  *   POSITION_FIXED_TAKE_PROFIT_PCT unset       — optional extra fixed TP (rare); pre-trail bank is separate
  *   POSITION_MAX_HOLD_DAYS          default 13
  *   POSITION_DISABLE_TRAILING_EXIT  true/1     — only stop-loss / expiry / manual (no trail)
@@ -31,9 +31,9 @@ export type ResolvedPositionExitConfig = {
    * Exit when peak has reached at least this level and current P&L retraces to this level (percentage points).
    */
   preTrailTakeProfitPct: number;
-  /** Debit-spread bank / TARGET floor (defaults match singles: 20%). */
+  /** Debit-spread bank / TARGET floor (default 30%). */
   spreadPreTrailTakeProfitPct: number;
-  /** Debit-spread trailing arm threshold (defaults match singles: 25%). */
+  /** Debit-spread trailing arm threshold (default 35%). */
   spreadTrailActivatePct: number;
   /** If set, historical-style exit can lock gains when price retraces through this level (percent). */
   fixedTakeProfitPct: number | null;
@@ -62,8 +62,8 @@ export function resolvePositionExitConfig(
     trailActivatePct: parseNum(env.POSITION_TRAIL_ACTIVATE_PCT, 25),
     trailDrawdownPct: parseNum(env.POSITION_TRAIL_DRAWDOWN_PCT, 5),
     preTrailTakeProfitPct: parseNum(env.POSITION_PRE_TRAIL_TAKE_PROFIT_PCT, 20),
-    spreadPreTrailTakeProfitPct: parseNum(env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT, 20),
-    spreadTrailActivatePct: parseNum(env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT, 25),
+    spreadPreTrailTakeProfitPct: parseNum(env.POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT, 30),
+    spreadTrailActivatePct: parseNum(env.POSITION_SPREAD_TRAIL_ACTIVATE_PCT, 35),
     fixedTakeProfitPct,
     maxHoldDays: Math.max(1, Math.floor(parseNum(env.POSITION_MAX_HOLD_DAYS, 13))),
     trailingDisabled:
