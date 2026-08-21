@@ -264,11 +264,9 @@ export function passesLiveQualityEmitGate(input: {
   if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
   }
-  // Sweet-spot ceiling: every historical winner had notional ≤ $250k; the $601k GOOGL loser
-  // (-50.8%) and prior mega-flow outliers cluster well above $400k.
-  if (notional > LIVE_EMIT_NOTIONAL_SWEET_MAX) {
-    return { ok: false, reason: "notional_above_sweet" };
-  }
+  // Notional ceiling handled by `passesLiveAntiHedgeGate` below (hard $650k cap plus
+  // 5/5-hits mega-block at $450k). The narrower $400k emit ceiling starved legitimate
+  // flow (GLD at $519k, NVDA in the $400–600k band) so it is not enforced here.
   if (prem < premFloor) {
     return { ok: false, reason: "premium_too_low" };
   }
