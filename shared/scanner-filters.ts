@@ -37,10 +37,11 @@ export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
 /**
- * Real breakout floor (blocks 0% extensions and marginal ≤0.14% prints).
- * Sweep on 69 closed alert-linked positions: raising this from 0.05 → 0.15 drops 4 losers.
+ * Real breakout floor (blocks purely 0% extensions). The 0.15% floor was over-fit on n=8 —
+ * live re-audit shows 2W/1L on the alerts it was blocking, so drop back to 0.05% and rely on
+ * the upper cap for blow-off protection.
  */
-export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.05;
 /** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
@@ -51,10 +52,11 @@ export const LIVE_MAX_EMIT_PREMIUM = 5;
 export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
 
 /**
- * Real momentum flow floor: volume must reach at least half of open interest.
- * Sweep on closed alert book: losers cluster at volOi < 0.5 (hedging prints, not momentum).
+ * Nominal vol/OI floor: only block near-zero volume dumps. The 0.5× floor was over-fit —
+ * live re-audit shows the 6 closed alerts it blocked went 5W/1L (83% WR), i.e. it was
+ * throwing away real winners. Fall back to a light 0.10× guard.
  */
-export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.5;
+export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.1;
 
 /** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
