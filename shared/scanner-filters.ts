@@ -126,6 +126,7 @@ export function computeOrbExtensionPct(input: {
 
 export type LiveFlowQualityReject =
   | "notional_cap"
+  | "notional_above_sweet"
   | "mega_block_hedge"
   | "extreme_vol_oi"
   | "weak_orb_extension"
@@ -262,6 +263,11 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (notional < LIVE_EMIT_NOTIONAL_MIN) {
     return { ok: false, reason: "thin_notional" };
+  }
+  // Sweet-spot ceiling: every historical winner had notional ≤ $250k; the $601k GOOGL loser
+  // (-50.8%) and prior mega-flow outliers cluster well above $400k.
+  if (notional > LIVE_EMIT_NOTIONAL_SWEET_MAX) {
+    return { ok: false, reason: "notional_above_sweet" };
   }
   if (prem < premFloor) {
     return { ok: false, reason: "premium_too_low" };

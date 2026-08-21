@@ -346,7 +346,7 @@ for (const r of enriched.filter((r) => !r.win).sort((a, b) => (b.notional - a.no
   );
 }
 
-// Proposed 86% gate: adds volOi≥0.5, orb≥0.15, rank≤78, gamma≥0.025
+// Proposed 86% gate: adds volOi≥0.5, orb≥0.15, rank≤78, gamma≥0.025, notional cap 400k
 const proposed = enriched.filter(
   (r) =>
     r.fh >= 4 &&
@@ -357,14 +357,14 @@ const proposed = enriched.filter(
     r.orb >= 0.15 &&
     r.orb <= 1.0 &&
     r.notional >= 150_000 &&
-    r.notional <= 500_000 &&
+    r.notional <= 400_000 &&
     (r.rank == null || r.rank <= 78) &&
     r.gamma >= 0.025,
 );
 const pW = proposed.filter((r) => r.win).length;
 const pAvg = proposed.length ? proposed.reduce((s, r) => s + r.pnl, 0) / proposed.length : 0;
 console.log(
-  `\nPROPOSED GATE (volOi≥0.5, orb≥0.15, rank≤78, gamma≥0.025, notional≤500k): ` +
+  `\nPROPOSED GATE (volOi≥0.5, orb≥0.15, rank≤78, gamma≥0.025, notional 150-400k): ` +
     `n=${proposed.length} W=${pW} L=${proposed.length - pW} WR=${(pW / Math.max(1, proposed.length) * 100).toFixed(1)}% avgPnl=${pAvg.toFixed(1)}%`,
 );
 if (proposed.length > 0) {
