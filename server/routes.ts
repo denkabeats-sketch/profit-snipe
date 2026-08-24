@@ -6821,21 +6821,45 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     });
   }, SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS);
 
-  // Hourly panic pass inside the last 12h of the 7-day grant window.
+  // Panic pass every 10 min inside the last 24h of the 7-day grant window — Schwab enforces a
+  // hard 7-day refresh-token lifetime, so we squeeze as many rotate-attempts in as possible
+  // before the grant dies. Also emits loud pre-expiry warnings at 72h/48h/24h/6h.
+  const schwabExpiryWarned = new Set<string>();
   setInterval(() => {
     void (async () => {
       const now = Date.now();
-      for (const map of [schwabTokensByUserId, schwabPaperTokensByUserId]) {
-        for (const tok of map.values()) {
+      let panicTriggered = false;
+      const warnBoundariesMs = [
+        { name: "72h", ms: 72 * 60 * 60 * 1000 },
+        { name: "48h", ms: 48 * 60 * 60 * 1000 },
+        { name: "24h", ms: 24 * 60 * 60 * 1000 },
+        { name: "6h", ms: 6 * 60 * 60 * 1000 },
+      ];
+      for (const [app, map] of [
+        ["default", schwabTokensByUserId] as const,
+        ["paper", schwabPaperTokensByUserId] as const,
+      ]) {
+        for (const [userId, tok] of map.entries()) {
           const anchor = schwabGrantAnchorMs(tok);
-          if (anchor > 0 && now - anchor >= SCHWAB_REFRESH_GRANT_LIFETIME_MS - 12 * 60 * 60 * 1000) {
+          if (anchor <= 0) continue;
+          const remaining = anchor + SCHWAB_REFRESH_GRANT_LIFETIME_MS - now;
+          for (const b of warnBoundariesMs) {
+            const warnKey = `${app}:${userId}:${b.name}`;
+            if (remaining <= b.ms && !schwabExpiryWarned.has(warnKey)) {
+              console.warn(
+                `⚠️ SCHWAB_GRANT_EXPIRY_WARNING user=${userId} app=${app} remainingHours=${(remaining / 3_600_000).toFixed(1)} boundary=${b.name} — user must re-authorize before expiry (Schwab enforces 7-day refresh-token TTL).`,
+              );
+              schwabExpiryWarned.add(warnKey);
+            }
+          }
+          if (!panicTriggered && remaining <= 24 * 60 * 60 * 1000) {
+            panicTriggered = true;
             await runSchwabTokenGuardianPass("panic");
-            return;
           }
         }
       }
     })().catch((err) => console.error("Schwab panic grant refresh failed:", err));
-  }, 60 * 60 * 1000);
+  }, 10 * 60 * 1000);
 
   /** Render/proxy liveness — no DB, no auth; avoids false 502 when app is up but heavy routes time out. */
   app.get("/api/healthz", (_req, res) => {
@@ -8213,6 +8237,14 @@ async function buildEmitTradeWithExecution(
     rankLabel: string,
     _isFallback: boolean = false,
   ): Promise<boolean> {
+    // HARD guard: never emit outside NYSE regular hours, even when FORCE_MARKET_OPEN is on.
+    // Option quotes are stale pre/post-market and produce garbage fills that ruin WR.
+    if (!isNyseRegularSessionOpen()) {
+      console.warn(
+        `ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=outside_nyse_regular_hours`,
+      );
+      return false;
+    }
     if (!isMarketOpen()) {
       console.warn(`ALERT_COMMIT_SKIP symbol=${trade?.symbol ?? "?"} reason=market_closed`);
       return false;
