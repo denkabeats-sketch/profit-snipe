@@ -573,19 +573,19 @@ const SCHWAB_TOKEN_REFRESH_BUFFER_MS = Math.max(
   30_000,
   parseInt(process.env.SCHWAB_TOKEN_REFRESH_BUFFER_MS ?? "", 10) || 120_000,
 );
-// Proactive refresh loop — poll frequently; actual rotation cadence is KEEPALIVE (25 min).
+// Proactive refresh loop — poll every 3 min; actual rotation cadence is KEEPALIVE (15 min).
 const SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS = Math.max(
   60_000,
-  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 5 * 60_000,
+  parseInt(process.env.SCHWAB_TOKEN_REFRESH_BG_INTERVAL_MS ?? "", 10) || 3 * 60_000,
 );
 /**
- * Lumibot-style rolling grant: refresh the refresh-token often (default 25 min) so Schwab
- * keeps issuing new tokens and the session stays alive for months while the process runs.
- * A 2-hour cadence let the 7-day grant window expire on Aug 10.
+ * Lumibot-style rolling grant: refresh the refresh-token often (default 15 min) so Schwab
+ * keeps issuing new tokens and the session stays alive indefinitely while the process runs.
+ * A 25-min cadence + a grant-anchor bug let the 7-day window expire on Aug 24.
  */
 const SCHWAB_TOKEN_KEEPALIVE_MS = Math.max(
-  15 * 60_000,
-  parseInt(process.env.SCHWAB_TOKEN_KEEPALIVE_MS ?? "", 10) || 25 * 60_000,
+  10 * 60_000,
+  parseInt(process.env.SCHWAB_TOKEN_KEEPALIVE_MS ?? "", 10) || 15 * 60_000,
 );
 /** Schwab refresh grants roll forward on each successful refresh — anchor from last refresh. */
 const SCHWAB_REFRESH_GRANT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -731,7 +731,6 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
       const expiresInSec = Number(json?.expires_in ?? 1800);
       if (!accessToken) continue;
       const nowMs = Date.now();
-      const rotated = refreshToken !== old.refreshToken;
       return {
         accessToken,
         refreshToken,
@@ -739,7 +738,12 @@ async function refreshSchwabTokensTopLevel(old: SchwabTokenSet, app: SchwabAppKi
         scope: typeof json?.scope === "string" ? json.scope : old.scope,
         authorizedAt: old.authorizedAt ?? nowMs,
         lastRefreshedAt: nowMs,
-        refreshRotatedAt: rotated ? nowMs : old.refreshRotatedAt ?? old.lastRefreshedAt,
+        // CRITICAL: advance grant anchor on EVERY successful refresh, not only when the
+        // refresh_token string changes. Schwab often returns the same string while still
+        // extending the rolling 7-day grant — the old `rotated ? nowMs : old.refreshRotatedAt`
+        // logic left the anchor stuck at first-login time so the grant expired on day 7
+        // even though keep-alive was firing every 25 minutes (Aug 17 → Aug 24 death).
+        refreshRotatedAt: nowMs,
       };
     }
     throw new Error(
@@ -796,6 +800,8 @@ async function refreshSchwabTokensTopLevelLocked(
       console.log(
         `✅ Schwab token refresh success [user=${userId} app=${app} reason=${reason}] expiresAt=${new Date(
           refreshed.expiresAt,
+        ).toISOString()} grantExpiresAt=${new Date(
+          schwabGrantAnchorMs(refreshed) + SCHWAB_REFRESH_GRANT_LIFETIME_MS,
         ).toISOString()} lastRefreshedAt=${new Date(refreshed.lastRefreshedAt ?? Date.now()).toISOString()}`,
       );
       return refreshed;
@@ -1091,7 +1097,10 @@ async function hydrateSchwabTokenMapFromState(app: SchwabAppKind = "default"): P
 }
 
 function schwabGrantAnchorMs(tok: SchwabTokenSet): number {
-  return tok.refreshRotatedAt ?? tok.lastRefreshedAt ?? tok.authorizedAt ?? 0;
+  // Prefer lastRefreshedAt — updated on every successful refresh — so the displayed
+  // grant-expiry and panic-refresh windows track reality even if refreshRotatedAt was
+  // stale from the pre-Aug-24 bug.
+  return tok.lastRefreshedAt ?? tok.refreshRotatedAt ?? tok.authorizedAt ?? 0;
 }
 
 function schwabTokenKeepAliveNeeded(tok: SchwabTokenSet, now = Date.now()): boolean {
@@ -1155,9 +1164,13 @@ async function runSchwabTokenGuardianPass(reason: "boot" | "interval" | "panic")
   for (const src of sources) {
     for (const [userId, tok] of src.map.entries()) {
       if (!tok.refreshToken) continue;
-      if (reason !== "panic" && !schwabTokenKeepAliveNeeded(tok)) continue;
+      const anchor = schwabGrantAnchorMs(tok);
+      const grantRemainingMs = anchor > 0 ? anchor + SCHWAB_REFRESH_GRANT_LIFETIME_MS - Date.now() : 0;
+      const grantUrgent = grantRemainingMs > 0 && grantRemainingMs < 48 * 60 * 60 * 1000;
+      // Never skip when grant is inside 48h, on panic, or when routine keep-alive is due.
+      if (reason !== "panic" && !grantUrgent && !schwabTokenKeepAliveNeeded(tok)) continue;
       const refreshReason =
-        reason === "panic"
+        reason === "panic" || grantUrgent
           ? "keepalive"
           : Date.now() >= tok.expiresAt - SCHWAB_TOKEN_REFRESH_BUFFER_MS
             ? "background"
