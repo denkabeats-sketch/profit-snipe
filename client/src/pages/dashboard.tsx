@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useTrades } from "@/hooks/use-trades";
 import { useWatchlist } from "@/hooks/use-watchlist";
 import { DashboardStats } from "@/components/dashboard-stats";
+import { SchwabSessionBanner } from "@/components/schwab-session-banner";
 import { TradeTable } from "@/components/trade-table";
 import { VolumeChart } from "@/components/volume-chart";
 import { Button } from "@/components/ui-elements";
@@ -207,6 +208,8 @@ export function Dashboard() {
         </div>
         </div>
       </header>
+
+      <SchwabSessionBanner />
 
       <Suspense fallback={null}>
         <TradeJournal open={journalOpen} onOpenChange={setJournalOpen} />
