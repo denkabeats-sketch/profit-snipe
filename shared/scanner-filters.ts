@@ -37,11 +37,10 @@ export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
 /**
- * Real breakout floor. 0.15% was over-fit on n=8; 0.05% let stale pre-market prints through.
- * 0.10% keeps every historical winner (min was 0.28%) and blocks the flat-print stragglers
- * (NFLX 0.07% loser, AMZN 0.09%, MSFT 0.12%) that were closing red on stale quotes.
+ * Real breakout floor (blocks 0% extensions and marginal ≤0.14% prints).
+ * Restored to 0.15% — the v3.53 unclog drop to 0.10% let flat sideways prints through.
  */
-export const LIVE_MIN_ORB_EXTENSION_PCT = 0.1;
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
 /** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
@@ -52,11 +51,10 @@ export const LIVE_MAX_EMIT_PREMIUM = 5;
 export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
 
 /**
- * Nominal vol/OI floor: only block near-zero volume dumps. The 0.5× floor was over-fit —
- * live re-audit shows the 6 closed alerts it blocked went 5W/1L (83% WR), i.e. it was
- * throwing away real winners. Fall back to a light 0.10× guard.
+ * Real momentum flow floor: volume must reach at least half of open interest.
+ * Restored to 0.5× — the v3.53 unclog drop to 0.10× let hedging/sideways prints through.
  */
-export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.1;
+export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.5;
 
 /** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
@@ -72,11 +70,6 @@ export const LIVE_EMIT_MIN_GAMMA = 0.025;
  * raising to 78 keeps the cluster while dropping the mega-flow/hedge outliers above.
  */
 export const LIVE_MAX_EMIT_RANK_SCORE = 78;
-/**
- * Rank floor — historical winners' minimum rank was 56 (CRM). Rank ≤ 54 signals with tiny
- * flow (recent GOOGL rank=50 dupes closed 50% WR) get blocked before emit.
- */
-export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /** Hard emit cutoff: 180 min after 9:30 ET → 12:30 PM ET — no new alerts after this. */
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
@@ -146,7 +139,6 @@ export type LiveFlowQualityReject =
   | "vol_oi_too_high_emit"
   | "vol_oi_too_low_emit"
   | "rank_too_high_emit"
-  | "rank_too_low_emit"
   | "weak_gamma"
   | "late_session";
 
@@ -303,9 +295,6 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };
-  }
-  if (Number.isFinite(rankScore) && rankScore < LIVE_MIN_EMIT_RANK_SCORE) {
-    return { ok: false, reason: "rank_too_low_emit" };
   }
   const minsOpen =
     input.minsSinceOpenEt != null && Number.isFinite(Number(input.minsSinceOpenEt))

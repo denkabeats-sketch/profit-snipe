@@ -159,7 +159,7 @@ const SYMBOLS = [
 
 /** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
- * Sideways emit suppression: opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1 (default off).
+ * Sideways emit suppression: ON by default. Set LIVE_SIDEWAYS_EMIT_GUARD=0 to disable.
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
 
@@ -4783,8 +4783,8 @@ async function evaluateSidewaysPreTradeFilter(params: {
   score: number;
 }): Promise<{ blocked: boolean; reason?: string; marketCondition: "SIDEWAYS" | "TRENDING" }> {
   const { trade, score } = params;
-  /** Strict sideways veto (ORB extension / 5m confirmations) opt-in via LIVE_SIDEWAYS_EMIT_GUARD=1. */
-  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD !== "1") {
+  /** Sideways veto — ON by default (set LIVE_SIDEWAYS_EMIT_GUARD=0 to disable). */
+  if (process.env.LIVE_SIDEWAYS_EMIT_GUARD === "0") {
     return { blocked: false, marketCondition: "TRENDING" };
   }
 

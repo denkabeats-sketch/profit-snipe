@@ -16,7 +16,7 @@ import { COND_GAMMA_MIN, COND_NOTIONAL_MIN, alertFilterHitCount } from "@shared/
 const { optionTrades, brokerPaperOrders } = schema;
 
 /** DEPLOY-MARKER: reverted live control-plane base 57f1b7e (bump on control-plane edits). */
-export const ALERT_SYSTEM_VERSION = "v3.56-rolling-grant-fix";
+export const ALERT_SYSTEM_VERSION = "v3.57-restore-86pct-sideways";
 
 /**
  * One live alert per scanner tick — prevents burst duplicates on the same cycle.
