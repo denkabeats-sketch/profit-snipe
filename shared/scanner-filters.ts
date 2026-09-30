@@ -37,12 +37,15 @@ export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
 export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
 
 /**
- * Real breakout floor (blocks 0% extensions and marginal ≤0.14% prints).
- * Restored to 0.15% — the v3.53 unclog drop to 0.10% let flat sideways prints through.
+ * Real breakout floor. 0.15% starved the book: scanner already requires an ORB
+ * break, but SPY/QQQ/TLT often sit at 0.08–0.14% and never emit.
  */
-export const LIVE_MIN_ORB_EXTENSION_PCT = 0.15;
-/** Block blow-off extensions >1% ORB (NVDA/UBER/GOOGL losers clustered here). */
-export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
+export const LIVE_MIN_ORB_EXTENSION_PCT = 0.08;
+/**
+ * Blow-off cap. 1.0% rejected the actual movers (AAPL/AMZN routinely 1–2% by
+ * mid-morning). Keep a ceiling so 3%+ verticals still get cut.
+ */
+export const LIVE_MAX_ORB_EXTENSION_PCT = 2.5;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
