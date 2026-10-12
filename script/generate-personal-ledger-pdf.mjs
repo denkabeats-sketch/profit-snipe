@@ -34,7 +34,7 @@ const num = (v) => { const n = Number(String(v ?? "").replace(/[$,%]/g, "")); re
 const usd = (v) => `${v < 0 ? "-" : ""}$${Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 const schwab = [
-  { label: "July 1-31, 2026", beg: 2.27, dep: 0, end: 2.27, note: "No brokerage transactions. Cash $2.27 -> $2.27.", tx: [], pend: [] },
+  { label: "July 1-31, 2026", beg: 2.27, dep: 0, end: 2.27, note: "No brokerage transactions. Cash $2.27 -> $2.27.", userNote: "USER RECORD: beginning cash was $500.00 (user-supplied; statements on file show $2.27--difference unresolved).", tx: [], pend: [] },
   { label: "August 1-31, 2026", beg: 2.27, dep: 0, end: 2.27, note: "No brokerage transactions. Cash $2.27 -> $2.27.", tx: [], pend: [] },
   {
     label: "September 1-30, 2026", beg: 2.27, dep: 1060.0, end: 1060.76,
@@ -123,6 +123,7 @@ schwab.forEach((s, i) => {
   L("A - REAL BROKERAGE ACTIVITY (Schwab ****-5434)", true, 10.5);
   L(`Beginning cash: ${usd(s.beg)}   Deposits: ${usd(s.dep)}   Ending cash: ${usd(s.end)}`, false, 9.5);
   L(s.note, false, 9);
+  if (s.userNote) L(s.userNote, true, 9);
   if (s.tx.length) {
     L("Transaction details (broker fills only) - same columns as your statement:", true, 9.5);
     L(COLH, true, 8, `real-${s.key}`);

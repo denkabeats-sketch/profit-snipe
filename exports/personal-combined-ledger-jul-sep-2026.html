@@ -34,6 +34,7 @@ h1 { margin: 0; font-size: 24px; line-height: 1.15; }
 .summary-table, .tx-table { width: 100%; border-collapse: collapse; }
 .summary-table td { border-bottom: 1px solid #e5e7eb; padding: 7px 10px; font-size: 12px; }
 .note-cell { color: #4b5563; font-size: 11px !important; }
+.user-note { background: #fffbeb; color: #92400e; font-weight: 700; border-left: 4px solid #f59e0b; }
 .tx-table th, .tx-table td { border: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; font-size: 10px; }
 .tx-table th { text-align: left; background: #f3f4f6; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 2px solid #9ca3af; }
 .tx-table tbody tr:nth-child(even) { background: #fcfcfd; }
@@ -79,6 +80,7 @@ h2 { font-size: 16px; margin: 6px 0 0; }
       <li>July + August Schwab pages are intentionally included with zero activity so the period aligns with the paper ledger.</li>
       <li>September pending purchases/sale settle 10/01 and are excluded from the $1,060.76 ending value, exactly as Schwab shows.</li>
       <li>Paper rows are 1-contract debit-spread closes from the tracker; commissions/fees are not applied to paper rows.</li>
+      <li>User record (July): beginning cash $500.00 per your own records vs $2.27 on the statements — both shown in July Section A, difference unresolved.</li>
     </ul>
   </div>
   <div class="footer"><div>Personal combined ledger · Jul–Sep 2026 · not a brokerage statement</div><div>Cover</div></div>
@@ -93,6 +95,7 @@ h2 { font-size: 16px; margin: 6px 0 0; }
       <tr><td>Beginning cash (Schwab)</td><td class="num strong">$2.27</td><td>Deposits</td><td class="num strong">$0.00</td></tr>
       <tr><td>Purchases (Schwab fills)</td><td class="num strong">$0.00</td><td>Ending cash (Schwab)</td><td class="num strong">$2.27</td></tr>
       <tr><td colspan="4" class="note-cell">Cash $2.27 → $2.27, no change. No transactions this period.</td></tr>
+      <tr><td colspan="4" class="note-cell user-note">⚠ USER RECORD — User record: beginning cash was $500.00 (user-supplied; statements on file show $2.27 — difference unresolved).</td></tr>
     </table>
     <div class="sub-title">Transaction details (broker fills only)</div>
     <div class="empty-state">No brokerage transactions this period — cash balance unchanged.</div>
@@ -122,6 +125,7 @@ h2 { font-size: 16px; margin: 6px 0 0; }
       <tr><td>Beginning cash (Schwab)</td><td class="num strong">$2.27</td><td>Deposits</td><td class="num strong">$0.00</td></tr>
       <tr><td>Purchases (Schwab fills)</td><td class="num strong">$0.00</td><td>Ending cash (Schwab)</td><td class="num strong">$2.27</td></tr>
       <tr><td colspan="4" class="note-cell">Cash $2.27 → $2.27, no change. No transactions this period.</td></tr>
+      
     </table>
     <div class="sub-title">Transaction details (broker fills only)</div>
     <div class="empty-state">No brokerage transactions this period — cash balance unchanged.</div>
@@ -151,6 +155,7 @@ h2 { font-size: 16px; margin: 6px 0 0; }
       <tr><td>Beginning cash (Schwab)</td><td class="num strong">$2.27</td><td>Deposits</td><td class="num strong">$1,060.00</td></tr>
       <tr><td>Purchases (Schwab fills)</td><td class="num strong">-$1.51</td><td>Ending cash (Schwab)</td><td class="num strong">$1,060.76</td></tr>
       <tr><td colspan="4" class="note-cell">Cash $2.27 → $1,060.76 (+$1,058.49). Pending/open activity of ($1,044.55) settling 10/01 is NOT included in ending value.</td></tr>
+      
     </table>
     <div class="sub-title">Transaction details (broker fills only)</div>
     <table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody><tr><td>09/02</td><td class="cat">Purchase</td><td>Buy</td><td>ASTS 09/04/2026 87.00 C</td><td>CALL AST SPACEMOBILE INC$87 EXP 09/04/26 — Commission $0.50; Industry Fee $0.01</td><td class="num">1.0000</td><td class="num">0.0100</td><td class="num">0.51</td><td class="num">($1.51)</td><td class="num">($1.51)</td></tr><tr><td>09/08</td><td class="cat">Other Activity</td><td>Expired Short</td><td>ASTS 09/04/2026 87.00 C</td><td>CALL AST SPACEMOBILE INC$87 EXP 09/04/26</td><td class="num">(1.0000)</td><td class="num">—</td><td class="num">—</td><td class="num">$0.00</td><td class="num">—</td></tr><tr><td>09/30</td><td class="cat">Deposit</td><td>Funds Received</td><td>—</td><td>WIRED FUNDS RECEIVED</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">$1,060.00</td><td class="num">—</td></tr></tbody></table>

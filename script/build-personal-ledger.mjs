@@ -61,6 +61,7 @@ const schwabPeriods = [
     beginning: 2.27, deposits: 0, withdrawals: 0, purchases: 0, sales: 0, dividends: 0, expenses: 0, ending: 2.27,
     ytdDeposits: 1400.00, ytdWithdrawals: -42.00, ytdAppreciation: -1429.76,
     cashNote: "Cash $2.27 → $2.27, no change. No transactions this period.",
+    userNote: "User record: beginning cash was $500.00 (user-supplied; statements on file show $2.27 — difference unresolved).",
     transactions: [],
     pending: [],
   },
@@ -138,6 +139,7 @@ function renderSchwabTable(p) {
       <tr><td>Beginning cash (Schwab)</td><td class="num strong">${usd(p.beginning)}</td><td>Deposits</td><td class="num strong">${usd(p.deposits)}</td></tr>
       <tr><td>Purchases (Schwab fills)</td><td class="num strong">${usd(p.purchases)}</td><td>Ending cash (Schwab)</td><td class="num strong">${usd(p.ending)}</td></tr>
       <tr><td colspan="4" class="note-cell">${esc(p.cashNote)}</td></tr>
+      ${p.userNote ? `<tr><td colspan="4" class="note-cell user-note">⚠ USER RECORD — ${esc(p.userNote)}</td></tr>` : ""}
     </table>
     <div class="sub-title">Transaction details (broker fills only)</div>
     ${txRows}
@@ -210,6 +212,7 @@ h1 { margin: 0; font-size: 24px; line-height: 1.15; }
 .summary-table, .tx-table { width: 100%; border-collapse: collapse; }
 .summary-table td { border-bottom: 1px solid #e5e7eb; padding: 7px 10px; font-size: 12px; }
 .note-cell { color: #4b5563; font-size: 11px !important; }
+.user-note { background: #fffbeb; color: #92400e; font-weight: 700; border-left: 4px solid #f59e0b; }
 .tx-table th, .tx-table td { border: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; font-size: 10px; }
 .tx-table th { text-align: left; background: #f3f4f6; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 2px solid #9ca3af; }
 .tx-table tbody tr:nth-child(even) { background: #fcfcfd; }
@@ -255,6 +258,7 @@ h2 { font-size: 16px; margin: 6px 0 0; }
       <li>July + August Schwab pages are intentionally included with zero activity so the period aligns with the paper ledger.</li>
       <li>September pending purchases/sale settle 10/01 and are excluded from the $1,060.76 ending value, exactly as Schwab shows.</li>
       <li>Paper rows are 1-contract debit-spread closes from the tracker; commissions/fees are not applied to paper rows.</li>
+      <li>User record (July): beginning cash $500.00 per your own records vs $2.27 on the statements — both shown in July Section A, difference unresolved.</li>
     </ul>
   </div>
   <div class="footer"><div>Personal combined ledger · Jul–Sep 2026 · not a brokerage statement</div><div>Cover</div></div>
@@ -290,6 +294,7 @@ for (const p of schwabPeriods) {
 for (const r of trades) {
   csvLines.push(["PAPER_SIM", r.trade_date, "Paper Sim (simulated)", "Debit spread buy-to-open, closed", q(paperSymbol(r)), q(paperDescFull(r)), 1, r.entry_price, "", usd(asNumber(r.dollar_pnl)), usd(asNumber(r.dollar_pnl)), "", r.alert_id, q("1 contract; simulated, not a broker fill")].join(","));
 }
+csvLines.push(["USER_NOTE", "2026-07-01", "User record", "", "", q("Beginning cash per user own record"), "", "", "", "$500.00", "", "", "", q("user-supplied; statements on file show $2.27; difference unresolved")].join(","));
 fs.writeFileSync(outputCsv, csvLines.join("\n"), "utf8");
 
 const paperJulSep = paperByPeriod.reduce((s, p) => s + p.totalPnl, 0);
