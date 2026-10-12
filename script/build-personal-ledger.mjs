@@ -126,10 +126,10 @@ function paperDesc(r) {
 
 function renderSchwabTable(p) {
   const txRows = p.transactions.length
-    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody>${p.transactions.map((t) => `<tr><td>${esc(t.date)}</td><td>${esc(t.category)}</td><td>${esc(t.action)}</td><td>${esc(t.symbol)}</td><td>${esc(t.description)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.price)}</td><td class="num">${esc(t.charges)}</td><td class="num">${esc(t.amount)}</td><td class="num">${esc(t.realized)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody>${p.transactions.map((t) => `<tr><td>${esc(t.date)}</td><td class="cat">${esc(t.category)}</td><td>${esc(t.action)}</td><td>${esc(t.symbol)}</td><td>${esc(t.description)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.price)}</td><td class="num">${esc(t.charges)}</td><td class="num">${esc(t.amount)}</td><td class="num">${esc(t.realized)}</td></tr>`).join("")}</tbody></table>`
     : `<div class="empty-state">No brokerage transactions this period — cash balance unchanged.</div>`;
   const pendRows = p.pending.length
-    ? `<table class="tx-table"><thead><tr><th>Activity<br/>Type</th><th>Date</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Market Price/<br/>Rate per Share($)</th><th class="num">Limit<br/>Price($)</th><th>Settle/<br/>Payable Date</th><th>Expiration<br/>Date</th><th class="num">Amount($)</th></tr></thead><tbody>${p.pending.map((t) => `<tr><td>${esc(t.type)}</td><td>${esc(t.date)}</td><td>${esc(t.action)}</td><td>${esc(t.symbol)}</td><td>${esc(t.description)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.market)}</td><td class="num">${esc(t.limit)}</td><td>${esc(t.settle)}</td><td>${esc(t.expiry)}</td><td class="num">${esc(t.amount)}</td></tr>`).join("")}<tr class="total-row"><td colspan="10">Total pending (not included in ending value)</td><td class="num">($1,044.55)</td></tr></tbody></table>`
+    ? `<table class="tx-table"><thead><tr><th>Activity<br/>Type</th><th>Date</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Market Price/<br/>Rate per Share($)</th><th class="num">Limit<br/>Price($)</th><th>Settle/<br/>Payable Date</th><th>Expiration<br/>Date</th><th class="num">Amount($)</th></tr></thead><tbody>${p.pending.map((t) => `<tr><td class="cat">${esc(t.type)}</td><td>${esc(t.date)}</td><td>${esc(t.action)}</td><td>${esc(t.symbol)}</td><td>${esc(t.description)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.market)}</td><td class="num">${esc(t.limit)}</td><td>${esc(t.settle)}</td><td>${esc(t.expiry)}</td><td class="num">${esc(t.amount)}</td></tr>`).join("")}<tr class="total-row"><td colspan="10">Total pending (not included in ending value)</td><td class="num">($1,044.55)</td></tr></tbody></table>`
     : `<div class="empty-state">No pending / open activity.</div>`;
   return `
   <div class="panel">
@@ -158,7 +158,7 @@ function paperDescFull(r) {
 
 function renderPaperTable(p) {
   const txRows = p.rows.length
-    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody>${p.rows.map((r) => `<tr class="paper-row"><td>${esc(r.trade_date)}</td><td>Paper Sim<br/>(simulated)</td><td>Debit spread<br/>buy-to-open,<br/>closed</td><td>${esc(paperSymbol(r))}</td><td>${esc(paperDescFull(r))}</td><td class="num">1</td><td class="num">${esc(r.entry_price)}</td><td class="num">—</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td></tr>`).join("")}</tbody></table>`
+    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody>${p.rows.map((r) => `<tr class="paper-row"><td>${esc(r.trade_date)}</td><td class="cat">Paper Sim<br/>(simulated)</td><td>Debit spread<br/>buy-to-open,<br/>closed</td><td>${esc(paperSymbol(r))}</td><td>${esc(paperDescFull(r))}</td><td class="num">1</td><td class="num">${esc(r.entry_price)}</td><td class="num">—</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td></tr>`).join("")}</tbody></table>`
     : `<div class="empty-state">No tracked paper trades in this month — page kept for period alignment.</div>`;
   return `
   <div class="panel paper-panel">
@@ -204,9 +204,10 @@ h1 { margin: 0; font-size: 24px; line-height: 1.15; }
 .summary-table, .tx-table { width: 100%; border-collapse: collapse; }
 .summary-table td { border-bottom: 1px solid #e5e7eb; padding: 7px 10px; font-size: 12px; }
 .note-cell { color: #4b5563; font-size: 11px !important; }
-.tx-table th, .tx-table td { border-bottom: 1px solid #e5e7eb; padding: 6px 8px; vertical-align: top; font-size: 10px; }
-.tx-table th { text-align: left; background: #f9fafb; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+.tx-table th, .tx-table td { border: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; font-size: 10px; }
+.tx-table th { text-align: left; background: #f3f4f6; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 2px solid #9ca3af; }
 .tx-table tbody tr:nth-child(even) { background: #fcfcfd; }
+.tx-table td.cat { background: #f3f4f6; font-weight: 600; white-space: nowrap; }
 .total-row td { font-weight: 700; background: #f9fafb; }
 .num { text-align: right; white-space: nowrap; }
 .strong { font-weight: 700; }
