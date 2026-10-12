@@ -2287,7 +2287,8 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   console.warn(
     `BROKER_ORDER_ATTEMPT alert=${alert.id} symbol=${alert.symbol} mode=${BROKER_MODE} live=${LIVE_SCHWAB_ORDERS_ENABLED}`,
   );
-  if (!BROKER_ORDER_DISPATCH_ENABLED || BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS || LIVE_SCHWAB_ORDERS_ENABLED) return;
+  // String() keeps TS from narrowing BROKER_MODE to "paper" for the live branch below.
+  if (!BROKER_ORDER_DISPATCH_ENABLED || String(BROKER_MODE) !== "paper" || ALLOW_LIVE_ORDERS || LIVE_SCHWAB_ORDERS_ENABLED) return;
   const [meta] = await db
     .select({
       premium: optionTrades.premium,
@@ -7678,7 +7679,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
               symbol: String(pos.symbol),
               stockEntryPrice: pos.stockEntryPrice != null ? String(pos.stockEntryPrice) : null,
               shortStrikePrice: pos.shortStrikePrice != null ? String(pos.shortStrikePrice) : null,
-              strategy: pos.strategy != null ? String(pos.strategy) : null,
             });
             if (fromLive) {
               out = {
@@ -8756,6 +8756,7 @@ async function buildEmitTradeWithExecution(
             : parseFloat(String(execTrade.premium ?? trade.premium ?? 0));
 
         const flowGate = passesLiveQualityEmitGate({
+          symbol: emitSym,
           optionType: execTrade.optionType ?? trade.optionType,
           stockPrice: parseFloat(String(execTrade.stockPrice ?? trade.stockPrice ?? 0)),
           openingHigh: parseFloat(String(execTrade.openingHigh ?? trade.openingHigh ?? 0)),

@@ -4,10 +4,29 @@
 export const COND_MIN_PREMIUM = 1.0;
 
 /**
- * Minimum natural net debit for a debit spread to open/emit — same as COND_MIN_PREMIUM ($1.00).
- * Sub-$1 spreads are excluded (too thin for live book quality).
+ * Minimum mid net debit for a debit spread to open/emit (spread builder + emit gate).
+ *
+ * Live book Aug 3 – Oct 7 2026 (188 closed): spreads built at the old $1.00 floor with a mid of
+ * $1.00–$1.19 went 52W/45L (54%) and carried 45 of the 67 losses. Mid ≥ $1.20 went 69W/22L (76%).
+ * The builder walks short strikes until mid clears this floor, so raising it widens the vertical
+ * instead of starving the book.
  */
-export const LIVE_SPREAD_MIN_NET_DEBIT = 1.0;
+export const LIVE_SPREAD_MIN_NET_DEBIT = 1.2;
+
+/**
+ * Emit blocklist — tickers that lost money over the full live book (Aug–Oct 2026):
+ * SPY 5W/6L, ORCL 4W/6L, GDX 2W/3L, QCOM 1W/3L, UBER 1W/2L, MSTR 0W/1L, PYPL 0W/1L.
+ * They stay in the scan universe (SPY feeds the market-regime check) but never emit an alert.
+ */
+export const LIVE_EMIT_SYMBOL_BLOCKLIST: ReadonlySet<string> = new Set([
+  "SPY",
+  "ORCL",
+  "GDX",
+  "QCOM",
+  "UBER",
+  "MSTR",
+  "PYPL",
+]);
 
 export const COND_GAMMA_MIN = 0.02;
 /** V/OI: volume must exceed OI (not just a ratio), with minimum liquidity. */
@@ -59,8 +78,8 @@ export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
  */
 export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.5;
 
-/** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
-export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
+/** Vol/OI emit cap — live book: ≥5× chase prints went 1W/4L. Pick scoring still prefers 1–4×. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 5;
 
 /**
  * Emit-time gamma floor. `COND_GAMMA_MIN` (0.02) still governs scanner qualification;
@@ -74,8 +93,14 @@ export const LIVE_EMIT_MIN_GAMMA = 0.025;
  */
 export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 
-/** Hard emit cutoff: 180 min after 9:30 ET → 12:30 PM ET — no new alerts after this. */
-export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
+/** Rank floor — live book: score < 55 went 17W/13L (57%); ≥ 55 went 104W/54L. */
+export const LIVE_MIN_EMIT_RANK_SCORE = 55;
+
+/**
+ * Hard emit cutoff: 120 min after 9:30 ET → 11:30 AM ET — no new alerts after this.
+ * Live book: alerts fired 120–180 min after open went 19W/19L (50%); 0–120 min went 102W/48L.
+ */
+export const LIVE_MAX_MINS_SINCE_OPEN_ET = 120;
 
 export function contractNotionalUsd(input: {
   volume: number;
@@ -142,6 +167,8 @@ export type LiveFlowQualityReject =
   | "vol_oi_too_high_emit"
   | "vol_oi_too_low_emit"
   | "rank_too_high_emit"
+  | "rank_too_low_emit"
+  | "symbol_blocked"
   | "weak_gamma"
   | "late_session";
 
@@ -237,7 +264,13 @@ export function passesLiveQualityEmitGate(input: {
    * defined-risk vertical isn't rejected as premium_too_low. Defaults to COND_MIN_PREMIUM.
    */
   premiumFloor?: number | null;
+  /** Underlying ticker; checked against LIVE_EMIT_SYMBOL_BLOCKLIST when provided. */
+  symbol?: string | null;
 }): { ok: true } | { ok: false; reason: LiveFlowQualityReject } {
+  const sym = String(input.symbol ?? "").trim().toUpperCase();
+  if (sym && LIVE_EMIT_SYMBOL_BLOCKLIST.has(sym)) {
+    return { ok: false, reason: "symbol_blocked" };
+  }
   const hits = input.filterHits ?? 0;
   const prem = input.premium ?? 0;
   const v = input.volume ?? 0;
@@ -298,6 +331,9 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };
+  }
+  if (Number.isFinite(rankScore) && rankScore < LIVE_MIN_EMIT_RANK_SCORE) {
+    return { ok: false, reason: "rank_too_low_emit" };
   }
   const minsOpen =
     input.minsSinceOpenEt != null && Number.isFinite(Number(input.minsSinceOpenEt))

@@ -86,6 +86,7 @@ export function debitSpreadIntrinsicAtSpot(input: {
   const shortK = Number(input.shortStrike);
   if (!Number.isFinite(spot) || !Number.isFinite(longK) || !Number.isFinite(shortK)) return 0;
   const width = spreadWidthUsd(longK, shortK);
+  if (width == null) return 0;
   const longLeg = input.isCall
     ? Math.max(spot - longK, 0)
     : Math.max(longK - spot, 0);
