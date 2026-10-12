@@ -15,16 +15,10 @@ endobj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
 endobj
 6 0 obj
-<< /Length 8130 >>
+<< /Length 6999 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8.5 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8.5 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F1 6 Tf 0 0 0 rg 1 0 0 1 42 736.3 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 724.6 532 21.0 re f
-0 0 0 rg
 BT /F2 15 Tf 0 0 0 rg 1 0 0 1 42 727.1 Tm (Personal Combined Ledger - Real + Paper \(Jul-Sep 2026\)) Tj ET
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 708.9 Tm (Prepared for Zachariah Nathaniel DeVries  |  Schwab ****-5434 \(real\) + Paper Trade Ledger \(simulated\)) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 696.2 Tm (Reference PERSONAL-COMBINED-0930  |  For private team tracking - Schwab does not issue paper-trading statements) Tj ET
@@ -41,958 +35,512 @@ BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 580.2 Tm (Schwab ending cash Sep 30 \(real, ex
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 567.5 Tm (Schwab Sep realized on ASTS call purchase: -$1.51   |   Pending settling 10/01 \(not in value\): \($1,044.55\)) Tj ET
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 554.8 Tm (Paper P&L Jul-Sep \(simulated, 168 closes\): $2,580.94   |   Full file Aug 3-Oct 7 \(183 closes\): $2,401.92) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 542.1 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 531.4 532 19.0 re f
-0 0 0 rg
 BT /F2 13 Tf 0 0 0 rg 1 0 0 1 42 533.9 Tm (July 1-31, 2026 - side-by-side) Tj ET
 BT /F1 4 Tf 0 0 0 rg 1 0 0 1 42 517.7 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 508.0 532 16.5 re f
-0 0 0 rg
 BT /F2 10.5 Tf 0 0 0 rg 1 0 0 1 42 510.5 Tm (A - REAL BROKERAGE ACTIVITY \(Schwab ****-5434\)) Tj ET
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 496.8 Tm (Beginning cash: $2.27   Deposits: $0.00   Ending cash: $2.27) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 484.1 Tm (No brokerage transactions. Cash $2.27 -> $2.27.) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 471.9 Tm (USER RECORD: beginning cash was $500.00 \(user-supplied; statements on file show $2.27--difference unresolved\).) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 459.7 Tm (Transaction details: none - cash unchanged.) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 447.5 Tm () Tj ET
-0.99 0.90 0.90 rg 38.0 436.8 532 16.5 re f
-0 0 0 rg
-BT /F2 10.5 Tf 0.65 0 0 rg 1 0 0 1 42 439.3 Tm (B - PAPER-TRADE LEDGER \(simulated, 0 closes, $0.00\)) Tj ET
+BT /F2 10.5 Tf 0 0 0 rg 1 0 0 1 42 439.3 Tm (B - PAPER-TRADE LEDGER \(simulated, 0 closes, $0.00\)) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 425.6 Tm (No tracked paper trades this month - page kept for period alignment.) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 413.4 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 402.7 532 19.0 re f
-0 0 0 rg
 BT /F2 13 Tf 0 0 0 rg 1 0 0 1 42 405.2 Tm (August 1-31, 2026 - side-by-side) Tj ET
 BT /F1 4 Tf 0 0 0 rg 1 0 0 1 42 389.0 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 379.3 532 16.5 re f
-0 0 0 rg
 BT /F2 10.5 Tf 0 0 0 rg 1 0 0 1 42 381.8 Tm (A - REAL BROKERAGE ACTIVITY \(Schwab ****-5434\)) Tj ET
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 368.1 Tm (Beginning cash: $2.27   Deposits: $0.00   Ending cash: $2.27) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 355.4 Tm (No brokerage transactions. Cash $2.27 -> $2.27.) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 343.2 Tm (Transaction details: none - cash unchanged.) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 331.0 Tm () Tj ET
-0.99 0.90 0.90 rg 38.0 320.3 532 16.5 re f
-0 0 0 rg
-BT /F2 10.5 Tf 0.65 0 0 rg 1 0 0 1 42 322.8 Tm (B - PAPER-TRADE LEDGER \(simulated, 97 closes, $878.03\)) Tj ET
+BT /F2 10.5 Tf 0 0 0 rg 1 0 0 1 42 322.8 Tm (B - PAPER-TRADE LEDGER \(simulated, 97 closes, $878.03\)) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 309.1 Tm (Win rate 63.9%  |  62W / 35L  |  Paper P&L $878.03 \(1 contract each, simulated\)) Tj ET
 BT /F1 8.5 Tf 0 0 0 rg 1 0 0 1 42 296.9 Tm (Same columns as Section A: Category=PaperSim\(simulated\) Qty=1 Charges=-- Amount=Realized=simulated P&L.) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 285.2 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
-0.93 0.93 0.95 rg 38.0 271.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 274.0 Tm (2026-08-03 PaperSim BuyOpen/Closed NVDA 08/10/26 205/210 C #7827) Tj ET
-0.93 0.93 0.95 rg 38.0 260.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 262.6 Tm (  NVDA 205/210 CALL DbtSprd exp 2026-08-10 E1.34 X1.98 +47.76% $64.00 PROFIT_TARGET Qty1 Chg-- Amt$64.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 251.6 Tm (2026-08-03 PaperSim BuyOpen/Closed IWM 08/21/26 300/303 C #7828) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 240.2 Tm (  IWM 300/303 CALL DbtSprd exp 2026-08-21 E1.10 X1.43 +30.00% $33.00 PROFIT_TARGET Qty1 Chg-- Amt$33.00) Tj ET
-0.93 0.93 0.95 rg 38.0 226.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 229.2 Tm (2026-08-03 PaperSim BuyOpen/Closed DIA 08/21/26 541/546 C #7829) Tj ET
-0.93 0.93 0.95 rg 38.0 215.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 217.8 Tm (  DIA 541/546 CALL DbtSprd exp 2026-08-21 E1.25 X2.52 +101.60% $127.00 PROFIT_TARGET Qty1 Chg-- Amt$127.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 206.8 Tm (2026-08-03 PaperSim BuyOpen/Closed QQQ 08/10/26 705/709 C #7830) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 195.4 Tm (  QQQ 705/709 CALL DbtSprd exp 2026-08-10 E1.20 X1.56 +30.00% $36.00 PROFIT_TARGET Qty1 Chg-- Amt$36.00) Tj ET
-0.93 0.93 0.95 rg 38.0 181.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 184.4 Tm (2026-08-03 PaperSim BuyOpen/Closed SPY 08/14/26 765/770 C #7831) Tj ET
-0.93 0.93 0.95 rg 38.0 170.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 173.0 Tm (  SPY 765/770 CALL DbtSprd exp 2026-08-14 E1.13 X1.54 +36.28% $41.00 PROFIT_TARGET Qty1 Chg-- Amt$41.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 162.0 Tm (2026-08-03 PaperSim BuyOpen/Closed GLD 08/14/26 375/378 C #7832) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 150.6 Tm (  GLD 375/378 CALL DbtSprd exp 2026-08-14 E1.16 X1.6 +37.93% $44.00 PROFIT_TARGET Qty1 Chg-- Amt$44.00) Tj ET
-0.93 0.93 0.95 rg 38.0 137.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 139.6 Tm (2026-08-04 PaperSim BuyOpen/Closed SPY 08/14/26 774/779 C #7833) Tj ET
-0.93 0.93 0.95 rg 38.0 125.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 128.2 Tm (  SPY 774/779 CALL DbtSprd exp 2026-08-14 E1.05 X1.37 +30.48% $32.00 PROFIT_TARGET Qty1 Chg-- Amt$32.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 117.2 Tm (2026-08-04 PaperSim BuyOpen/Closed AAPL 08/14/26 310/315 C #7834) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 105.8 Tm (  AAPL 310/315 CALL DbtSprd exp 2026-08-14 E1.52 X2 +31.58% $48.00 PROFIT_TARGET Qty1 Chg-- Amt$48.00) Tj ET
-0.93 0.93 0.95 rg 38.0 92.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 94.8 Tm (2026-08-04 PaperSim BuyOpen/Closed NFLX 08/21/26 75/79 C #7835) Tj ET
-0.93 0.93 0.95 rg 38.0 80.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 83.4 Tm (  NFLX 75/79 CALL DbtSprd exp 2026-08-21 E1.09 X1.59 +45.87% $50.00 PROFIT_TARGET Qty1 Chg-- Amt$50.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 72.4 Tm (2026-08-04 PaperSim BuyOpen/Closed PLTR 08/14/26 157.5/162.5 C #7836) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 1 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 7 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
 endobj
 8 0 obj
-<< /Length 10349 >>
+<< /Length 8548 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 736.8 Tm (\(continued\)) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 724.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 713.4 Tm (  PLTR 157.5/162.5 CALL DbtSprd exp 2026-08-14 E1.80 X2.35 +30.56% $55.01 PROFIT_TARGET Qty1 Chg-- Amt$55.01) Tj ET
-0.93 0.93 0.95 rg 38.0 699.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 702.4 Tm (2026-08-04 PaperSim BuyOpen/Closed GDX 08/14/26 80/83 C #7837) Tj ET
-0.93 0.93 0.95 rg 38.0 688.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 691.0 Tm (  GDX 80/83 CALL DbtSprd exp 2026-08-14 E1.26 X2.09 +65.87% $83.00 PROFIT_TARGET Qty1 Chg-- Amt$83.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 680.0 Tm (2026-08-04 PaperSim BuyOpen/Closed IWM 08/21/26 302/305 C #7838) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 668.6 Tm (  IWM 302/305 CALL DbtSprd exp 2026-08-21 E1.09 X1.44 +32.11% $35.00 PROFIT_TARGET Qty1 Chg-- Amt$35.00) Tj ET
-0.93 0.93 0.95 rg 38.0 655.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 657.6 Tm (2026-08-04 PaperSim BuyOpen/Closed SPY 08/14/26 775/779 C #7839) Tj ET
-0.93 0.93 0.95 rg 38.0 643.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 646.2 Tm (  SPY 775/779 CALL DbtSprd exp 2026-08-14 E1.06 X1.45 +36.79% $39.00 PROFIT_TARGET Qty1 Chg-- Amt$39.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 635.2 Tm (2026-08-04 PaperSim BuyOpen/Closed QQQ 08/12/26 735/745 C #7840) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 623.8 Tm (  QQQ 735/745 CALL DbtSprd exp 2026-08-12 E1.63 X2.32 +42.33% $69.00 PROFIT_TARGET Qty1 Chg-- Amt$69.00) Tj ET
-0.93 0.93 0.95 rg 38.0 610.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 612.8 Tm (2026-08-04 PaperSim BuyOpen/Closed DIA 08/21/26 549/555 C #7841) Tj ET
-0.93 0.93 0.95 rg 38.0 598.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 601.4 Tm (  DIA 549/555 CALL DbtSprd exp 2026-08-21 E1.50 X2.04 +36.00% $54.00 PROFIT_TARGET Qty1 Chg-- Amt$54.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 590.4 Tm (2026-08-05 PaperSim BuyOpen/Closed GLD 08/17/26 395/400 C #7842) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 579.0 Tm (  GLD 395/400 CALL DbtSprd exp 2026-08-17 E1.78 X3.6 +102.25% $182.00 PROFIT_TARGET Qty1 Chg-- Amt$182.00) Tj ET
-0.93 0.93 0.95 rg 38.0 565.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 568.0 Tm (2026-08-05 PaperSim BuyOpen/Closed NVDA 08/12/26 227.5/232.5 C #7843) Tj ET
-0.93 0.93 0.95 rg 38.0 554.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 556.6 Tm (  NVDA 227.5/232.5 CALL DbtSprd exp 2026-08-12 E1.37 X0.68 -50.36% -$68.99 STOP_LOSS Qty1 Chg-- Amt-$68.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 545.6 Tm (2026-08-05 PaperSim BuyOpen/Closed SPY 08/14/26 764/758 P #7844) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 534.2 Tm (  SPY 764/758 PUT DbtSprd exp 2026-08-14 E1.13 X1.48 +30.97% $35.00 PROFIT_TARGET Qty1 Chg-- Amt$35.00) Tj ET
-0.93 0.93 0.95 rg 38.0 520.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 523.2 Tm (2026-08-05 PaperSim BuyOpen/Closed AAPL 08/14/26 320/327.5 C #7845) Tj ET
-0.93 0.93 0.95 rg 38.0 509.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 511.8 Tm (  AAPL 320/327.5 CALL DbtSprd exp 2026-08-14 E1.40 X2.09 +49.29% $69.01 PROFIT_TARGET Qty1 Chg-- Amt$69.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 500.8 Tm (2026-08-05 PaperSim BuyOpen/Closed QQQ 08/12/26 710/705 P #7846) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 489.4 Tm (  QQQ 710/705 PUT DbtSprd exp 2026-08-12 E1.19 X2.1 +76.47% $91.00 PROFIT_TARGET Qty1 Chg-- Amt$91.00) Tj ET
-0.93 0.93 0.95 rg 38.0 475.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 478.4 Tm (2026-08-05 PaperSim BuyOpen/Closed SPY 08/14/26 761/755 P #7847) Tj ET
-0.93 0.93 0.95 rg 38.0 464.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 467.0 Tm (  SPY 761/755 PUT DbtSprd exp 2026-08-14 E1.07 X0.53 -50.47% -$54.00 STOP_LOSS Qty1 Chg-- Amt-$54.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 456.0 Tm (2026-08-05 PaperSim BuyOpen/Closed PLTR 08/21/26 155/150 P #7848) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 444.6 Tm (  PLTR 155/150 PUT DbtSprd exp 2026-08-21 E1.90 X2.5 +31.58% $60.00 PROFIT_TARGET Qty1 Chg-- Amt$60.00) Tj ET
-0.93 0.93 0.95 rg 38.0 431.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 433.6 Tm (2026-08-05 PaperSim BuyOpen/Closed UBER 08/21/26 68/65 P #7849) Tj ET
-0.93 0.93 0.95 rg 38.0 419.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 422.2 Tm (  UBER 68/65 PUT DbtSprd exp 2026-08-21 E1.44 X0.72 -50.00% -$72.00 STOP_LOSS Qty1 Chg-- Amt-$72.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 411.2 Tm (2026-08-05 PaperSim BuyOpen/Closed TLT 08/21/26 85/83.5 P #7850) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 399.8 Tm (  TLT 85/83.5 PUT DbtSprd exp 2026-08-21 E1.21 X1.63 +34.71% $42.00 PROFIT_TARGET Qty1 Chg-- Amt$42.00) Tj ET
-0.93 0.93 0.95 rg 38.0 386.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 388.8 Tm (2026-08-06 PaperSim BuyOpen/Closed UBER 08/14/26 68/71 C #7851) Tj ET
-0.93 0.93 0.95 rg 38.0 374.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 377.4 Tm (  UBER 68/71 CALL DbtSprd exp 2026-08-14 E1.47 X2.4 +63.27% $93.01 PROFIT_TARGET Qty1 Chg-- Amt$93.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 366.4 Tm (2026-08-06 PaperSim BuyOpen/Closed QQQ 08/14/26 727/731 C #7852) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 355.0 Tm (  QQQ 727/731 CALL DbtSprd exp 2026-08-14 E1.27 X1.68 +32.28% $41.00 PROFIT_TARGET Qty1 Chg-- Amt$41.00) Tj ET
-0.93 0.93 0.95 rg 38.0 341.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 344.0 Tm (2026-08-06 PaperSim BuyOpen/Closed SPY 08/14/26 780/785 C #7853) Tj ET
-0.93 0.93 0.95 rg 38.0 330.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 332.6 Tm (  SPY 780/785 CALL DbtSprd exp 2026-08-14 E1.21 X0.59 -51.24% -$62.00 STOP_LOSS Qty1 Chg-- Amt-$62.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 321.6 Tm (2026-08-06 PaperSim BuyOpen/Closed IWM 08/14/26 305/312 C #7854) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 310.2 Tm (  IWM 305/312 CALL DbtSprd exp 2026-08-14 E1.03 X0.51 -50.49% -$52.00 STOP_LOSS Qty1 Chg-- Amt-$52.00) Tj ET
-0.93 0.93 0.95 rg 38.0 296.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 299.2 Tm (2026-08-07 PaperSim BuyOpen/Closed UNH 08/14/26 410/415 C #7855) Tj ET
-0.93 0.93 0.95 rg 38.0 285.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 287.8 Tm (  UNH 410/415 CALL DbtSprd exp 2026-08-14 E1.86 X2.46 +32.26% $60.00 PROFIT_TARGET Qty1 Chg-- Amt$60.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 276.8 Tm (2026-08-07 PaperSim BuyOpen/Closed QQQ 08/14/26 706/701 P #7856) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 265.4 Tm (  QQQ 706/701 PUT DbtSprd exp 2026-08-14 E1.13 X0.45 -60.18% -$68.00 STOP_LOSS Qty1 Chg-- Amt-$68.00) Tj ET
-0.93 0.93 0.95 rg 38.0 251.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 254.4 Tm (2026-08-07 PaperSim BuyOpen/Closed NFLX 08/14/26 73/76 C #7857) Tj ET
-0.93 0.93 0.95 rg 38.0 240.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 243.0 Tm (  NFLX 73/76 CALL DbtSprd exp 2026-08-14 E1.34 X1.93 +44.03% $59.00 PROFIT_TARGET Qty1 Chg-- Amt$59.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 232.0 Tm (2026-08-07 PaperSim BuyOpen/Closed UNH 08/14/26 420/427.5 C #7858) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 220.6 Tm (  UNH 420/427.5 CALL DbtSprd exp 2026-08-14 E1.25 X0.57 -54.40% -$68.00 STOP_LOSS Qty1 Chg-- Amt-$68.00) Tj ET
-0.93 0.93 0.95 rg 38.0 207.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 209.6 Tm (2026-08-07 PaperSim BuyOpen/Closed AAPL 08/14/26 317.5/322.5 C #7859) Tj ET
-0.93 0.93 0.95 rg 38.0 195.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 198.2 Tm (  AAPL 317.5/322.5 CALL DbtSprd exp 2026-08-14 E1.42 X0.36 -74.65% -$106.00 STOP_LOSS Qty1 Chg-- Amt-$106.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 187.2 Tm (2026-08-07 PaperSim BuyOpen/Closed NVDA 08/17/26 227.5/232.5 C #7860) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 175.8 Tm (  NVDA 227.5/232.5 CALL DbtSprd exp 2026-08-17 E1.65 X0.82 -50.30% -$82.99 STOP_LOSS Qty1 Chg-- Amt-$82.99) Tj ET
-0.93 0.93 0.95 rg 38.0 162.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 164.8 Tm (2026-08-07 PaperSim BuyOpen/Closed CRM 08/14/26 200/205 C #7861) Tj ET
-0.93 0.93 0.95 rg 38.0 150.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 153.4 Tm (  CRM 200/205 CALL DbtSprd exp 2026-08-14 E1.32 X1.94 +46.97% $62.00 PROFIT_TARGET Qty1 Chg-- Amt$62.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 142.4 Tm (2026-08-07 PaperSim BuyOpen/Closed ABNB 08/21/26 180/185 C #7862) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 131.0 Tm (  ABNB 180/185 CALL DbtSprd exp 2026-08-21 E1.85 X2.88 +55.68% $103.01 PROFIT_TARGET Qty1 Chg-- Amt$103.01) Tj ET
-0.93 0.93 0.95 rg 38.0 117.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 120.0 Tm (2026-08-07 PaperSim BuyOpen/Closed AMZN 08/14/26 285/290 C #7863) Tj ET
-0.93 0.93 0.95 rg 38.0 106.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 108.6 Tm (  AMZN 285/290 CALL DbtSprd exp 2026-08-14 E1.07 X0.53 -50.47% -$54.00 STOP_LOSS Qty1 Chg-- Amt-$54.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 97.6 Tm (2026-08-07 PaperSim BuyOpen/Closed QCOM 08/14/26 167.5/172.5 C #7864) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 86.2 Tm (  QCOM 167.5/172.5 CALL DbtSprd exp 2026-08-14 E1.82 X0.9 -50.55% -$92.00 STOP_LOSS Qty1 Chg-- Amt-$92.00) Tj ET
-0.93 0.93 0.95 rg 38.0 72.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 75.2 Tm (2026-08-07 PaperSim BuyOpen/Closed IWM 08/21/26 306/311 C #7865) Tj ET
-0.93 0.93 0.95 rg 38.0 61.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 63.8 Tm (  IWM 306/311 CALL DbtSprd exp 2026-08-21 E1.15 X1.52 +32.17% $37.00 PROFIT_TARGET Qty1 Chg-- Amt$37.00) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 2 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 9 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
 endobj
 10 0 obj
-<< /Length 10286 >>
+<< /Length 8485 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 736.8 Tm (\(continued\)) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 724.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
-0.93 0.93 0.95 rg 38.0 710.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 713.4 Tm (2026-08-10 PaperSim BuyOpen/Closed NVDA 08/21/26 215/210 P #7866) Tj ET
-0.93 0.93 0.95 rg 38.0 699.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 702.0 Tm (  NVDA 215/210 PUT DbtSprd exp 2026-08-21 E1.27 X1.68 +32.28% $41.00 PROFIT_TARGET Qty1 Chg-- Amt$41.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 691.0 Tm (2026-08-10 PaperSim BuyOpen/Closed TSLA 08/17/26 340/345 C #7867) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 679.6 Tm (  TSLA 340/345 CALL DbtSprd exp 2026-08-17 E1.30 X1.97 +51.54% $67.00 PROFIT_TARGET Qty1 Chg-- Amt$67.00) Tj ET
-0.93 0.93 0.95 rg 38.0 666.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 668.6 Tm (2026-08-10 PaperSim BuyOpen/Closed NOW 08/21/26 130/134 C #7868) Tj ET
-0.93 0.93 0.95 rg 38.0 654.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 657.2 Tm (  NOW 130/134 CALL DbtSprd exp 2026-08-21 E1.40 X2.08 +48.57% $68.00 PROFIT_TARGET Qty1 Chg-- Amt$68.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 646.2 Tm (2026-08-10 PaperSim BuyOpen/Closed IWM 08/28/26 295/290 P #7870) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 634.8 Tm (  IWM 295/290 PUT DbtSprd exp 2026-08-28 E1.08 X0.54 -50.00% -$54.00 STOP_LOSS Qty1 Chg-- Amt-$54.00) Tj ET
-0.93 0.93 0.95 rg 38.0 621.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 623.8 Tm (2026-08-11 PaperSim BuyOpen/Closed NFLX 08/21/26 75/77 C #7871) Tj ET
-0.93 0.93 0.95 rg 38.0 609.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 612.4 Tm (  NFLX 75/77 CALL DbtSprd exp 2026-08-21 E1.19 X0.59 -50.42% -$60.00 STOP_LOSS Qty1 Chg-- Amt-$60.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 601.4 Tm (2026-08-11 PaperSim BuyOpen/Closed NVDA 08/21/26 215/210 P #7872) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 590.0 Tm (  NVDA 215/210 PUT DbtSprd exp 2026-08-21 E1.53 X0.76 -50.33% -$77.00 STOP_LOSS Qty1 Chg-- Amt-$77.00) Tj ET
-0.93 0.93 0.95 rg 38.0 576.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 579.0 Tm (2026-08-11 PaperSim BuyOpen/Closed NOW 08/21/26 130/133 C #7873) Tj ET
-0.93 0.93 0.95 rg 38.0 565.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 567.6 Tm (  NOW 130/133 CALL DbtSprd exp 2026-08-21 E1.26 X0.62 -50.79% -$64.00 STOP_LOSS Qty1 Chg-- Amt-$64.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 556.6 Tm (2026-08-11 PaperSim BuyOpen/Closed UBER 08/21/26 80/84 C #7874) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 545.2 Tm (  UBER 80/84 CALL DbtSprd exp 2026-08-21 E1.04 X0.51 -50.96% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
-0.93 0.93 0.95 rg 38.0 531.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 534.2 Tm (2026-08-11 PaperSim BuyOpen/Closed AMZN 08/21/26 270/265 P #7875) Tj ET
-0.93 0.93 0.95 rg 38.0 520.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 522.8 Tm (  AMZN 270/265 PUT DbtSprd exp 2026-08-21 E1.82 X2.65 +45.60% $82.99 PROFIT_TARGET Qty1 Chg-- Amt$82.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 511.8 Tm (2026-08-11 PaperSim BuyOpen/Closed SPY 08/21/26 762/754 P #7876) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 500.4 Tm (  SPY 762/754 PUT DbtSprd exp 2026-08-21 E1.08 X0.54 -50.00% -$54.00 STOP_LOSS Qty1 Chg-- Amt-$54.00) Tj ET
-0.93 0.93 0.95 rg 38.0 486.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 489.4 Tm (2026-08-11 PaperSim BuyOpen/Closed PLTR 08/21/26 170/165 P #7877) Tj ET
-0.93 0.93 0.95 rg 38.0 475.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 478.0 Tm (  PLTR 170/165 PUT DbtSprd exp 2026-08-21 E1.74 X2.3 +32.18% $55.99 PROFIT_TARGET Qty1 Chg-- Amt$55.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 467.0 Tm (2026-08-12 PaperSim BuyOpen/Closed NVDA 08/24/26 227.5/232.5 C #7878) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 455.6 Tm (  NVDA 227.5/232.5 CALL DbtSprd exp 2026-08-24 E1.62 X2.12 +30.86% $49.99 PROFIT_TARGET Qty1 Chg-- Amt$49.99) Tj ET
-0.93 0.93 0.95 rg 38.0 442.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 444.6 Tm (2026-08-12 PaperSim BuyOpen/Closed PLTR 08/21/26 167.5/165 P #7879) Tj ET
-0.93 0.93 0.95 rg 38.0 430.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 433.2 Tm (  PLTR 167.5/165 PUT DbtSprd exp 2026-08-21 E1.10 X0.55 -50.00% -$55.00 STOP_LOSS Qty1 Chg-- Amt-$55.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 422.2 Tm (2026-08-12 PaperSim BuyOpen/Closed GLD 08/21/26 410/413 C #7880) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 410.8 Tm (  GLD 410/413 CALL DbtSprd exp 2026-08-21 E1.20 X0.6 -50.00% -$60.00 STOP_LOSS Qty1 Chg-- Amt-$60.00) Tj ET
-0.93 0.93 0.95 rg 38.0 397.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 399.8 Tm (2026-08-12 PaperSim BuyOpen/Closed TSLA 08/21/26 320/315 P #7881) Tj ET
-0.93 0.93 0.95 rg 38.0 385.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 388.4 Tm (  TSLA 320/315 PUT DbtSprd exp 2026-08-21 E1.60 X0.8 -50.00% -$80.00 STOP_LOSS Qty1 Chg-- Amt-$80.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 377.4 Tm (2026-08-12 PaperSim BuyOpen/Closed HOOD 08/21/26 95/93 P #7882) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 366.0 Tm (  HOOD 95/93 PUT DbtSprd exp 2026-08-21 E1.39 X0.68 -51.08% -$71.00 STOP_LOSS Qty1 Chg-- Amt-$71.00) Tj ET
-0.93 0.93 0.95 rg 38.0 352.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 355.0 Tm (2026-08-12 PaperSim BuyOpen/Closed AMZN 08/21/26 265/260 P #7883) Tj ET
-0.93 0.93 0.95 rg 38.0 341.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 343.6 Tm (  AMZN 265/260 PUT DbtSprd exp 2026-08-21 E1.56 X2.18 +39.74% $61.99 PROFIT_TARGET Qty1 Chg-- Amt$61.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 332.6 Tm (2026-08-12 PaperSim BuyOpen/Closed AAPL 08/21/26 295/285 P #7884) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 321.2 Tm (  AAPL 295/285 PUT DbtSprd exp 2026-08-21 E1.53 X0.76 -50.33% -$77.00 STOP_LOSS Qty1 Chg-- Amt-$77.00) Tj ET
-0.93 0.93 0.95 rg 38.0 307.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 310.2 Tm (2026-08-13 PaperSim BuyOpen/Closed SPY 08/21/26 789/797 C #7889) Tj ET
-0.93 0.93 0.95 rg 38.0 296.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 298.8 Tm (  SPY 789/797 CALL DbtSprd exp 2026-08-21 E1.02 X0.51 -50.00% -$51.00 STOP_LOSS Qty1 Chg-- Amt-$51.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 287.8 Tm (2026-08-14 PaperSim BuyOpen/Closed PLTR 08/21/26 175/170 P #7895) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 276.4 Tm (  PLTR 175/170 PUT DbtSprd exp 2026-08-21 E1.70 X2.04 +20.00% $34.00 PROFIT_TARGET Qty1 Chg-- Amt$34.00) Tj ET
-0.93 0.93 0.95 rg 38.0 262.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 265.4 Tm (2026-08-14 PaperSim BuyOpen/Closed XLE 08/21/26 61/63.5 C #7896) Tj ET
-0.93 0.93 0.95 rg 38.0 251.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 254.0 Tm (  XLE 61/63.5 CALL DbtSprd exp 2026-08-21 E1.17 X1.44 +23.08% $27.00 PROFIT_TARGET Qty1 Chg-- Amt$27.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 243.0 Tm (2026-08-14 PaperSim BuyOpen/Closed COIN 08/21/26 145/141 P #7897) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 231.6 Tm (  COIN 145/141 PUT DbtSprd exp 2026-08-21 E1.38 X1.68 +21.74% $30.00 PROFIT_TARGET Qty1 Chg-- Amt$30.00) Tj ET
-0.93 0.93 0.95 rg 38.0 218.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 220.6 Tm (2026-08-14 PaperSim BuyOpen/Closed NVDA 08/21/26 222.5/217.5 P #7898) Tj ET
-0.93 0.93 0.95 rg 38.0 206.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 209.2 Tm (  NVDA 222.5/217.5 PUT DbtSprd exp 2026-08-21 E1.51 X0.75 -50.33% -$76.00 STOP_LOSS Qty1 Chg-- Amt-$76.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 198.2 Tm (2026-08-14 PaperSim BuyOpen/Closed MSFT 08/21/26 505/510 C #7899) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 186.8 Tm (  MSFT 505/510 CALL DbtSprd exp 2026-08-21 E1.83 X0.85 -53.55% -$98.00 STOP_LOSS Qty1 Chg-- Amt-$98.00) Tj ET
-0.93 0.93 0.95 rg 38.0 173.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 175.8 Tm (2026-08-14 PaperSim BuyOpen/Closed AMZN 08/21/26 260/255 P #7900) Tj ET
-0.93 0.93 0.95 rg 38.0 161.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 164.4 Tm (  AMZN 260/255 PUT DbtSprd exp 2026-08-21 E1.28 X1.64 +28.12% $35.99 PROFIT_TARGET Qty1 Chg-- Amt$35.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 153.4 Tm (2026-08-14 PaperSim BuyOpen/Closed TSLA 08/21/26 332.5/327.5 P #7902) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 142.0 Tm (  TSLA 332.5/327.5 PUT DbtSprd exp 2026-08-21 E1.43 X1.8 +25.87% $36.99 PROFIT_TARGET Qty1 Chg-- Amt$36.99) Tj ET
-0.93 0.93 0.95 rg 38.0 128.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 131.0 Tm (2026-08-14 PaperSim BuyOpen/Closed MSTR 08/21/26 91/88 P #7903) Tj ET
-0.93 0.93 0.95 rg 38.0 117.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 119.6 Tm (  MSTR 91/88 PUT DbtSprd exp 2026-08-21 E1.27 X0.6 -52.76% -$67.01 STOP_LOSS Qty1 Chg-- Amt-$67.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 108.6 Tm (2026-08-14 PaperSim BuyOpen/Closed HOOD 08/21/26 95/91 P #7905) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 97.2 Tm (  HOOD 95/91 PUT DbtSprd exp 2026-08-21 E1.27 X1.55 +22.05% $28.00 PROFIT_TARGET Qty1 Chg-- Amt$28.00) Tj ET
-0.93 0.93 0.95 rg 38.0 83.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 86.2 Tm (2026-08-17 PaperSim BuyOpen/Closed AMZN 08/28/26 252.5/245 P #7907) Tj ET
-0.93 0.93 0.95 rg 38.0 72.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 74.8 Tm (  AMZN 252.5/245 PUT DbtSprd exp 2026-08-28 E1.33 X1.63 +22.56% $30.00 PROFIT_TARGET Qty1 Chg-- Amt$30.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 63.8 Tm (2026-08-18 PaperSim BuyOpen/Closed NFLX 08/28/26 77/80 C #7910) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 3 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 11 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 12 0 R >>
 endobj
 12 0 obj
-<< /Length 10198 >>
+<< /Length 8448 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 736.8 Tm (\(continued\)) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 724.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 713.4 Tm (  NFLX 77/80 CALL DbtSprd exp 2026-08-28 E1.38 X1.67 +21.01% $28.99 PROFIT_TARGET Qty1 Chg-- Amt$28.99) Tj ET
-0.93 0.93 0.95 rg 38.0 699.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 702.4 Tm (2026-08-18 PaperSim BuyOpen/Closed AAPL 08/28/26 315/320 C #7911) Tj ET
-0.93 0.93 0.95 rg 38.0 688.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 691.0 Tm (  AAPL 315/320 CALL DbtSprd exp 2026-08-28 E1.37 X1.72 +25.55% $35.00 PROFIT_TARGET Qty1 Chg-- Amt$35.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 680.0 Tm (2026-08-18 PaperSim BuyOpen/Closed AMZN 08/28/26 265/270 C #7913) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 668.6 Tm (  AMZN 265/270 CALL DbtSprd exp 2026-08-28 E1.66 X2.16 +30.12% $50.00 PROFIT_TARGET Qty1 Chg-- Amt$50.00) Tj ET
-0.93 0.93 0.95 rg 38.0 655.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 657.6 Tm (2026-08-18 PaperSim BuyOpen/Closed NKE 09/11/26 39/41 C #7914) Tj ET
-0.93 0.93 0.95 rg 38.0 643.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 646.2 Tm (  NKE 39/41 CALL DbtSprd exp 2026-09-11 E1.06 X1.32 +24.53% $26.00 PROFIT_TARGET Qty1 Chg-- Amt$26.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 635.2 Tm (2026-08-18 PaperSim BuyOpen/Closed IWM 08/28/26 297.5/291 P #7915) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 623.8 Tm (  IWM 297.5/291 PUT DbtSprd exp 2026-08-28 E1.05 X1.43 +36.19% $38.00 PROFIT_TARGET Qty1 Chg-- Amt$38.00) Tj ET
-0.93 0.93 0.95 rg 38.0 610.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 612.8 Tm (2026-08-19 PaperSim BuyOpen/Closed GOOGL 08/28/26 350/355 C #7918) Tj ET
-0.93 0.93 0.95 rg 38.0 598.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 601.4 Tm (  GOOGL 350/355 CALL DbtSprd exp 2026-08-28 E1.79 X0.88 -50.84% -$91.00 STOP_LOSS Qty1 Chg-- Amt-$91.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 590.4 Tm (2026-08-20 PaperSim BuyOpen/Closed QCOM 08/28/26 167.5/172.5 C #7919) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 579.0 Tm (  QCOM 167.5/172.5 CALL DbtSprd exp 2026-08-28 E1.95 X0.95 -51.28% -$100.00 STOP_LOSS Qty1 Chg-- Amt-$100.00) Tj ET
-0.93 0.93 0.95 rg 38.0 565.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 568.0 Tm (2026-08-21 PaperSim BuyOpen/Closed ORCL 08/28/26 152.5/157.5 C #7923) Tj ET
-0.93 0.93 0.95 rg 38.0 554.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 556.6 Tm (  ORCL 152.5/157.5 CALL DbtSprd exp 2026-08-28 E1.46 X0.5 -65.75% -$95.99 STOP_LOSS Qty1 Chg-- Amt-$95.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 545.6 Tm (2026-08-21 PaperSim BuyOpen/Closed GOOGL 08/28/26 352.5/357.5 C #7925) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 534.2 Tm (  GOOGL 352.5/357.5 CALL DbtSprd exp 2026-08-28 E1.16 X1.56 +34.48% $40.00 PROFIT_TARGET Qty1 Chg-- Amt$40.00) Tj ET
-0.93 0.93 0.95 rg 38.0 520.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 523.2 Tm (2026-08-24 PaperSim BuyOpen/Closed GDX 09/04/26 100/97 P #7927) Tj ET
-0.93 0.93 0.95 rg 38.0 509.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 511.8 Tm (  GDX 100/97 PUT DbtSprd exp 2026-09-04 E1.46 X0.73 -50.00% -$73.00 STOP_LOSS Qty1 Chg-- Amt-$73.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 500.8 Tm (2026-08-24 PaperSim BuyOpen/Closed AMZN 09/02/26 270/275 C #7929) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 489.4 Tm (  AMZN 270/275 CALL DbtSprd exp 2026-09-02 E1.24 X1.62 +30.65% $38.01 PROFIT_TARGET Qty1 Chg-- Amt$38.01) Tj ET
-0.93 0.93 0.95 rg 38.0 475.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 478.4 Tm (2026-08-26 PaperSim BuyOpen/Closed PLTR 09/04/26 177.5/182.5 C #7932) Tj ET
-0.93 0.93 0.95 rg 38.0 464.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 467.0 Tm (  PLTR 177.5/182.5 CALL DbtSprd exp 2026-09-04 E1.75 X2.3 +31.43% $55.00 PROFIT_TARGET Qty1 Chg-- Amt$55.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 456.0 Tm (2026-08-26 PaperSim BuyOpen/Closed GDX 09/04/26 100/96 P #7933) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 444.6 Tm (  GDX 100/96 PUT DbtSprd exp 2026-09-04 E1.22 X1.61 +31.97% $39.00 PROFIT_TARGET Qty1 Chg-- Amt$39.00) Tj ET
-0.93 0.93 0.95 rg 38.0 431.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 433.6 Tm (2026-08-27 PaperSim BuyOpen/Closed PLTR 09/04/26 187.5/192.5 C #7934) Tj ET
-0.93 0.93 0.95 rg 38.0 419.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 422.2 Tm (  PLTR 187.5/192.5 CALL DbtSprd exp 2026-09-04 E1.88 X2.54 +35.11% $66.01 PROFIT_TARGET Qty1 Chg-- Amt$66.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 411.2 Tm (2026-08-27 PaperSim BuyOpen/Closed NOW 09/04/26 140/143 C #7935) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 399.8 Tm (  NOW 140/143 CALL DbtSprd exp 2026-09-04 E1.25 X2.44 +95.20% $119.00 PROFIT_TARGET Qty1 Chg-- Amt$119.00) Tj ET
-0.93 0.93 0.95 rg 38.0 386.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 388.8 Tm (2026-08-27 PaperSim BuyOpen/Closed SPCX 09/04/26 144/148 C #7936) Tj ET
-0.93 0.93 0.95 rg 38.0 374.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 377.4 Tm (  SPCX 144/148 CALL DbtSprd exp 2026-09-04 E1.26 X1.64 +30.16% $38.00 PROFIT_TARGET Qty1 Chg-- Amt$38.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 366.4 Tm (2026-08-28 PaperSim BuyOpen/Closed PYPL 09/04/26 54/57 C #7937) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 355.0 Tm (  PYPL 54/57 CALL DbtSprd exp 2026-09-04 E1.22 X0.42 -65.57% -$80.00 STOP_LOSS Qty1 Chg-- Amt-$80.00) Tj ET
-0.93 0.93 0.95 rg 38.0 341.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 344.0 Tm (2026-08-28 PaperSim BuyOpen/Closed NOW 09/04/26 145/148 C #7938) Tj ET
-0.93 0.93 0.95 rg 38.0 330.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 332.6 Tm (  NOW 145/148 CALL DbtSprd exp 2026-09-04 E1.18 X1.54 +30.51% $36.00 PROFIT_TARGET Qty1 Chg-- Amt$36.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 321.6 Tm (2026-08-28 PaperSim BuyOpen/Closed NVDA 09/11/26 222.5/220 P #7939) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 310.2 Tm (  NVDA 222.5/220 PUT DbtSprd exp 2026-09-11 E1.10 X1.45 +31.82% $35.00 PROFIT_TARGET Qty1 Chg-- Amt$35.00) Tj ET
-0.93 0.93 0.95 rg 38.0 296.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 299.2 Tm (2026-08-28 PaperSim BuyOpen/Closed COIN 09/04/26 180/175 P #7940) Tj ET
-0.93 0.93 0.95 rg 38.0 285.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 287.8 Tm (  COIN 180/175 PUT DbtSprd exp 2026-09-04 E2.04 X2.85 +39.71% $81.01 PROFIT_TARGET Qty1 Chg-- Amt$81.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 276.8 Tm (2026-08-28 PaperSim BuyOpen/Closed HOOD 09/04/26 105/101 P #7941) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 265.4 Tm (  HOOD 105/101 PUT DbtSprd exp 2026-09-04 E1.34 X1.79 +33.58% $45.00 PROFIT_TARGET Qty1 Chg-- Amt$45.00) Tj ET
-0.93 0.93 0.95 rg 38.0 251.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 254.4 Tm (2026-08-28 PaperSim BuyOpen/Closed CRM 09/04/26 265/270 C #7942) Tj ET
-0.93 0.93 0.95 rg 38.0 240.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 243.0 Tm (  CRM 265/270 CALL DbtSprd exp 2026-09-04 E1.57 X2.06 +31.21% $49.00 PROFIT_TARGET Qty1 Chg-- Amt$49.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 232.0 Tm (2026-08-28 PaperSim BuyOpen/Closed IWM 09/11/26 294/287.5 P #7943) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 220.6 Tm (  IWM 294/287.5 PUT DbtSprd exp 2026-09-11 E1.05 X1.43 +36.19% $38.00 PROFIT_TARGET Qty1 Chg-- Amt$38.00) Tj ET
-0.93 0.93 0.95 rg 38.0 207.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 209.6 Tm (2026-08-28 PaperSim BuyOpen/Closed TLT 09/04/26 82.5/85 C #7944) Tj ET
-0.93 0.93 0.95 rg 38.0 195.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 198.2 Tm (  TLT 82.5/85 CALL DbtSprd exp 2026-09-04 E1.04 X0.52 -50.00% -$52.00 STOP_LOSS Qty1 Chg-- Amt-$52.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 187.2 Tm (2026-08-28 PaperSim BuyOpen/Closed AAPL 09/04/26 327.5/335 C #7945) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 175.8 Tm (  AAPL 327.5/335 CALL DbtSprd exp 2026-09-04 E1.14 X1.52 +33.33% $38.00 PROFIT_TARGET Qty1 Chg-- Amt$38.00) Tj ET
-0.93 0.93 0.95 rg 38.0 162.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 164.8 Tm (2026-08-28 PaperSim BuyOpen/Closed SPY 09/09/26 784/790 C #7946) Tj ET
-0.93 0.93 0.95 rg 38.0 150.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 153.4 Tm (  SPY 784/790 CALL DbtSprd exp 2026-09-09 E1.15 X0.57 -50.43% -$57.99 STOP_LOSS Qty1 Chg-- Amt-$57.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 142.4 Tm (2026-08-31 PaperSim BuyOpen/Closed NVDA 09/09/26 225/230 C #7947) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 131.0 Tm (  NVDA 225/230 CALL DbtSprd exp 2026-09-09 E1.18 X0.59 -50.00% -$59.00 STOP_LOSS Qty1 Chg-- Amt-$59.00) Tj ET
-0.93 0.93 0.95 rg 38.0 117.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 120.0 Tm (2026-08-31 PaperSim BuyOpen/Closed IWM 09/25/26 286/280 P #7948) Tj ET
-0.93 0.93 0.95 rg 38.0 106.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 108.6 Tm (  IWM 286/280 PUT DbtSprd exp 2026-09-25 E1.18 X1.54 +30.51% $36.00 PROFIT_TARGET Qty1 Chg-- Amt$36.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 97.6 Tm (2026-08-31 PaperSim BuyOpen/Closed NOW 09/11/26 150/152.5 C #7949) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 86.2 Tm (  NOW 150/152.5 CALL DbtSprd exp 2026-09-11 E1.20 X0.6 -50.00% -$60.00 STOP_LOSS Qty1 Chg-- Amt-$60.00) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 75.2 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 64.5 532 19.0 re f
-0 0 0 rg
 BT /F2 13 Tf 0 0 0 rg 1 0 0 1 42 67.0 Tm (September 1-30, 2026 - side-by-side) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 4 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 13 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 14 0 R >>
 endobj
 14 0 obj
-<< /Length 9661 >>
+<< /Length 8016 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-0.92 0.93 0.96 rg 38.0 745.5 532 16.5 re f
-0 0 0 rg
 BT /F2 10.5 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (A - REAL BROKERAGE ACTIVITY \(Schwab ****-5434\)) Tj ET
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 734.3 Tm (Beginning cash: $2.27   Deposits: $1,060.00   Ending cash: $1,060.76) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 721.6 Tm (Cash $2.27 -> $1,060.76 \(+$1,058.49\). Pending \($1,044.55\) settling 10/01 excluded from ending value.) Tj ET
 BT /F2 9.5 Tf 0 0 0 rg 1 0 0 1 42 709.4 Tm (Transaction details \(broker fills only\) - same columns as your statement:) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 696.7 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
-0.93 0.93 0.95 rg 38.0 683.0 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 685.5 Tm (09/02 Purchase Buy ASTS 09/04/2026 87.00 C) Tj ET
-0.93 0.93 0.95 rg 38.0 671.6 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 674.1 Tm (  CALL AST SPACEMOBILE INC$87 EXP 09/04/26 \(Comm $0.50; Fee $0.01\) Qty1.0000 Px0.0100 Chg0.51 Amt\(1.51\) Real\(1.5) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 663.1 Tm (09/08 Other Activity Expired Short ASTS 09/04/2026 87.00 C) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 651.7 Tm (  CALL AST SPACEMOBILE INC$87 EXP 09/04/26 Qty\(1.0000\) Px-- Chg-- Amt0.00 Real--) Tj ET
-0.93 0.93 0.95 rg 38.0 638.2 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 640.7 Tm (09/30 Deposit Funds Received --) Tj ET
-0.93 0.93 0.95 rg 38.0 626.8 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 629.3 Tm (  WIRED FUNDS RECEIVED Qty-- Px-- Chg-- Amt+1,060.00 Real--) Tj ET
 BT /F2 9.5 Tf 0 0 0 rg 1 0 0 1 42 618.3 Tm (Pending / open activity \(not in ending value\):) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 605.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 594.4 Tm (Pending 09/30 Purchase SPCX 01/21/2028 400.00 C Qty2.0000 Mkt4.5400) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 583.0 Tm (  CALL SPACE EX TECH SPACE Settle10/01 Amt\(909.02\)) Tj ET
-0.93 0.93 0.95 rg 38.0 569.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 572.0 Tm (Pending 09/30 Purchase SPCX 11/20/2026 200.00 C Qty1.0000 Mkt1.3700) Tj ET
-0.93 0.93 0.95 rg 38.0 558.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 560.6 Tm (  CALL SPACE EX TECH SPACE Settle10/01 Amt\(137.51\)) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 549.6 Tm (Pending 09/30 Purchase SPY 10/01/2026 754.00 P Qty1.0000 Mkt0.1100) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 538.2 Tm (  PUT STATE STREET SPDR S&P Settle10/01 Amt\(11.51\)) Tj ET
-0.93 0.93 0.95 rg 38.0 524.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 527.2 Tm (Pending 09/30 Sale SPY 10/01/2026 754.00 P Qty1.0000 Mkt0.1400) Tj ET
-0.93 0.93 0.95 rg 38.0 513.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 515.8 Tm (  PUT STATE STREET SPDR S&P Settle10/01 Amt+13.49) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 504.8 Tm () Tj ET
-0.99 0.90 0.90 rg 38.0 494.1 532 16.5 re f
-0 0 0 rg
-BT /F2 10.5 Tf 0.65 0 0 rg 1 0 0 1 42 496.6 Tm (B - PAPER-TRADE LEDGER \(simulated, 71 closes, $1,702.91\)) Tj ET
+BT /F2 10.5 Tf 0 0 0 rg 1 0 0 1 42 496.6 Tm (B - PAPER-TRADE LEDGER \(simulated, 71 closes, $1,702.91\)) Tj ET
 BT /F1 9 Tf 0 0 0 rg 1 0 0 1 42 482.9 Tm (Win rate 69.0%  |  49W / 22L  |  Paper P&L $1,702.91 \(1 contract each, simulated\)) Tj ET
 BT /F1 8.5 Tf 0 0 0 rg 1 0 0 1 42 470.7 Tm (Same columns as Section A: Category=PaperSim\(simulated\) Qty=1 Charges=-- Amount=Realized=simulated P&L.) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 459.0 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 447.8 Tm (2026-09-01 PaperSim BuyOpen/Closed AAPL 09/09/26 325/330 C #7950) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 436.4 Tm (  AAPL 325/330 CALL DbtSprd exp 2026-09-09 E1.63 X2.2 +34.97% $57.00 PROFIT_TARGET Qty1 Chg-- Amt$57.00) Tj ET
-0.93 0.93 0.95 rg 38.0 422.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 425.4 Tm (2026-09-01 PaperSim BuyOpen/Closed NVDA 09/11/26 222.5/227.5 C #7951) Tj ET
-0.93 0.93 0.95 rg 38.0 411.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 414.0 Tm (  NVDA 222.5/227.5 CALL DbtSprd exp 2026-09-11 E1.27 X1.7 +33.86% $43.00 PROFIT_TARGET Qty1 Chg-- Amt$43.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 403.0 Tm (2026-09-01 PaperSim BuyOpen/Closed SPCX 09/11/26 146/149 C #7952) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 391.6 Tm (  SPCX 146/149 CALL DbtSprd exp 2026-09-11 E1.11 X1.46 +31.53% $35.00 PROFIT_TARGET Qty1 Chg-- Amt$35.00) Tj ET
-0.93 0.93 0.95 rg 38.0 378.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 380.6 Tm (2026-09-01 PaperSim BuyOpen/Closed QQQ 09/08/26 720/725 C #7953) Tj ET
-0.93 0.93 0.95 rg 38.0 366.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 369.2 Tm (  QQQ 720/725 CALL DbtSprd exp 2026-09-08 E1.12 X0.56 -50.00% -$56.00 STOP_LOSS Qty1 Chg-- Amt-$56.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 358.2 Tm (2026-09-02 PaperSim BuyOpen/Closed RDDT 09/11/26 155/160 C #7954) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 346.8 Tm (  RDDT 155/160 CALL DbtSprd exp 2026-09-11 E1.75 X2.33 +33.14% $58.00 PROFIT_TARGET Qty1 Chg-- Amt$58.00) Tj ET
-0.93 0.93 0.95 rg 38.0 333.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 335.8 Tm (2026-09-02 PaperSim BuyOpen/Closed NVDA 09/09/26 225/230 C #7955) Tj ET
-0.93 0.93 0.95 rg 38.0 321.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 324.4 Tm (  NVDA 225/230 CALL DbtSprd exp 2026-09-09 E1.36 X1.82 +33.82% $46.00 PROFIT_TARGET Qty1 Chg-- Amt$46.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 313.4 Tm (2026-09-02 PaperSim BuyOpen/Closed GOOGL 09/09/26 340/345 C #7956) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 302.0 Tm (  GOOGL 340/345 CALL DbtSprd exp 2026-09-09 E1.64 X2.15 +31.10% $51.00 PROFIT_TARGET Qty1 Chg-- Amt$51.00) Tj ET
-0.93 0.93 0.95 rg 38.0 288.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 291.0 Tm (2026-09-02 PaperSim BuyOpen/Closed NFLX 09/11/26 81/83 C #7957) Tj ET
-0.93 0.93 0.95 rg 38.0 277.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 279.6 Tm (  NFLX 81/83 CALL DbtSprd exp 2026-09-11 E1.16 X1.52 +31.03% $35.99 PROFIT_TARGET Qty1 Chg-- Amt$35.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 268.6 Tm (2026-09-02 PaperSim BuyOpen/Closed GOOGL 09/11/26 342.5/347.5 C #7958) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 257.2 Tm (  GOOGL 342.5/347.5 CALL DbtSprd exp 2026-09-11 E1.90 X3.21 +68.95% $131.00 PROFIT_TARGET Qty1 Chg-- Amt$131.00) Tj ET
-0.93 0.93 0.95 rg 38.0 243.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 246.2 Tm (2026-09-03 PaperSim BuyOpen/Closed SPCX 09/11/26 152.5/157.5 C #7959) Tj ET
-0.93 0.93 0.95 rg 38.0 232.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 234.8 Tm (  SPCX 152.5/157.5 CALL DbtSprd exp 2026-09-11 E1.35 X1.78 +31.85% $43.00 PROFIT_TARGET Qty1 Chg-- Amt$43.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 223.8 Tm (2026-09-03 PaperSim BuyOpen/Closed SPY 09/11/26 783/790 C #7960) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 212.4 Tm (  SPY 783/790 CALL DbtSprd exp 2026-09-11 E1.05 X0.52 -50.48% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
-0.93 0.93 0.95 rg 38.0 198.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 201.4 Tm (2026-09-03 PaperSim BuyOpen/Closed AAPL 09/11/26 337.5/342.5 C #7961) Tj ET
-0.93 0.93 0.95 rg 38.0 187.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 190.0 Tm (  AAPL 337.5/342.5 CALL DbtSprd exp 2026-09-11 E1.23 X0.61 -50.41% -$62.00 STOP_LOSS Qty1 Chg-- Amt-$62.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 179.0 Tm (2026-09-04 PaperSim BuyOpen/Closed NVDA 09/14/26 240/245 C #7962) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 167.6 Tm (  NVDA 240/245 CALL DbtSprd exp 2026-09-14 E1.20 X0.6 -50.00% -$60.00 STOP_LOSS Qty1 Chg-- Amt-$60.00) Tj ET
-0.93 0.93 0.95 rg 38.0 154.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 156.6 Tm (2026-09-04 PaperSim BuyOpen/Closed AAPL 09/11/26 317.5/312.5 P #7963) Tj ET
-0.93 0.93 0.95 rg 38.0 142.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 145.2 Tm (  AAPL 317.5/312.5 PUT DbtSprd exp 2026-09-11 E1.30 X1.69 +30.00% $39.00 PROFIT_TARGET Qty1 Chg-- Amt$39.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 134.2 Tm (2026-09-04 PaperSim BuyOpen/Closed PLTR 09/11/26 172.5/167.5 P #7964) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 122.8 Tm (  PLTR 172.5/167.5 PUT DbtSprd exp 2026-09-11 E1.37 X1.85 +35.04% $48.00 PROFIT_TARGET Qty1 Chg-- Amt$48.00) Tj ET
-0.93 0.93 0.95 rg 38.0 109.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 111.8 Tm (2026-09-04 PaperSim BuyOpen/Closed AAPL 09/11/26 317.5/312.5 P #7965) Tj ET
-0.93 0.93 0.95 rg 38.0 97.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 100.4 Tm (  AAPL 317.5/312.5 PUT DbtSprd exp 2026-09-11 E1.58 X2.4 +51.90% $82.00 PROFIT_TARGET Qty1 Chg-- Amt$82.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 89.4 Tm (2026-09-04 PaperSim BuyOpen/Closed AMZN 09/11/26 252.5/247.5 P #7966) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 78.0 Tm (  AMZN 252.5/247.5 PUT DbtSprd exp 2026-09-11 E1.21 X1.77 +46.28% $56.00 PROFIT_TARGET Qty1 Chg-- Amt$56.00) Tj ET
-0.93 0.93 0.95 rg 38.0 64.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 67.0 Tm (2026-09-04 PaperSim BuyOpen/Closed MSFT 09/11/26 495/490 P #7967) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 5 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 15 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 16 0 R >>
 endobj
 16 0 obj
-<< /Length 10401 >>
+<< /Length 8600 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 736.8 Tm (\(continued\)) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 724.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 713.4 Tm (  MSFT 495/490 PUT DbtSprd exp 2026-09-11 E1.56 X2.8 +79.49% $124.00 PROFIT_TARGET Qty1 Chg-- Amt$124.00) Tj ET
-0.93 0.93 0.95 rg 38.0 699.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 702.4 Tm (2026-09-04 PaperSim BuyOpen/Closed GOOGL 09/11/26 332.5/327.5 P #7968) Tj ET
-0.93 0.93 0.95 rg 38.0 688.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 691.0 Tm (  GOOGL 332.5/327.5 PUT DbtSprd exp 2026-09-11 E1.31 X1.78 +35.88% $47.00 PROFIT_TARGET Qty1 Chg-- Amt$47.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 680.0 Tm (2026-09-04 PaperSim BuyOpen/Closed SPY 09/14/26 760/750 P #7969) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 668.6 Tm (  SPY 760/750 PUT DbtSprd exp 2026-09-14 E1.09 X1.46 +33.94% $36.99 PROFIT_TARGET Qty1 Chg-- Amt$36.99) Tj ET
-0.93 0.93 0.95 rg 38.0 655.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 657.6 Tm (2026-09-08 PaperSim BuyOpen/Closed NVDA 09/16/26 225/220 P #7970) Tj ET
-0.93 0.93 0.95 rg 38.0 643.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 646.2 Tm (  NVDA 225/220 PUT DbtSprd exp 2026-09-16 E1.79 X2.35 +31.28% $55.99 PROFIT_TARGET Qty1 Chg-- Amt$55.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 635.2 Tm (2026-09-08 PaperSim BuyOpen/Closed PLTR 09/18/26 167.5/162.5 P #7971) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 623.8 Tm (  PLTR 167.5/162.5 PUT DbtSprd exp 2026-09-18 E1.65 X2.76 +67.27% $111.00 PROFIT_TARGET Qty1 Chg-- Amt$111.00) Tj ET
-0.93 0.93 0.95 rg 38.0 610.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 612.8 Tm (2026-09-09 PaperSim BuyOpen/Closed SPCX 09/18/26 146/143 P #7972) Tj ET
-0.93 0.93 0.95 rg 38.0 598.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 601.4 Tm (  SPCX 146/143 PUT DbtSprd exp 2026-09-18 E1.13 X1.51 +33.63% $38.00 PROFIT_TARGET Qty1 Chg-- Amt$38.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 590.4 Tm (2026-09-09 PaperSim BuyOpen/Closed NVDA 09/16/26 220/215 P #7973) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 579.0 Tm (  NVDA 220/215 PUT DbtSprd exp 2026-09-16 E1.31 X2.27 +73.28% $96.00 PROFIT_TARGET Qty1 Chg-- Amt$96.00) Tj ET
-0.93 0.93 0.95 rg 38.0 565.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 568.0 Tm (2026-09-09 PaperSim BuyOpen/Closed IWM 09/25/26 282/275 P #7974) Tj ET
-0.93 0.93 0.95 rg 38.0 554.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 556.6 Tm (  IWM 282/275 PUT DbtSprd exp 2026-09-25 E1.03 X1.37 +33.01% $34.00 PROFIT_TARGET Qty1 Chg-- Amt$34.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 545.6 Tm (2026-09-10 PaperSim BuyOpen/Closed GDX 09/18/26 99/103 C #7975) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 534.2 Tm (  GDX 99/103 CALL DbtSprd exp 2026-09-18 E1.51 X0.65 -56.95% -$85.99 STOP_LOSS Qty1 Chg-- Amt-$85.99) Tj ET
-0.93 0.93 0.95 rg 38.0 520.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 523.2 Tm (2026-09-10 PaperSim BuyOpen/Closed IWM 09/25/26 293/296 C #7976) Tj ET
-0.93 0.93 0.95 rg 38.0 509.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 511.8 Tm (  IWM 293/296 CALL DbtSprd exp 2026-09-25 E1.17 X0.58 -50.43% -$59.00 STOP_LOSS Qty1 Chg-- Amt-$59.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 500.8 Tm (2026-09-10 PaperSim BuyOpen/Closed AMZN 09/21/26 260/267.5 C #7977) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 489.4 Tm (  AMZN 260/267.5 CALL DbtSprd exp 2026-09-21 E1.58 X2.23 +41.14% $65.00 PROFIT_TARGET Qty1 Chg-- Amt$65.00) Tj ET
-0.93 0.93 0.95 rg 38.0 475.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 478.4 Tm (2026-09-10 PaperSim BuyOpen/Closed AAPL 09/18/26 332.5/340 C #7978) Tj ET
-0.93 0.93 0.95 rg 38.0 464.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 467.0 Tm (  AAPL 332.5/340 CALL DbtSprd exp 2026-09-18 E1.31 X1.77 +35.11% $45.99 PROFIT_TARGET Qty1 Chg-- Amt$45.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 456.0 Tm (2026-09-11 PaperSim BuyOpen/Closed IWM 10/02/26 285/281 P #7979) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 444.6 Tm (  IWM 285/281 PUT DbtSprd exp 2026-10-02 E1.08 X1.52 +40.74% $44.00 PROFIT_TARGET Qty1 Chg-- Amt$44.00) Tj ET
-0.93 0.93 0.95 rg 38.0 431.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 433.6 Tm (2026-09-11 PaperSim BuyOpen/Closed ORCL 09/18/26 152.5/150 P #7980) Tj ET
-0.93 0.93 0.95 rg 38.0 419.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 422.2 Tm (  ORCL 152.5/150 PUT DbtSprd exp 2026-09-18 E1.30 X3.65 +180.77% $235.00 PROFIT_TARGET Qty1 Chg-- Amt$235.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 411.2 Tm (2026-09-11 PaperSim BuyOpen/Closed AAPL 09/18/26 342.5/347.5 C #7981) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 399.8 Tm (  AAPL 342.5/347.5 CALL DbtSprd exp 2026-09-18 E1.05 X0.52 -50.48% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
-0.93 0.93 0.95 rg 38.0 386.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 388.8 Tm (2026-09-11 PaperSim BuyOpen/Closed HOOD 09/18/26 113/116 C #7982) Tj ET
-0.93 0.93 0.95 rg 38.0 374.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 377.4 Tm (  HOOD 113/116 CALL DbtSprd exp 2026-09-18 E1.50 X2.02 +34.67% $52.01 PROFIT_TARGET Qty1 Chg-- Amt$52.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 366.4 Tm (2026-09-11 PaperSim BuyOpen/Closed UNH 09/18/26 375/370 P #7983) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 355.0 Tm (  UNH 375/370 PUT DbtSprd exp 2026-09-18 E1.77 X2.4 +35.59% $62.99 PROFIT_TARGET Qty1 Chg-- Amt$62.99) Tj ET
-0.93 0.93 0.95 rg 38.0 341.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 344.0 Tm (2026-09-11 PaperSim BuyOpen/Closed GOOGL 09/18/26 347.5/352.5 C #7984) Tj ET
-0.93 0.93 0.95 rg 38.0 330.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 332.6 Tm (  GOOGL 347.5/352.5 CALL DbtSprd exp 2026-09-18 E1.56 X2.74 +75.64% $118.00 PROFIT_TARGET Qty1 Chg-- Amt$118.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 321.6 Tm (2026-09-14 PaperSim BuyOpen/Closed NFLX 09/25/26 79/81 C #7985) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 310.2 Tm (  NFLX 79/81 CALL DbtSprd exp 2026-09-25 E1.06 X0.53 -50.00% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
-0.93 0.93 0.95 rg 38.0 296.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 299.2 Tm (2026-09-14 PaperSim BuyOpen/Closed SPCX 09/25/26 152.5/157.5 C #7986) Tj ET
-0.93 0.93 0.95 rg 38.0 285.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 287.8 Tm (  SPCX 152.5/157.5 CALL DbtSprd exp 2026-09-25 E1.75 X0.87 -50.29% -$88.01 STOP_LOSS Qty1 Chg-- Amt-$88.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 276.8 Tm (2026-09-14 PaperSim BuyOpen/Closed PLTR 09/25/26 175/180 C #7987) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 265.4 Tm (  PLTR 175/180 CALL DbtSprd exp 2026-09-25 E1.77 X2.4 +35.59% $62.99 PROFIT_TARGET Qty1 Chg-- Amt$62.99) Tj ET
-0.93 0.93 0.95 rg 38.0 251.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 254.4 Tm (2026-09-14 PaperSim BuyOpen/Closed NVDA 09/23/26 215/220 C #7988) Tj ET
-0.93 0.93 0.95 rg 38.0 240.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 243.0 Tm (  NVDA 215/220 CALL DbtSprd exp 2026-09-23 E1.66 X2.26 +36.14% $59.99 PROFIT_TARGET Qty1 Chg-- Amt$59.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 232.0 Tm (2026-09-14 PaperSim BuyOpen/Closed TLT 09/25/26 80/82 C #7989) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 220.6 Tm (  TLT 80/82 CALL DbtSprd exp 2026-09-25 E1.17 X2.02 +72.65% $85.00 PROFIT_TARGET Qty1 Chg-- Amt$85.00) Tj ET
-0.93 0.93 0.95 rg 38.0 207.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 209.6 Tm (2026-09-15 PaperSim BuyOpen/Closed IWM 09/25/26 278/271 P #7990) Tj ET
-0.93 0.93 0.95 rg 38.0 195.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 198.2 Tm (  IWM 278/271 PUT DbtSprd exp 2026-09-25 E1.05 X2.79 +165.71% $174.00 PROFIT_TARGET Qty1 Chg-- Amt$174.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 187.2 Tm (2026-09-16 PaperSim BuyOpen/Closed ORCL 09/25/26 146/149 C #7991) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 175.8 Tm (  ORCL 146/149 CALL DbtSprd exp 2026-09-25 E1.26 X1.78 +41.27% $52.00 PROFIT_TARGET Qty1 Chg-- Amt$52.00) Tj ET
-0.93 0.93 0.95 rg 38.0 162.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 164.8 Tm (2026-09-16 PaperSim BuyOpen/Closed NVDA 09/23/26 220/225 C #7992) Tj ET
-0.93 0.93 0.95 rg 38.0 150.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 153.4 Tm (  NVDA 220/225 CALL DbtSprd exp 2026-09-23 E1.26 X1.73 +37.30% $47.00 PROFIT_TARGET Qty1 Chg-- Amt$47.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 142.4 Tm (2026-09-17 PaperSim BuyOpen/Closed HOOD 09/25/26 106/103 P #7993) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 131.0 Tm (  HOOD 106/103 PUT DbtSprd exp 2026-09-25 E1.30 X0.61 -53.08% -$69.00 STOP_LOSS Qty1 Chg-- Amt-$69.00) Tj ET
-0.93 0.93 0.95 rg 38.0 117.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 120.0 Tm (2026-09-17 PaperSim BuyOpen/Closed ORCL 09/25/26 152.5/157.5 C #7994) Tj ET
-0.93 0.93 0.95 rg 38.0 106.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 108.6 Tm (  ORCL 152.5/157.5 CALL DbtSprd exp 2026-09-25 E1.68 X0.83 -50.60% -$85.01 STOP_LOSS Qty1 Chg-- Amt-$85.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 97.6 Tm (2026-09-17 PaperSim BuyOpen/Closed AAPL 09/28/26 340/345 C #7995) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 86.2 Tm (  AAPL 340/345 CALL DbtSprd exp 2026-09-28 E2.19 X1.04 -52.51% -$115.00 STOP_LOSS Qty1 Chg-- Amt-$115.00) Tj ET
-0.93 0.93 0.95 rg 38.0 72.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 75.2 Tm (2026-09-18 PaperSim BuyOpen/Closed ORCL 09/25/26 142/138 P #7996) Tj ET
-0.93 0.93 0.95 rg 38.0 61.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 63.8 Tm (  ORCL 142/138 PUT DbtSprd exp 2026-09-25 E1.15 X0.56 -51.30% -$58.99 STOP_LOSS Qty1 Chg-- Amt-$58.99) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 6 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 17 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 18 0 R >>
 endobj
 18 0 obj
-<< /Length 10019 >>
+<< /Length 8321 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 736.8 Tm (\(continued\)) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 724.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
-0.93 0.93 0.95 rg 38.0 710.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 713.4 Tm (2026-09-18 PaperSim BuyOpen/Closed CRM 09/25/26 235/230 P #7997) Tj ET
-0.93 0.93 0.95 rg 38.0 699.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 702.0 Tm (  CRM 235/230 PUT DbtSprd exp 2026-09-25 E1.77 X2.32 +31.07% $54.99 PROFIT_TARGET Qty1 Chg-- Amt$54.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 691.0 Tm (2026-09-18 PaperSim BuyOpen/Closed GOOGL 09/25/26 350/345 P #7998) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 679.6 Tm (  GOOGL 350/345 PUT DbtSprd exp 2026-09-25 E1.75 X2.3 +31.43% $55.00 PROFIT_TARGET Qty1 Chg-- Amt$55.00) Tj ET
-0.93 0.93 0.95 rg 38.0 666.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 668.6 Tm (2026-09-18 PaperSim BuyOpen/Closed AAPL 09/25/26 325/315 P #7999) Tj ET
-0.93 0.93 0.95 rg 38.0 654.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 657.2 Tm (  AAPL 325/315 PUT DbtSprd exp 2026-09-25 E1.05 X0.51 -51.43% -$54.00 STOP_LOSS Qty1 Chg-- Amt-$54.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 646.2 Tm (2026-09-18 PaperSim BuyOpen/Closed IWM 10/02/26 277/269 P #8000) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 634.8 Tm (  IWM 277/269 PUT DbtSprd exp 2026-10-02 E1.06 X0.53 -50.00% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
-0.93 0.93 0.95 rg 38.0 621.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 623.8 Tm (2026-09-21 PaperSim BuyOpen/Closed NFLX 10/02/26 72/75 C #8001) Tj ET
-0.93 0.93 0.95 rg 38.0 609.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 612.4 Tm (  NFLX 72/75 CALL DbtSprd exp 2026-10-02 E1.31 X1.83 +39.69% $51.99 PROFIT_TARGET Qty1 Chg-- Amt$51.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 601.4 Tm (2026-09-21 PaperSim BuyOpen/Closed QQQ 09/28/26 740/744 C #8002) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 590.0 Tm (  QQQ 740/744 CALL DbtSprd exp 2026-09-28 E1.14 X1.52 +33.33% $38.00 PROFIT_TARGET Qty1 Chg-- Amt$38.00) Tj ET
-0.93 0.93 0.95 rg 38.0 576.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 579.0 Tm (2026-09-21 PaperSim BuyOpen/Closed GLD 09/30/26 389/383 P #8003) Tj ET
-0.93 0.93 0.95 rg 38.0 565.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 567.6 Tm (  GLD 389/383 PUT DbtSprd exp 2026-09-30 E1.24 X0.62 -50.00% -$62.00 STOP_LOSS Qty1 Chg-- Amt-$62.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 556.6 Tm (2026-09-21 PaperSim BuyOpen/Closed PLTR 10/02/26 185/190 C #8004) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 545.2 Tm (  PLTR 185/190 CALL DbtSprd exp 2026-10-02 E1.79 X2.4 +34.08% $61.00 PROFIT_TARGET Qty1 Chg-- Amt$61.00) Tj ET
-0.93 0.93 0.95 rg 38.0 531.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 534.2 Tm (2026-09-21 PaperSim BuyOpen/Closed AAPL 09/28/26 340/345 C #8005) Tj ET
-0.93 0.93 0.95 rg 38.0 520.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 522.8 Tm (  AAPL 340/345 CALL DbtSprd exp 2026-09-28 E1.64 X2.17 +32.32% $53.00 PROFIT_TARGET Qty1 Chg-- Amt$53.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 511.8 Tm (2026-09-21 PaperSim BuyOpen/Closed NVDA 09/30/26 230/235 C #8006) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 500.4 Tm (  NVDA 230/235 CALL DbtSprd exp 2026-09-30 E1.30 X1.69 +30.00% $39.00 PROFIT_TARGET Qty1 Chg-- Amt$39.00) Tj ET
-0.93 0.93 0.95 rg 38.0 486.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 489.4 Tm (2026-09-21 PaperSim BuyOpen/Closed AMZN 09/28/26 262.5/267.5 C #8007) Tj ET
-0.93 0.93 0.95 rg 38.0 475.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 478.0 Tm (  AMZN 262.5/267.5 CALL DbtSprd exp 2026-09-28 E1.43 X0.71 -50.35% -$72.00 STOP_LOSS Qty1 Chg-- Amt-$72.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 467.0 Tm (2026-09-23 PaperSim BuyOpen/Closed XLK 10/16/26 192/188 P #8008) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 455.6 Tm (  XLK 192/188 PUT DbtSprd exp 2026-10-16 E1.57 X2.12 +35.03% $55.00 PROFIT_TARGET Qty1 Chg-- Amt$55.00) Tj ET
-0.93 0.93 0.95 rg 38.0 442.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 444.6 Tm (2026-09-23 PaperSim BuyOpen/Closed NVDA 09/30/26 220/212.5 P #8009) Tj ET
-0.93 0.93 0.95 rg 38.0 430.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 433.2 Tm (  NVDA 220/212.5 PUT DbtSprd exp 2026-09-30 E1.13 X1.74 +53.98% $61.00 PROFIT_TARGET Qty1 Chg-- Amt$61.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 422.2 Tm (2026-09-23 PaperSim BuyOpen/Closed SPCX 10/02/26 149/146 P #8010) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 410.8 Tm (  SPCX 149/146 PUT DbtSprd exp 2026-10-02 E1.11 X1.45 +30.63% $34.00 PROFIT_TARGET Qty1 Chg-- Amt$34.00) Tj ET
-0.93 0.93 0.95 rg 38.0 397.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 399.8 Tm (2026-09-24 PaperSim BuyOpen/Closed ORCL 10/02/26 131/127 P #8011) Tj ET
-0.93 0.93 0.95 rg 38.0 385.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 388.4 Tm (  ORCL 131/127 PUT DbtSprd exp 2026-10-02 E1.27 X0.63 -50.39% -$64.00 STOP_LOSS Qty1 Chg-- Amt-$64.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 377.4 Tm (2026-09-24 PaperSim BuyOpen/Closed IWM 10/05/26 275/269 P #8012) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 366.0 Tm (  IWM 275/269 PUT DbtSprd exp 2026-10-05 E1.06 X0.53 -50.00% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
-0.93 0.93 0.95 rg 38.0 352.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 355.0 Tm (2026-09-24 PaperSim BuyOpen/Closed AMZN 10/02/26 252.5/257.5 C #8013) Tj ET
-0.93 0.93 0.95 rg 38.0 341.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 343.6 Tm (  AMZN 252.5/257.5 CALL DbtSprd exp 2026-10-02 E1.33 X1.73 +30.08% $40.01 PROFIT_TARGET Qty1 Chg-- Amt$40.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 332.6 Tm (2026-09-25 PaperSim BuyOpen/Closed QCOM 10/02/26 207.5/212.5 C #8014) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 321.2 Tm (  QCOM 207.5/212.5 CALL DbtSprd exp 2026-10-02 E1.57 X2.09 +33.12% $52.00 PROFIT_TARGET Qty1 Chg-- Amt$52.00) Tj ET
-0.93 0.93 0.95 rg 38.0 307.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 310.2 Tm (2026-09-25 PaperSim BuyOpen/Closed HOOD 10/02/26 117/113 P #8015) Tj ET
-0.93 0.93 0.95 rg 38.0 296.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 298.8 Tm (  HOOD 117/113 PUT DbtSprd exp 2026-10-02 E1.45 X1.9 +31.03% $44.99 PROFIT_TARGET Qty1 Chg-- Amt$44.99) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 287.8 Tm (2026-09-25 PaperSim BuyOpen/Closed ORCL 10/02/26 134/130 P #8016) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 276.4 Tm (  ORCL 134/130 PUT DbtSprd exp 2026-10-02 E1.15 X2.32 +101.74% $117.00 PROFIT_TARGET Qty1 Chg-- Amt$117.00) Tj ET
-0.93 0.93 0.95 rg 38.0 262.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 265.4 Tm (2026-09-25 PaperSim BuyOpen/Closed SPCX 10/09/26 143/140 P #8017) Tj ET
-0.93 0.93 0.95 rg 38.0 251.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 254.0 Tm (  SPCX 143/140 PUT DbtSprd exp 2026-10-09 E1.11 X0.08 -92.79% -$103.00 STOP_LOSS Qty1 Chg-- Amt-$103.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 243.0 Tm (2026-09-25 PaperSim BuyOpen/Closed EEM 10/16/26 66.5/68.5 C #8018) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 231.6 Tm (  EEM 66.5/68.5 CALL DbtSprd exp 2026-10-16 E1.41 X1.86 +31.91% $44.99 PROFIT_TARGET Qty1 Chg-- Amt$44.99) Tj ET
-0.93 0.93 0.95 rg 38.0 218.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 220.6 Tm (2026-09-25 PaperSim BuyOpen/Closed AMZN 10/02/26 257.5/265 C #8019) Tj ET
-0.93 0.93 0.95 rg 38.0 206.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 209.2 Tm (  AMZN 257.5/265 CALL DbtSprd exp 2026-10-02 E1.06 X0.53 -50.00% -$53.00 STOP_LOSS Qty1 Chg-- Amt-$53.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 198.2 Tm (2026-09-28 PaperSim BuyOpen/Closed NVDA 10/05/26 225/220 P #8020) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 186.8 Tm (  NVDA 225/220 PUT DbtSprd exp 2026-10-05 E1.18 X0.59 -50.00% -$59.00 STOP_LOSS Qty1 Chg-- Amt-$59.00) Tj ET
 BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 175.8 Tm () Tj ET
-0.92 0.93 0.96 rg 38.0 165.1 532 19.0 re f
-0 0 0 rg
 BT /F2 13 Tf 0 0 0 rg 1 0 0 1 42 167.6 Tm (Appendix - October 1-7, 2026 paper closes \(to date, simulated\)) Tj ET
 BT /F1 9.5 Tf 0 0 0 rg 1 0 0 1 42 151.4 Tm (15 closes  |  Paper P&L -$179.02 \(1 contract each, simulated - not broker fills\)) Tj ET
 BT /F1 8.5 Tf 0 0 0 rg 1 0 0 1 42 138.7 Tm (Same columns as Section A: Category=PaperSim\(simulated\) Qty=1 Charges=-- Amount=Realized=simulated P&L.) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 127.0 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
-0.93 0.93 0.95 rg 38.0 113.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 115.8 Tm (2026-10-01 PaperSim BuyOpen/Closed SPCX 10/09/26 157.5/162.5 C #8024) Tj ET
-0.93 0.93 0.95 rg 38.0 101.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 104.4 Tm (  SPCX 157.5/162.5 CALL DbtSprd exp 2026-10-09 E1.27 X0.63 -50.39% -$64.00 STOP_LOSS Qty1 Chg-- Amt-$64.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 93.4 Tm (2026-10-02 PaperSim BuyOpen/Closed AAPL 10/14/26 340/345 C #8027) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 82.0 Tm (  AAPL 340/345 CALL DbtSprd exp 2026-10-14 E2.10 X1.04 -50.48% -$106.01 STOP_LOSS Qty1 Chg-- Amt-$106.01) Tj ET
-0.93 0.93 0.95 rg 38.0 68.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 71.0 Tm (2026-10-02 PaperSim BuyOpen/Closed ORCL 10/09/26 142/145 C #8028) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 7 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 19 0 obj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 20 0 R >>
 endobj
 20 0 obj
-<< /Length 5023 >>
+<< /Length 4156 >>
 stream
-0.87 0.87 0.87 rg
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET
-BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET
-0 0 0 rg
-BT /F2 8 Tf 0.65 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
+BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 748.0 Tm (PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills \(A\) and simulated paper \(B\) kept separat) Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 736.8 Tm (\(continued\)) Tj ET
 BT /F2 8 Tf 0 0 0 rg 1 0 0 1 42 724.6 Tm (DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 713.4 Tm (  ORCL 142/145 CALL DbtSprd exp 2026-10-09 E1.60 X2.15 +34.37% $54.99 PROFIT_TARGET Qty1 Chg-- Amt$54.99) Tj ET
-0.93 0.93 0.95 rg 38.0 699.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 702.4 Tm (2026-10-02 PaperSim BuyOpen/Closed IWM 10/23/26 277/272 P #8029) Tj ET
-0.93 0.93 0.95 rg 38.0 688.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 691.0 Tm (  IWM 277/272 PUT DbtSprd exp 2026-10-23 E1.19 X1.75 +47.06% $56.00 PROFIT_TARGET Qty1 Chg-- Amt$56.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 680.0 Tm (2026-10-02 PaperSim BuyOpen/Closed PLTR 10/09/26 187.5/182.5 P #8030) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 668.6 Tm (  PLTR 187.5/182.5 PUT DbtSprd exp 2026-10-09 E1.38 X1.8 +30.43% $41.99 PROFIT_TARGET Qty1 Chg-- Amt$41.99) Tj ET
-0.93 0.93 0.95 rg 38.0 655.1 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 657.6 Tm (2026-10-02 PaperSim BuyOpen/Closed QCOM 10/09/26 190/195 C #8031) Tj ET
-0.93 0.93 0.95 rg 38.0 643.7 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 646.2 Tm (  QCOM 190/195 CALL DbtSprd exp 2026-10-09 E1.92 X0.95 -50.52% -$97.00 STOP_LOSS Qty1 Chg-- Amt-$97.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 635.2 Tm (2026-10-02 PaperSim BuyOpen/Closed NFLX 10/16/26 68/65 P #8032) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 623.8 Tm (  NFLX 68/65 PUT DbtSprd exp 2026-10-16 E1.37 X1.86 +35.77% $49.00 PROFIT_TARGET Qty1 Chg-- Amt$49.00) Tj ET
-0.93 0.93 0.95 rg 38.0 610.3 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 612.8 Tm (2026-10-02 PaperSim BuyOpen/Closed ORCL 10/09/26 138/135 P #8033) Tj ET
-0.93 0.93 0.95 rg 38.0 598.9 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 601.4 Tm (  ORCL 138/135 PUT DbtSprd exp 2026-10-09 E1.11 X0.55 -50.45% -$56.00 STOP_LOSS Qty1 Chg-- Amt-$56.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 590.4 Tm (2026-10-02 PaperSim BuyOpen/Closed HOOD 10/09/26 111/108 P #8034) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 579.0 Tm (  HOOD 111/108 PUT DbtSprd exp 2026-10-09 E1.09 X0.54 -50.46% -$55.00 STOP_LOSS Qty1 Chg-- Amt-$55.00) Tj ET
-0.93 0.93 0.95 rg 38.0 565.5 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 568.0 Tm (2026-10-05 PaperSim BuyOpen/Closed HOOD 10/16/26 118/121 C #8035) Tj ET
-0.93 0.93 0.95 rg 38.0 554.1 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 556.6 Tm (  HOOD 118/121 CALL DbtSprd exp 2026-10-16 E1.07 X0.45 -57.94% -$62.00 STOP_LOSS Qty1 Chg-- Amt-$62.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 545.6 Tm (2026-10-05 PaperSim BuyOpen/Closed IWM 10/23/26 287/290 C #8036) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 534.2 Tm (  IWM 287/290 CALL DbtSprd exp 2026-10-23 E1.04 X0.52 -50.00% -$52.00 STOP_LOSS Qty1 Chg-- Amt-$52.00) Tj ET
-0.93 0.93 0.95 rg 38.0 520.7 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 523.2 Tm (2026-10-05 PaperSim BuyOpen/Closed GOOGL 10/12/26 350/355 C #8037) Tj ET
-0.93 0.93 0.95 rg 38.0 509.3 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 511.8 Tm (  GOOGL 350/355 CALL DbtSprd exp 2026-10-12 E1.86 X2.72 +46.24% $86.01 PROFIT_TARGET Qty1 Chg-- Amt$86.01) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 500.8 Tm (2026-10-06 PaperSim BuyOpen/Closed AMZN 10/16/26 262.5/267.5 C #8038) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 489.4 Tm (  AMZN 262.5/267.5 CALL DbtSprd exp 2026-10-16 E1.06 X1.39 +31.13% $33.00 PROFIT_TARGET Qty1 Chg-- Amt$33.00) Tj ET
-0.93 0.93 0.95 rg 38.0 475.9 532 14.2 re f
-0 0 0 rg
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 478.4 Tm (2026-10-06 PaperSim BuyOpen/Closed GDX 10/16/26 89/92.5 C #8039) Tj ET
-0.93 0.93 0.95 rg 38.0 464.5 532 13.8 re f
-0 0 0 rg
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 467.0 Tm (  GDX 89/92.5 CALL DbtSprd exp 2026-10-16 E1.31 X0.65 -50.38% -$66.00 STOP_LOSS Qty1 Chg-- Amt-$66.00) Tj ET
 BT /F1 8.2 Tf 0 0 0 rg 1 0 0 1 42 456.0 Tm (2026-10-06 PaperSim BuyOpen/Closed NFLX 10/16/26 67/69 C #8040) Tj ET
 BT /F1 7.8 Tf 0 0 0 rg 1 0 0 1 42 444.6 Tm (  NFLX 67/69 CALL DbtSprd exp 2026-10-16 E1.10 X1.68 +52.73% $58.00 PROFIT_TARGET Qty1 Chg-- Amt$58.00) Tj ET
@@ -1000,8 +548,6 @@ BT /F1 5 Tf 0 0 0 rg 1 0 0 1 42 433.6 Tm () Tj ET
 BT /F2 9 Tf 0 0 0 rg 1 0 0 1 42 425.4 Tm (End of personal ledger. This document is privately assembled for tracking and is not a brokerage statement.) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 42 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET
 BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page 8 of 8) Tj ET
-0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S
-0 0 0 RG
 endstream
 endobj
 xref
@@ -1013,22 +559,22 @@ xref
 0000000232 00000 n 
 0000000307 00000 n 
 0000000443 00000 n 
-0000008624 00000 n 
-0000008760 00000 n 
-0000019161 00000 n 
-0000019298 00000 n 
-0000029637 00000 n 
-0000029775 00000 n 
-0000040026 00000 n 
-0000040164 00000 n 
-0000049877 00000 n 
-0000050015 00000 n 
-0000060469 00000 n 
-0000060607 00000 n 
-0000070679 00000 n 
-0000070817 00000 n 
+0000007493 00000 n 
+0000007629 00000 n 
+0000016228 00000 n 
+0000016365 00000 n 
+0000024902 00000 n 
+0000025040 00000 n 
+0000033540 00000 n 
+0000033678 00000 n 
+0000041746 00000 n 
+0000041884 00000 n 
+0000050536 00000 n 
+0000050674 00000 n 
+0000059047 00000 n 
+0000059185 00000 n 
 trailer
 << /Size 21 /Root 1 0 R >>
 startxref
-75892
+63393
 %%EOF

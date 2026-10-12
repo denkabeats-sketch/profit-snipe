@@ -220,38 +220,15 @@ pages.forEach((linesArr, pi) => {
   const pNum = pageObjNums[pi], cNum = contentObjNums[pi];
   addObj(pNum, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cNum} 0 R >>`);
   let ops = "";
-  // own watermark, painted under content (light gray diagonal, twice per page)
-  ops += "0.87 0.87 0.87 rg\n";
-  ops += "BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET\n";
-  ops += "BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET\n";
-  ops += "0 0 0 rg\n";
   let yy = TOP;
-  let zebra = 0;
-  let rowParity = false;
   for (const ln of linesArr) {
     const f = ln.bold ? "F2" : "F1";
     const t = ln.text.length > 112 ? ln.text.slice(0, 112) : ln.text;
-    // zebra shade behind table rows (both lines of a two-line row share shade)
-    if (ln.grp && !ln.bold) {
-      if (/^\S/.test(ln.text)) rowParity = (zebra++ % 2 === 0);
-      if (rowParity) {
-        ops += `0.93 0.93 0.95 rg ${(LEFT - 4).toFixed(1)} ${(yy - 2.5).toFixed(1)} 532 ${(ln.size + 6).toFixed(1)} re f\n0 0 0 rg\n`;
-      }
-    }
-    // section band behind month + A/B titles
-    if (ln.bold && (ln.size >= 13 || ln.text.indexOf("A - ") === 0 || ln.text.indexOf("B - ") === 0)) {
-      const band = ln.text.indexOf("B - ") === 0 ? "0.99 0.90 0.90 rg" : "0.92 0.93 0.96 rg";
-      ops += `${band} ${(LEFT - 4).toFixed(1)} ${(yy - 2.5).toFixed(1)} 532 ${(ln.size + 6).toFixed(1)} re f\n0 0 0 rg\n`;
-    }
-    // red ink for the personal-use disclaimer + every simulated (B) title
-    const col = (ln.text.indexOf("PERSONAL USE ONLY") === 0 || ln.text.indexOf("B - ") === 0) ? "0.65 0 0 rg" : "0 0 0 rg";
-    ops += `BT /${f} ${ln.size} Tf ${col} 1 0 0 1 ${LEFT} ${yy.toFixed(1)} Tm (${esc(t)}) Tj ET\n`;
+    ops += `BT /${f} ${ln.size} Tf 0 0 0 rg 1 0 0 1 ${LEFT} ${yy.toFixed(1)} Tm (${esc(t)}) Tj ET\n`;
     yy -= ln.size + 3.2;
   }
   ops += `BT /F1 8 Tf 0 0 0 rg 1 0 0 1 ${LEFT} 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET\n`;
   ops += `BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page ${pi + 1} of ${nPages}) Tj ET\n`;
-  // red personal-use frame around the whole page
-  ops += "0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S\n0 0 0 RG\n";
   addObj(cNum, `<< /Length ${Buffer.byteLength(ops, "latin1")} >>\nstream\n${ops}endstream`);
 });
 
