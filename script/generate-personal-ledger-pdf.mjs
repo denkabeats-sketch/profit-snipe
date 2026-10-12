@@ -40,15 +40,15 @@ const schwab = [
     label: "September 1-30, 2026", beg: 2.27, dep: 1060.0, end: 1060.76,
     note: "Cash $2.27 -> $1,060.76 (+$1,058.49). Pending ($1,044.55) settling 10/01 excluded from ending value.",
     tx: [
-      "09/02 Purchase | ASTS 09/04/2026 87.00 CALL x1 @0.01 + $0.51 charges = -$1.51 (realized -$1.51)",
-      "09/08 Other Activity | Expired short ASTS 09/04/2026 87.00 CALL x(1) - $0.00",
-      "09/30 Deposit | Wired funds received +$1,060.00",
+      { date: "09/02", category: "Purchase", action: "Buy", symbol: "ASTS 09/04/2026 87.00 C", desc: "CALL AST SPACEMOBILE INC$87 EXP 09/04/26 (Comm $0.50; Fee $0.01)", qty: "1.0000", price: "0.0100", charges: "0.51", amount: "(1.51)", realized: "(1.51)" },
+      { date: "09/08", category: "Other Activity", action: "Expired Short", symbol: "ASTS 09/04/2026 87.00 C", desc: "CALL AST SPACEMOBILE INC$87 EXP 09/04/26", qty: "(1.0000)", price: "--", charges: "--", amount: "0.00", realized: "--" },
+      { date: "09/30", category: "Deposit", action: "Funds Received", symbol: "--", desc: "WIRED FUNDS RECEIVED", qty: "--", price: "--", charges: "--", amount: "+1,060.00", realized: "--" },
     ],
     pend: [
-      "Pending 09/30 Buy SPCX 01/21/2028 400 CALL x2 @4.54 settle 10/01 ($909.02)",
-      "Pending 09/30 Buy SPCX 11/20/2026 200 CALL x1 @1.37 settle 10/01 ($137.51)",
-      "Pending 09/30 Buy SPY 10/01/2026 754 PUT x1 @0.11 settle 10/01 ($11.51)",
-      "Pending 09/30 Sell SPY 10/01/2026 754 PUT x1 @0.14 settle 10/01 +$13.49",
+      { date: "09/30", action: "Purchase", symbol: "SPCX 01/21/2028 400.00 C", desc: "CALL SPACE EX TECH SPACE", qty: "2.0000", market: "4.5400", settle: "10/01", amount: "(909.02)" },
+      { date: "09/30", action: "Purchase", symbol: "SPCX 11/20/2026 200.00 C", desc: "CALL SPACE EX TECH SPACE", qty: "1.0000", market: "1.3700", settle: "10/01", amount: "(137.51)" },
+      { date: "09/30", action: "Purchase", symbol: "SPY 10/01/2026 754.00 P", desc: "PUT STATE STREET SPDR S&P", qty: "1.0000", market: "0.1100", settle: "10/01", amount: "(11.51)" },
+      { date: "09/30", action: "Sale", symbol: "SPY 10/01/2026 754.00 P", desc: "PUT STATE STREET SPDR S&P", qty: "1.0000", market: "0.1400", settle: "10/01", amount: "+13.49" },
     ],
   },
 ];
@@ -66,12 +66,28 @@ for (const p of periods) {
     .sort((a, b) => String(a.trade_date).localeCompare(String(b.trade_date)));
   byPeriod.push({ ...p, rows });
 }
-const paperLine = (r) =>
-  `${r.trade_date} ${String(r.symbol).padEnd(5)} ${r.long_strike}/${r.short_strike} ${r.option_type} exp ${r.expiration} E${r.entry_price} X${r.exit_price} ${num(r.pnl_pct) >= 0 ? "+" : ""}${num(r.pnl_pct).toFixed(2)}% ${usd(num(r.dollar_pnl))} ${r.exit_reason} #${r.alert_id}`;
+const paperSymShort = (r) => {
+  const d = String(r.expiration || "");
+  const short = d.length >= 10 ? `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(2, 4)}` : d;
+  return `${r.symbol} ${short} ${r.long_strike}/${r.short_strike} ${String(r.option_type || "").slice(0, 1)}`;
+};
+// Two-line Schwab-column rows: line 1 starts at margin, line 2 indented.
+const paperLines = (r) => [
+  `${r.trade_date} PaperSim BuyOpen/Closed ${paperSymShort(r)} #${r.alert_id}`,
+  `  ${r.symbol} ${r.long_strike}/${r.short_strike} ${r.option_type} DbtSprd exp ${r.expiration} E${r.entry_price} X${r.exit_price} ${num(r.pnl_pct) >= 0 ? "+" : ""}${num(r.pnl_pct).toFixed(2)}% ${usd(num(r.dollar_pnl))} ${r.exit_reason} Qty1 Chg-- Amt${usd(num(r.dollar_pnl))}`,
+];
+const realTxLines = (t) => [
+  `${t.date} ${t.category} ${t.action} ${t.symbol}`,
+  `  ${t.desc} Qty${t.qty} Px${t.price} Chg${t.charges} Amt${t.amount} Real${t.realized}`,
+];
+const pendLines = (t) => [
+  `Pending ${t.date} ${t.action} ${t.symbol} Qty${t.qty} Mkt${t.market}`,
+  `  ${t.desc} Settle${t.settle} Amt${t.amount}`,
+];
 
 // ---------- flow-based document (auto-paginates, repeats table headers) ----------
 const DISC = "PERSONAL USE ONLY - NOT issued by Charles Schwab & Co., Inc. Real fills (A) and simulated paper (B) kept separate.";
-const COLH = "DATE SYM STRIKES TYPE EXP ENTRY EXIT PNL% PNL$ REASON ALERT";
+const COLH = "DATE | CATEGORY | ACTION | SYMBOL | DESCRIPTION | QTY | PRICE | CHARGES | AMOUNT | REALIZED";
 // Each flow item: {text, bold, size, grp} grp = table group id for header repeat (null = no repeat)
 const flow = [];
 const L = (text, bold, size, grp = null) => flow.push({ text, bold, size, grp });
@@ -107,16 +123,25 @@ schwab.forEach((s, i) => {
   L("A - REAL BROKERAGE ACTIVITY (Schwab ****-5434)", true, 10.5);
   L(`Beginning cash: ${usd(s.beg)}   Deposits: ${usd(s.dep)}   Ending cash: ${usd(s.end)}`, false, 9.5);
   L(s.note, false, 9);
-  if (s.tx.length) { L("Transaction details (broker fills only):", true, 9.5); s.tx.forEach((t) => L("  " + t, false, 8.5)); }
+  if (s.tx.length) {
+    L("Transaction details (broker fills only) - same columns as your statement:", true, 9.5);
+    L(COLH, true, 8, `real-${s.key}`);
+    s.tx.forEach((t) => realTxLines(t).forEach((ln, j) => L(ln, false, j === 0 ? 8.2 : 7.8, `real-${s.key}`)));
+  }
   else L("Transaction details: none - cash unchanged.", false, 9);
-  if (s.pend.length) { L("Pending / open activity (not in ending value):", true, 9.5); s.pend.forEach((t) => L("  " + t, false, 8.5)); }
+  if (s.pend.length) {
+    L("Pending / open activity (not in ending value):", true, 9.5);
+    L(COLH, true, 8, `pend-${s.key}`);
+    s.pend.forEach((t) => pendLines(t).forEach((ln, j) => L(ln, false, j === 0 ? 8.2 : 7.8, `pend-${s.key}`)));
+  }
   L("", false, 5);
   L(`B - PAPER-TRADE LEDGER (simulated, ${pp.rows.length} closes, ${usd(pnl)})`, true, 10.5);
   if (pp.rows.length) {
     const wr = ((wins / pp.rows.length) * 100).toFixed(1);
     L(`Win rate ${wr}%  |  ${wins}W / ${pp.rows.length - wins}L  |  Paper P&L ${usd(pnl)} (1 contract each, simulated)`, false, 9);
+    L("Same columns as Section A: Category=PaperSim(simulated) Qty=1 Charges=-- Amount=Realized=simulated P&L.", false, 8.5);
     L(COLH, true, 8, gid);
-    pp.rows.forEach((r) => L(paperLine(r), false, 7.8, gid));
+    pp.rows.forEach((r) => paperLines(r).forEach((ln, j) => L(ln, false, j === 0 ? 8.2 : 7.8, gid)));
   } else L("No tracked paper trades this month - page kept for period alignment.", false, 9);
 });
 
@@ -127,8 +152,9 @@ schwab.forEach((s, i) => {
   L("", false, 5);
   L("Appendix - October 1-7, 2026 paper closes (to date, simulated)", true, 13);
   L(`${pp.rows.length} closes  |  Paper P&L ${usd(pnl)} (1 contract each, simulated - not broker fills)`, false, 9.5);
+  L("Same columns as Section A: Category=PaperSim(simulated) Qty=1 Charges=-- Amount=Realized=simulated P&L.", false, 8.5);
   L(COLH, true, 8, gid);
-  pp.rows.forEach((r) => L(paperLine(r), false, 7.8, gid));
+  pp.rows.forEach((r) => paperLines(r).forEach((ln, j) => L(ln, false, j === 0 ? 8.2 : 7.8, gid)));
   L("", false, 5);
   L("End of personal ledger. This document is privately assembled for tracking and is not a brokerage statement.", true, 9);
 }
@@ -193,15 +219,38 @@ pages.forEach((linesArr, pi) => {
   const pNum = pageObjNums[pi], cNum = contentObjNums[pi];
   addObj(pNum, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cNum} 0 R >>`);
   let ops = "";
+  // own watermark, painted under content (light gray diagonal, twice per page)
+  ops += "0.87 0.87 0.87 rg\n";
+  ops += "BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 130 640 Tm (PERSONAL - SIMULATED) Tj ET\n";
+  ops += "BT /F2 42 Tf 0.7071 -0.7071 0.7071 0.7071 70 300 Tm (PERSONAL - SIMULATED) Tj ET\n";
+  ops += "0 0 0 rg\n";
   let yy = TOP;
+  let zebra = 0;
+  let rowParity = false;
   for (const ln of linesArr) {
     const f = ln.bold ? "F2" : "F1";
     const t = ln.text.length > 112 ? ln.text.slice(0, 112) : ln.text;
-    ops += `BT /${f} ${ln.size} Tf 1 0 0 1 ${LEFT} ${yy.toFixed(1)} Tm (${esc(t)}) Tj ET\n`;
+    // zebra shade behind table rows (both lines of a two-line row share shade)
+    if (ln.grp && !ln.bold) {
+      if (/^\S/.test(ln.text)) rowParity = (zebra++ % 2 === 0);
+      if (rowParity) {
+        ops += `0.93 0.93 0.95 rg ${(LEFT - 4).toFixed(1)} ${(yy - 2.5).toFixed(1)} 532 ${(ln.size + 6).toFixed(1)} re f\n0 0 0 rg\n`;
+      }
+    }
+    // section band behind month + A/B titles
+    if (ln.bold && (ln.size >= 13 || ln.text.indexOf("A - ") === 0 || ln.text.indexOf("B - ") === 0)) {
+      const band = ln.text.indexOf("B - ") === 0 ? "0.99 0.90 0.90 rg" : "0.92 0.93 0.96 rg";
+      ops += `${band} ${(LEFT - 4).toFixed(1)} ${(yy - 2.5).toFixed(1)} 532 ${(ln.size + 6).toFixed(1)} re f\n0 0 0 rg\n`;
+    }
+    // red ink for the personal-use disclaimer + every simulated (B) title
+    const col = (ln.text.indexOf("PERSONAL USE ONLY") === 0 || ln.text.indexOf("B - ") === 0) ? "0.65 0 0 rg" : "0 0 0 rg";
+    ops += `BT /${f} ${ln.size} Tf ${col} 1 0 0 1 ${LEFT} ${yy.toFixed(1)} Tm (${esc(t)}) Tj ET\n`;
     yy -= ln.size + 3.2;
   }
-  ops += `BT /F1 8 Tf 1 0 0 1 ${LEFT} 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET\n`;
-  ops += `BT /F1 8 Tf 1 0 0 1 540 30 Tm (Page ${pi + 1} of ${nPages}) Tj ET\n`;
+  ops += `BT /F1 8 Tf 0 0 0 rg 1 0 0 1 ${LEFT} 30 Tm (Personal combined ledger - Jul-Sep 2026 - not a brokerage statement) Tj ET\n`;
+  ops += `BT /F1 8 Tf 0 0 0 rg 1 0 0 1 540 30 Tm (Page ${pi + 1} of ${nPages}) Tj ET\n`;
+  // red personal-use frame around the whole page
+  ops += "0.65 0.1 0.1 RG 1.6 w 22 22 568 748 re S\n0 0 0 RG\n";
   addObj(cNum, `<< /Length ${Buffer.byteLength(ops, "latin1")} >>\nstream\n${ops}endstream`);
 });
 
@@ -220,6 +269,6 @@ for (const d of [path.join(downloadsDir, "personal-combined-ledger-jul-sep-2026.
 const st = fs.statSync(outPdf);
 // verify: count paper rows actually emitted
 let emitted = 0;
-for (const pg of pages) for (const ln of pg) if (/^2026-\d\d-\d\d [A-Z]+ /.test(ln.text)) emitted += 1;
+for (const pg of pages) for (const ln of pg) if (/^2026-\d\d-\d\d \S+ /.test(ln.text)) emitted += 1;
 console.log(JSON.stringify({ pdf: outPdf, bytes: st.size, pages: nPages, paperRowsInFile: trades.length, paperRowsEmitted: emitted }, null, 2));
 if (emitted !== trades.length) { console.error(`MISSING ROWS: emitted ${emitted} of ${trades.length}`); process.exit(1); }

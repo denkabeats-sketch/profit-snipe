@@ -78,15 +78,15 @@ const schwabPeriods = [
     ytdDeposits: 2460.00, ytdWithdrawals: -42.00, ytdAppreciation: -1431.27,
     cashNote: "Cash $2.27 → $1,060.76 (+$1,058.49). Pending/open activity of ($1,044.55) settling 10/01 is NOT included in ending value.",
     transactions: [
-      { date: "09/02", category: "Purchase", action: "ASTS 09/04/2026 87.00 CALL — AST SPACEMOBILE INC $87 EXP 09/04/26", qty: "1.0000", price: "0.0100", charges: "0.51 (Commission $0.50 + Industry Fee $0.01)", amount: "-$1.51", realized: "-$1.51" },
-      { date: "09/08", category: "Other Activity", action: "Expired Short ASTS 09/04/2026 87.00 CALL — AST SPACEMOBILE INC $87 EXP 09/04/26", qty: "(1.0000)", price: "—", charges: "—", amount: "$0.00", realized: "—" },
-      { date: "09/30", category: "Deposit", action: "Funds Received — WIRED FUNDS RECEIVED", qty: "—", price: "—", charges: "—", amount: "+$1,060.00", realized: "—" },
+      { date: "09/02", category: "Purchase", action: "Buy", symbol: "ASTS 09/04/2026 87.00 C", description: "CALL AST SPACEMOBILE INC$87 EXP 09/04/26 — Commission $0.50; Industry Fee $0.01", qty: "1.0000", price: "0.0100", charges: "0.51", amount: "($1.51)", realized: "($1.51)" },
+      { date: "09/08", category: "Other Activity", action: "Expired Short", symbol: "ASTS 09/04/2026 87.00 C", description: "CALL AST SPACEMOBILE INC$87 EXP 09/04/26", qty: "(1.0000)", price: "—", charges: "—", amount: "$0.00", realized: "—" },
+      { date: "09/30", category: "Deposit", action: "Funds Received", symbol: "—", description: "WIRED FUNDS RECEIVED", qty: "—", price: "—", charges: "—", amount: "$1,060.00", realized: "—" },
     ],
     pending: [
-      { type: "Pending 09/30", action: "Purchase SPCX 01/21/2028 400.00 CALL — SPACE EX TECH SPACE", qty: "2.0000", market: "4.5400", limit: "—", settle: "10/01", amount: "($909.02)" },
-      { type: "Pending 09/30", action: "Purchase SPCX 11/20/2026 200.00 CALL — SPACE EX TECH SPACE", qty: "1.0000", market: "1.3700", limit: "—", settle: "10/01", amount: "($137.51)" },
-      { type: "Pending 09/30", action: "Purchase SPY 10/01/2026 754.00 PUT — STATE STREET SPDR S&P", qty: "1.0000", market: "0.1100", limit: "—", settle: "10/01", amount: "($11.51)" },
-      { type: "Pending 09/30", action: "Sale SPY 10/01/2026 754.00 PUT — STATE STREET SPDR S&P", qty: "1.0000", market: "0.1400", limit: "—", settle: "10/01", amount: "+$13.49" },
+      { type: "Pending", date: "09/30", action: "Purchase", symbol: "SPCX 01/21/2028 400.00 C", description: "CALL SPACE EX TECH SPACE", qty: "2.0000", market: "4.5400", limit: "—", settle: "10/01", expiry: "01/21/2028", amount: "($909.02)" },
+      { type: "Pending", date: "09/30", action: "Purchase", symbol: "SPCX 11/20/2026 200.00 C", description: "CALL SPACE EX TECH SPACE", qty: "1.0000", market: "1.3700", limit: "—", settle: "10/01", expiry: "11/20/2026", amount: "($137.51)" },
+      { type: "Pending", date: "09/30", action: "Purchase", symbol: "SPY 10/01/2026 754.00 P", description: "PUT STATE STREET SPDR S&P", qty: "1.0000", market: "0.1100", limit: "—", settle: "10/01", expiry: "10/01/2026", amount: "($11.51)" },
+      { type: "Pending", date: "09/30", action: "Sale", symbol: "SPY 10/01/2026 754.00 P", description: "PUT STATE STREET SPDR S&P", qty: "1.0000", market: "0.1400", limit: "—", settle: "10/01", expiry: "10/01/2026", amount: "$13.49" },
     ],
   },
 ];
@@ -126,10 +126,10 @@ function paperDesc(r) {
 
 function renderSchwabTable(p) {
   const txRows = p.transactions.length
-    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Description</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Charges</th><th class="num">Amount</th><th class="num">Realized</th></tr></thead><tbody>${p.transactions.map((t) => `<tr><td>${esc(t.date)}</td><td>${esc(t.category)}</td><td>${esc(t.action)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.price)}</td><td class="num">${esc(t.charges)}</td><td class="num">${esc(t.amount)}</td><td class="num">${esc(t.realized)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody>${p.transactions.map((t) => `<tr><td>${esc(t.date)}</td><td>${esc(t.category)}</td><td>${esc(t.action)}</td><td>${esc(t.symbol)}</td><td>${esc(t.description)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.price)}</td><td class="num">${esc(t.charges)}</td><td class="num">${esc(t.amount)}</td><td class="num">${esc(t.realized)}</td></tr>`).join("")}</tbody></table>`
     : `<div class="empty-state">No brokerage transactions this period — cash balance unchanged.</div>`;
   const pendRows = p.pending.length
-    ? `<table class="tx-table"><thead><tr><th>Type</th><th>Description</th><th class="num">Qty</th><th class="num">Market</th><th>Settle</th><th class="num">Amount</th></tr></thead><tbody>${p.pending.map((t) => `<tr><td>${esc(t.type)}</td><td>${esc(t.action)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.market)}</td><td>${esc(t.settle)}</td><td class="num">${esc(t.amount)}</td></tr>`).join("")}<tr class="total-row"><td colspan="5">Total pending (not included in ending value)</td><td class="num">($1,044.55)</td></tr></tbody></table>`
+    ? `<table class="tx-table"><thead><tr><th>Activity<br/>Type</th><th>Date</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Market Price/<br/>Rate per Share($)</th><th class="num">Limit<br/>Price($)</th><th>Settle/<br/>Payable Date</th><th>Expiration<br/>Date</th><th class="num">Amount($)</th></tr></thead><tbody>${p.pending.map((t) => `<tr><td>${esc(t.type)}</td><td>${esc(t.date)}</td><td>${esc(t.action)}</td><td>${esc(t.symbol)}</td><td>${esc(t.description)}</td><td class="num">${esc(t.qty)}</td><td class="num">${esc(t.market)}</td><td class="num">${esc(t.limit)}</td><td>${esc(t.settle)}</td><td>${esc(t.expiry)}</td><td class="num">${esc(t.amount)}</td></tr>`).join("")}<tr class="total-row"><td colspan="10">Total pending (not included in ending value)</td><td class="num">($1,044.55)</td></tr></tbody></table>`
     : `<div class="empty-state">No pending / open activity.</div>`;
   return `
   <div class="panel">
@@ -146,17 +146,28 @@ function renderSchwabTable(p) {
   </div>`;
 }
 
+function paperSymbol(r) {
+  const d = String(r.expiration || "");
+  const short = d.length >= 10 ? `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(2, 4)}` : d;
+  return `${r.symbol} ${short} ${r.long_strike}/${r.short_strike} ${String(r.option_type || "").slice(0, 1)}`;
+}
+
+function paperDescFull(r) {
+  return `${r.symbol} ${r.long_strike}/${r.short_strike} ${r.option_type} Debit Spread exp ${r.expiration} — Entry ${r.entry_price} → Exit ${r.exit_price} (${asNumber(r.pnl_pct) >= 0 ? "+" : ""}${asNumber(r.pnl_pct).toFixed(2)}%, ${usd(asNumber(r.dollar_pnl))}, ${r.exit_reason}, alert ${r.alert_id})`;
+}
+
 function renderPaperTable(p) {
   const txRows = p.rows.length
-    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Description (paper)</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">P&amp;L %</th><th class="num">P&amp;L $</th><th>Reason</th><th class="num">Alert</th></tr></thead><tbody>${p.rows.map((r) => `<tr><td>${esc(r.trade_date)}</td><td>${esc(paperDesc(r))}</td><td class="num">${esc(r.entry_price)}</td><td class="num">${esc(r.exit_price)}</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${asNumber(r.pnl_pct) >= 0 ? "+" : ""}${asNumber(r.pnl_pct).toFixed(2)}%</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td><td>${esc(r.exit_reason)}</td><td class="num">${esc(r.alert_id)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Action</th><th>Symbol/<br/>CUSIP</th><th>Description</th><th class="num">Quantity</th><th class="num">Price/Rate<br/>per Share($)</th><th class="num">Charges/<br/>Interest($)</th><th class="num">Amount($)</th><th class="num">Realized<br/>Gain/(Loss)($)</th></tr></thead><tbody>${p.rows.map((r) => `<tr class="paper-row"><td>${esc(r.trade_date)}</td><td>Paper Sim<br/>(simulated)</td><td>Debit spread<br/>buy-to-open,<br/>closed</td><td>${esc(paperSymbol(r))}</td><td>${esc(paperDescFull(r))}</td><td class="num">1</td><td class="num">${esc(r.entry_price)}</td><td class="num">—</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td><td class="num ${asNumber(r.dollar_pnl) >= 0 ? "pos" : "neg"}">${usd(asNumber(r.dollar_pnl))}</td></tr>`).join("")}</tbody></table>`
     : `<div class="empty-state">No tracked paper trades in this month — page kept for period alignment.</div>`;
   return `
-  <div class="panel">
-    <div class="panel-title">B &nbsp;·&nbsp; Paper-trade ledger (simulated) — ${esc(p.label)}</div>
+  <div class="panel paper-panel">
+    <div class="panel-title paper-title">B &nbsp;·&nbsp; Paper-trade ledger (SIMULATED — not broker fills) — ${esc(p.label)}</div>
     <table class="summary-table">
       <tr><td>Decisive paper closes</td><td class="num strong">${p.rows.length}</td><td>Paper P&amp;L</td><td class="num strong">${usd(p.totalPnl)}</td></tr>
       <tr><td>Win rate</td><td class="num strong">${p.winRate.toFixed(1)}%</td><td>Profit factor</td><td class="num strong">${p.profitFactor.toFixed(2)}x</td></tr>
       <tr><td>Gross gains</td><td class="num strong">${usd(p.grossGains)}</td><td>Gross losses</td><td class="num strong">-${usd(p.grossLosses).slice(1)}</td></tr>
+      <tr><td colspan="4" class="note-cell">Same columns as Section A for line-by-line comparison. Category is always “Paper Sim (simulated)”, Quantity is always 1 contract, Charges always —, Amount = Realized = simulated P&amp;L. Nothing here touched your Schwab cash.</td></tr>
     </table>
     <div class="sub-title">Paper transaction details (simulated — not broker fills)</div>
     ${txRows}
@@ -186,6 +197,9 @@ h1 { margin: 0; font-size: 24px; line-height: 1.15; }
 .banner { border: 1px solid #9ca3af; background: #f3f4f6; padding: 9px 12px; font-size: 11px; line-height: 1.5; }
 .panel { border: 1px solid #d1d5db; }
 .panel-title { padding: 8px 10px; background: #f9fafb; border-bottom: 1px solid #d1d5db; font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+.paper-panel { border: 2px solid #991b1b; }
+.paper-title { background: #fef2f2; color: #7f1d1d; border-bottom: 1px solid #991b1b; }
+.paper-row td { border-left: 3px solid #fca5a5; }
 .sub-title { padding: 10px 10px 4px; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #374151; }
 .summary-table, .tx-table { width: 100%; border-collapse: collapse; }
 .summary-table td { border-bottom: 1px solid #e5e7eb; padding: 7px 10px; font-size: 12px; }
@@ -255,18 +269,19 @@ fs.writeFileSync(outputHtml, html, "utf8");
 try { fs.writeFileSync(downloadHtml, html, "utf8"); } catch {}
 try { fs.writeFileSync(desktopHtml, html, "utf8"); } catch {}
 
-// Combined machine-readable CSV: source column keeps real vs paper separate.
-const csvLines = ["source,trade_date,symbol,option_type,strategy,long_strike,short_strike,expiration,entry_price,exit_price,pnl_pct,dollar_pnl,status,exit_reason,alert_id,notes"];
+// Combined machine-readable CSV: same Schwab columns as the tables, source keeps real vs paper separate.
+const csvLines = ["source,date,category,action,symbol,description,quantity,price,charges,amount,realized,expiry,alert_id,notes"];
+const q = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
 for (const p of schwabPeriods) {
   for (const t of p.transactions) {
-    csvLines.push(["SCHWAB_REAL", t.date, `"${t.action.replaceAll('"', '""')}"`, "", "", "", "", "", "", "", "", t.amount, "", t.category, "", `"${t.charges.replaceAll('"', '""')}"`].join(","));
+    csvLines.push(["SCHWAB_REAL", t.date, q(t.category), q(t.action), q(t.symbol), q(t.description), t.qty, t.price, t.charges, t.amount, t.realized, "", "", q("real broker fill")].join(","));
   }
   for (const t of p.pending) {
-    csvLines.push(["SCHWAB_PENDING", "2026-09-30", `"${t.action.replaceAll('"', '""')} (settle ${t.settle})"`, "", "", "", "", "", t.market, "", "", t.amount, "", "PENDING", "", `""`].join(","));
+    csvLines.push(["SCHWAB_PENDING", t.date, "Pending", q(t.action), q(t.symbol), q(t.description), t.qty, t.market, "", t.amount, "", t.expiry, "", q(`limit ${t.limit}; settle ${t.settle}; not in ending value`)].join(","));
   }
 }
 for (const r of trades) {
-  csvLines.push(["PAPER_SIM", r.trade_date, r.symbol, r.option_type, r.strategy, r.long_strike, r.short_strike, r.expiration, r.entry_price, r.exit_price, r.pnl_pct, r.dollar_pnl, r.status, r.exit_reason, r.alert_id, `"1 contract; simulated, not a broker fill"`].join(","));
+  csvLines.push(["PAPER_SIM", r.trade_date, "Paper Sim (simulated)", "Debit spread buy-to-open, closed", q(paperSymbol(r)), q(paperDescFull(r)), 1, r.entry_price, "", usd(asNumber(r.dollar_pnl)), usd(asNumber(r.dollar_pnl)), "", r.alert_id, q("1 contract; simulated, not a broker fill")].join(","));
 }
 fs.writeFileSync(outputCsv, csvLines.join("\n"), "utf8");
 
