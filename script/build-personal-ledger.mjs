@@ -170,7 +170,7 @@ function renderPaperTable(p) {
       <tr><td colspan="4" class="note-cell">Same columns as Section A for line-by-line comparison. Category is always “Paper Sim (simulated)”, Quantity is always 1 contract, Charges always —, Amount = Realized = simulated P&amp;L. Nothing here touched your Schwab cash.</td></tr>
     </table>
     <div class="sub-title">Paper transaction details (simulated — not broker fills)</div>
-    ${txRows}
+    <div class="paper-tx-wrap">${txRows}</div>
   </div>`;
 }
 
@@ -200,6 +200,12 @@ h1 { margin: 0; font-size: 24px; line-height: 1.15; }
 .paper-panel { border: 2px solid #991b1b; }
 .paper-title { background: #fef2f2; color: #7f1d1d; border-bottom: 1px solid #991b1b; }
 .paper-row td { border-left: 3px solid #fca5a5; }
+.paper-tx-wrap {
+  position: relative;
+  background-image: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="340" height="340"><text x="50%" y="52%" transform="rotate(-28 170 170)" text-anchor="middle" font-family="Arial, sans-serif" font-size="34" font-weight="bold" letter-spacing="4" fill="%23991b1b" fill-opacity="0.08">SIMULATED</text></svg>');
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
 .sub-title { padding: 10px 10px 4px; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #374151; }
 .summary-table, .tx-table { width: 100%; border-collapse: collapse; }
 .summary-table td { border-bottom: 1px solid #e5e7eb; padding: 7px 10px; font-size: 12px; }
