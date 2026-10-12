@@ -1,17 +1,11 @@
 /**
- * Pre-flight verify: tracker repricing must have at least one real price path
- * for open positions (Polygon NBBO/last, or Schwab after OAuth with stored tokens).
- * Exit 1 = would all pin flat for sampled opens — do not ship or tell user "done" without fixing.
+ * Pre-flight verify: tracker repricing must have Schwab OAuth tokens when open positions exist.
+ * Exit 1 = open positions exist but no stored Schwab tokens — repricing will pin flat.
  */
 import "dotenv/config";
 import pg from "pg";
 
 const { Pool } = pg;
-
-function nn(v) {
-  const x = Number(v);
-  return Number.isFinite(x) ? x : NaN;
-}
 
 function occ(symbol, strike, exp, optType) {
   const m = String(exp || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -29,23 +23,14 @@ function occToSchwabSymbol(occTicker) {
   return `${m[1].toUpperCase().padEnd(6, " ")}${m[2]}`;
 }
 
-/** Same idea as server routes: exit mark = mid/bid from NBBO, else last_trade. */
-function productionExitMarkFromPolygonSnapshot(z) {
-  if (!z) return 0;
-  const q = z.last_quote ?? {};
-  const bid = nn(q.bid ?? q.bid_price ?? q.bp);
-  const ask = nn(q.ask ?? q.ask_price ?? q.ap);
-  const hasNbbo =
-    (Number.isFinite(bid) && bid > 0) || (Number.isFinite(ask) && ask > 0);
-  if (hasNbbo) {
-    const mid =
-      Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
-        ? (bid + ask) / 2
-        : NaN;
-    if (Number.isFinite(mid) && mid > 0) return mid;
-    if (Number.isFinite(bid) && bid > 0) return bid;
-  }
-  const last = nn(z.last_trade?.price ?? z.last_trade?.p);
+function exitMarkFromSchwabQuoteNode(node) {
+  if (!node || typeof node !== "object") return 0;
+  const q = node.quote ?? node.regular ?? node.extended ?? node;
+  const bid = Number(q.bidPrice ?? q.bid ?? q.bestBidPrice);
+  const ask = Number(q.askPrice ?? q.ask ?? q.bestAskPrice);
+  const last = Number(q.lastPrice ?? q.last ?? q.mark ?? q.markPrice);
+  if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) return (bid + ask) / 2;
+  if (Number.isFinite(bid) && bid > 0) return bid;
   if (Number.isFinite(last) && last > 0) return last;
   return 0;
 }
@@ -53,20 +38,19 @@ function productionExitMarkFromPolygonSnapshot(z) {
 async function main() {
   const issues = [];
   if (!process.env.DATABASE_URL) issues.push("DATABASE_URL missing");
-  if (!process.env.POLYGON_API_KEY) issues.push("POLYGON_API_KEY missing");
 
   let schwabTokenUsers = 0;
   let schwabQuoteProbe = { ok: false, status: null, note: "no persisted Schwab tokens" };
   let openCount = 0;
   let sampled = 0;
-  let polygonNonZeroMarks = 0;
-  let allPolygonZero = true;
+  let schwabNonZeroMarks = 0;
+  let allSchwabZero = true;
 
   if (!issues.length) {
     const pool = new Pool({ connectionString: process.env.DATABASE_URL });
     try {
       const tokRows = await pool.query(
-      "select key from app_runtime_state where key like 'schwab_tokens_user_%' limit 50",
+        "select key from app_runtime_state where key like 'schwab_tokens_user_%' limit 50",
       );
       schwabTokenUsers = tokRows.rowCount ?? 0;
 
@@ -79,40 +63,45 @@ async function main() {
       `);
       openCount = opens.rowCount ?? 0;
 
-      const key = process.env.POLYGON_API_KEY;
-      for (const r of opens.rows) {
-        sampled++;
-        const t = occ(r.symbol, r.strike_price, r.expiration_date, r.option_type);
-        if (!t) continue;
-        const url = `https://api.polygon.io/v3/snapshot/options/${encodeURIComponent(r.symbol)}/${encodeURIComponent(t)}?apiKey=${key}`;
-        let mark = 0;
-        try {
-          const res = await fetch(url, { headers: { "User-Agent": "ProfitSnipeVerify/1.0" } });
-          if (res.ok) {
-            const js = await res.json();
-            const z = Array.isArray(js.results) ? js.results[0] : js.results;
-            mark = productionExitMarkFromPolygonSnapshot(z);
-          }
-        } catch {
-          /* ignore */
-        }
-        if (mark > 0) {
-          polygonNonZeroMarks++;
-          allPolygonZero = false;
-        }
-      }
-
-      if (schwabTokenUsers > 0 && opens.rows.length > 0) {
+      let accessToken = "";
+      if (schwabTokenUsers > 0) {
         const firstTok = await pool.query(
           "select value from app_runtime_state where key like 'schwab_tokens_user_%' limit 1",
         );
-        let accessToken = "";
         try {
           const parsed = JSON.parse(String(firstTok.rows[0]?.value ?? "{}"));
           accessToken = String(parsed.accessToken ?? "");
         } catch {
           accessToken = "";
         }
+      }
+
+      for (const r of opens.rows) {
+        sampled++;
+        const t = occ(r.symbol, r.strike_price, r.expiration_date, r.option_type);
+        if (!t || !accessToken) continue;
+        const schSym = occToSchwabSymbol(t);
+        if (!schSym) continue;
+        const qUrl = `https://api.schwabapi.com/marketdata/v1/quotes?symbols=${encodeURIComponent(schSym)}`;
+        try {
+          const resp = await fetch(qUrl, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          });
+          if (resp.ok) {
+            const js = await resp.json();
+            const entry = js[schSym.trim()] ?? Object.values(js).find((v) => v && typeof v === "object") ?? null;
+            const mark = exitMarkFromSchwabQuoteNode(entry);
+            if (mark > 0) {
+              schwabNonZeroMarks++;
+              allSchwabZero = false;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      if (schwabTokenUsers > 0 && opens.rows.length > 0) {
         const r0 = opens.rows[0];
         const occT = occ(r0.symbol, r0.strike_price, r0.expiration_date, r0.option_type);
         const schSym = occT ? occToSchwabSymbol(occT) : null;
@@ -140,24 +129,20 @@ async function main() {
     issues,
     openPositionCount: openCount,
     sampledOpenRows: sampled,
-    polygonNonZeroExitMarksInSample: polygonNonZeroMarks,
+    schwabNonZeroExitMarksInSample: schwabNonZeroMarks,
     schwabPersistedUserCount: schwabTokenUsers,
     schwabMarketDataProbe: schwabQuoteProbe,
     interpretation:
-      schwabTokenUsers === 0 && openCount > 0 && allPolygonZero
-        ? "FAIL: no stored Schwab tokens and Polygon gave no NBBO/last for sampled opens — UI will pin FLAT until reconnect or data returns."
-        : schwabTokenUsers > 0 && !schwabQuoteProbe.ok
-          ? "WARN: tokens exist but Schwab quotes probe failed — refresh OAuth or check entitlement."
-          : "PASS or partial: at least one price path should work for repricing.",
+      schwabTokenUsers === 0 && openCount > 0
+        ? "FAIL: no stored Schwab tokens — open positions will pin FLAT until OAuth reconnect."
+        : schwabTokenUsers > 0 && openCount > 0 && allSchwabZero
+          ? "WARN: tokens exist but sampled Schwab quotes returned no usable marks — check entitlement or market hours."
+          : "PASS or partial: Schwab repricing path should work for open positions.",
   };
 
   console.log(JSON.stringify(report, null, 2));
 
-  const fail =
-    issues.length > 0 ||
-    (openCount > 0 &&
-      allPolygonZero &&
-      schwabTokenUsers === 0);
+  const fail = issues.length > 0 || (openCount > 0 && schwabTokenUsers === 0);
 
   process.exit(fail ? 1 : 0);
 }

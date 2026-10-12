@@ -69,7 +69,32 @@ export function debitSpreadMidNet(longLeg: SpreadLegQuote, shortLeg: SpreadLegQu
   const sell = legMid(shortLeg?.bid, shortLeg?.ask);
   if (buy == null || sell == null) return null;
   const net = buy - sell;
-  return net > 0 ? net : null;
+  if (!Number.isFinite(net)) return null;
+  // Allow 0 and small/negative marks — treating net <= 0 as "no quote" caused flat PnL and missed stops.
+  return net;
+}
+
+/** Intrinsic value of a vertical debit spread at expiry (or spot mark). */
+export function debitSpreadIntrinsicAtSpot(input: {
+  spot: number;
+  longStrike: number;
+  shortStrike: number;
+  isCall: boolean;
+}): number {
+  const spot = Number(input.spot);
+  const longK = Number(input.longStrike);
+  const shortK = Number(input.shortStrike);
+  if (!Number.isFinite(spot) || !Number.isFinite(longK) || !Number.isFinite(shortK)) return 0;
+  const width = spreadWidthUsd(longK, shortK);
+  const longLeg = input.isCall
+    ? Math.max(spot - longK, 0)
+    : Math.max(longK - spot, 0);
+  const shortLeg = input.isCall
+    ? Math.max(spot - shortK, 0)
+    : Math.max(shortK - spot, 0);
+  const net = longLeg - shortLeg;
+  if (!Number.isFinite(net)) return 0;
+  return Math.max(0, Math.min(width, net));
 }
 
 /** Mark-to-market for an open debit spread: long bid − short ask (natural exit). */

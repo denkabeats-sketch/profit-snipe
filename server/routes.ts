@@ -37,6 +37,7 @@ import {
   debitSpreadLiveMark,
   debitSpreadJournalMark,
   debitSpreadRepriceMark,
+  debitSpreadIntrinsicAtSpot,
   validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
@@ -1214,6 +1215,8 @@ console.warn(
     `schwabTraderApp=${SCHWAB_TRADER_APP_KIND} schwabTraderClientId=${maskSchwabClientId(SCHWAB_TRADER_OAUTH.clientId)} ` +
     `schwabTraderRedirect=${SCHWAB_TRADER_OAUTH.redirectUri || "(unset)"} schwabOrderContracts=${SCHWAB_ORDER_CONTRACTS}`,
 );
+/** Off: alerts and quotes stay on. No paper fills and no Schwab order dispatch. */
+const BROKER_ORDER_DISPATCH_ENABLED = false;
 
 type PaperOrder = {
   id: string;
@@ -2232,7 +2235,7 @@ async function recordPaperCloseFromPosition(params: {
   symbol: string;
   exitPremium: number;
 }) {
-  if (BROKER_MODE !== "paper" || LIVE_SCHWAB_ORDERS_ENABLED) return;
+  if (!BROKER_ORDER_DISPATCH_ENABLED || BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS || LIVE_SCHWAB_ORDERS_ENABLED) return;
   const alertId = Number(params.sourceAlertId);
   const fill = Number(params.exitPremium);
   if (!Number.isFinite(alertId) || alertId <= 0) return;
@@ -2284,6 +2287,7 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   console.warn(
     `BROKER_ORDER_ATTEMPT alert=${alert.id} symbol=${alert.symbol} mode=${BROKER_MODE} live=${LIVE_SCHWAB_ORDERS_ENABLED}`,
   );
+  if (!BROKER_ORDER_DISPATCH_ENABLED || BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS || LIVE_SCHWAB_ORDERS_ENABLED) return;
   const [meta] = await db
     .select({
       premium: optionTrades.premium,
@@ -7474,12 +7478,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Paper order simulation endpoint: records simulated fills only.
   app.post("/api/broker/orders", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
+    if (!BROKER_ORDER_DISPATCH_ENABLED) {
+      return res.status(403).json({
+        message: "Order dispatch is disconnected. Alerts still run; no order is sent to Schwab or the paper book.",
+      });
+    }
     if (LIVE_SCHWAB_ORDERS_ENABLED) {
       return res.status(403).json({
         message: "Live Schwab mode — orders submit automatically from alerts, not via this endpoint.",
       });
     }
-    if (BROKER_MODE !== "paper") {
+    if (BROKER_MODE !== "paper" || ALLOW_LIVE_ORDERS) {
       return res.status(403).json({
         message: "Paper order simulation only. Set BROKER_MODE=paper for manual simulated orders.",
       });
@@ -7660,6 +7669,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             const { currentPremium, pnlPct, fromLive } = await repriceOptionPositionAsync({
               id: Number(pos.id),
               alertId: pos.alertId,
+              strategy: pos.strategy != null ? String(pos.strategy) : null,
               entryPrice: pos.entryPrice != null ? String(pos.entryPrice) : null,
               strikePrice: pos.strikePrice != null ? String(pos.strikePrice) : null,
               optionIV: pos.optionIV != null ? String(pos.optionIV) : null,
@@ -7716,8 +7726,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.post("/api/broker/orders/sync-today", async (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
-    if (BROKER_MODE !== "paper") {
-      return res.status(400).json({ message: "sync-today is only available in paper mode" });
+    if (!BROKER_ORDER_DISPATCH_ENABLED || BROKER_MODE !== "paper") {
+      return res.status(403).json({ message: "Order dispatch is disconnected. Today's paper-order sync is off." });
     }
     try {
       const date = selectedBacktestDate(req.body?.date ?? req.query?.date);
@@ -8937,6 +8947,11 @@ async function buildEmitTradeWithExecution(
         if (q.ask != null && q.ask > 0) return q.ask;
         return null;
       }
+      if (mode === "spread_sell") {
+        if (q.bid != null && q.bid > 0) return q.bid;
+        if (q.last != null && q.last > 0) return q.last;
+        return null;
+      }
       // Exit is a sell-to-close, so it prices at the bid. No last-trade or day-close
       // substitution — a print from earlier is not a price we can exit at now.
       if (q.bid != null && q.bid > 0) return q.bid;
@@ -9615,14 +9630,49 @@ async function buildEmitTradeWithExecution(
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
         if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
+          const symbol = String(pos.symbol ?? "").toUpperCase();
+          const strikeNum = toQuoteNum(pos.strikePrice);
+          const shortStrikeNum = toQuoteNum(pos.shortStrikePrice);
+          const spot = livePrices[symbol] ?? null;
+          const isCall = String(pos.optionType ?? "").toUpperCase().startsWith("C");
+          const stratExpired = String(pos.strategy ?? "").toUpperCase();
+          const isSpreadExpired =
+            stratExpired === "DEBIT_SPREAD" ||
+            (pos.shortStrikePrice != null && String(pos.shortStrikePrice).trim() !== "") ||
+            (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
+          let shortKExpired = Number.isFinite(shortStrikeNum) && shortStrikeNum > 0 ? shortStrikeNum : null;
+          if (shortKExpired == null && pos.id != null) {
+            shortKExpired = liveDebitSpreadShortKByPositionId.get(Number(pos.id)) ?? null;
+          }
+          const intrinsic =
+            isSpreadExpired &&
+            Number.isFinite(strikeNum) &&
+            strikeNum > 0 &&
+            shortKExpired != null &&
+            spot != null
+              ? debitSpreadIntrinsicAtSpot({
+                  spot,
+                  longStrike: strikeNum,
+                  shortStrike: shortKExpired,
+                  isCall,
+                })
+              : Number.isFinite(strikeNum) && strikeNum > 0 && spot != null
+                ? Math.max(isCall ? spot - strikeNum : strikeNum - spot, 0)
+                : 0;
+          const entryNum = toQuoteNum(pos.entryPrice);
+          const pnlPctExpired =
+            Number.isFinite(entryNum) && entryNum > 0
+              ? ((intrinsic - entryNum) / entryNum) * 100
+              : 0;
+          const expiredExitPremium = Number.isFinite(intrinsic) && intrinsic > 0 ? intrinsic : 0.01;
           await closePositionWithBrokerExit({
             pos: pos as any,
-            exitStr: "0.00",
-            pnlStr: "0.00",
+            exitStr: intrinsic.toFixed(2),
+            pnlStr: pnlPctExpired.toFixed(2),
             exitReason: "EXPIRED",
-            exitPremium: 0.01,
+            exitPremium: expiredExitPremium,
             now,
-            triggerLog: `POSITION_EXPIRED id=${pos.id} symbol=${pos.symbol}`,
+            triggerLog: `POSITION_EXPIRED id=${pos.id} symbol=${pos.symbol} intrinsic=${intrinsic.toFixed(2)}`,
           });
           continue;
         }
