@@ -61,6 +61,7 @@ import {
   passesLiveQualityEmitGate,
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
+  LIVE_EMIT_SYMBOL_BLOCKLIST,
 } from "@shared/scanner-filters";
 import {
   SCANNER_MAX_CLOSED_BAR_AGE_MS,
@@ -2251,6 +2252,91 @@ async function setRuntimeStateValue(key: string, value: string): Promise<void> {
   `);
 }
 
+/** Hide a live alert + OPEN tracker row when Schwab never fills (rejected / submit fail). */
+async function dropUnfilledLiveTracker(alertId: number, reason: string): Promise<void> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  const id = Number(alertId);
+  if (!Number.isFinite(id) || id <= 0) return;
+  try {
+    const closed = await db
+      .update(backtestPositions)
+      .set({
+        status: "CLOSED",
+        exitReason: "VOID",
+        exitTime: new Date(),
+        pnlPct: "0",
+      })
+      .where(and(eq(backtestPositions.alertId, id), eq(backtestPositions.status, "OPEN")))
+      .returning({ id: backtestPositions.id });
+    await db.update(optionTrades).set({ archived: true }).where(eq(optionTrades.id, id));
+    console.warn(
+      `TRACKER_DROP_UNFILLED alert=${id} reason=${reason} voided=${closed.length}`,
+    );
+  } catch (e) {
+    console.error(`TRACKER_DROP_UNFILLED_FAIL alert=${id} ${(e as Error).message}`);
+  }
+}
+
+function isUnfilledBrokerStatus(status: string | null | undefined): boolean {
+  return SCHWAB_REJECTED_ORDER_STATUSES.has(String(status ?? "").toUpperCase());
+}
+
+/** True when Schwab never accepted/filled this alert — do not keep it on the live tracker. */
+async function liveBrokerDidNotFill(alertId: number): Promise<boolean> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return false;
+  const rows = await db
+    .select({ status: brokerPaperOrders.status })
+    .from(brokerPaperOrders)
+    .where(eq(brokerPaperOrders.sourceAlertId, alertId));
+  if (rows.length === 0) return true;
+  let filled = false;
+  let unfilled = false;
+  for (const row of rows) {
+    const st = String(row.status ?? "").toUpperCase();
+    if (st === "FILLED") filled = true;
+    if (isUnfilledBrokerStatus(st)) unfilled = true;
+  }
+  return unfilled && !filled;
+}
+
+async function sweepUnfilledOpenTracker<T extends { alertId?: number | null }>(
+  open: T[],
+): Promise<T[]> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED || open.length === 0) return open;
+  const alertIds = [
+    ...new Set(
+      open.map((p) => Number(p.alertId)).filter((id) => Number.isFinite(id) && id > 0),
+    ),
+  ];
+  if (alertIds.length === 0) return open;
+  const rows = await db
+    .select({
+      sourceAlertId: brokerPaperOrders.sourceAlertId,
+      status: brokerPaperOrders.status,
+    })
+    .from(brokerPaperOrders)
+    .where(inArray(brokerPaperOrders.sourceAlertId, alertIds));
+  const byAlert = new Map<number, { filled: boolean; unfilled: boolean }>();
+  for (const row of rows) {
+    const id = Number(row.sourceAlertId);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    const rec = byAlert.get(id) ?? { filled: false, unfilled: false };
+    const st = String(row.status ?? "").toUpperCase();
+    if (st === "FILLED") rec.filled = true;
+    if (isUnfilledBrokerStatus(st)) rec.unfilled = true;
+    byAlert.set(id, rec);
+  }
+  const dropIds = new Set<number>();
+  for (const [id, rec] of byAlert) {
+    if (rec.unfilled && !rec.filled) dropIds.add(id);
+  }
+  if (dropIds.size === 0) return open;
+  for (const id of dropIds) {
+    await dropUnfilledLiveTracker(id, "monitor_sweep_unfilled");
+  }
+  return open.filter((p) => !dropIds.has(Number(p.alertId)));
+}
+
 async function recordPaperCloseFromPosition(params: {
   sourceAlertId: number;
   symbol: string;
@@ -2426,30 +2512,33 @@ async function maybeAutoPaperOrderFromAlert(alert: {
         console.warn(
           `SCHWAB_AUTO_ORDER alert=${alert.id} ok=true orderId=${result.orderId} status=${result.status} limit=${result.limitPrice}`,
         );
-        void (async () => {
-          for (let i = 0; i < 4; i++) {
-            await new Promise<void>((r) => setTimeout(r, 1000));
-            const polled = await fetchSchwabOrderStatus(userId, result.orderId);
-            if (!polled) continue;
-            if (polled.rejected || polled.filled) {
-              await db
-                .update(brokerPaperOrders)
-                .set({ status: polled.rejected ? "REJECTED" : "FILLED" })
-                .where(eq(brokerPaperOrders.id, result.orderId));
-              console.warn(
-                `SCHWAB_ORDER_POLL alert=${alert.id} orderId=${result.orderId} status=${polled.status}`,
-              );
-              break;
+        for (let i = 0; i < 4; i++) {
+          await new Promise<void>((r) => setTimeout(r, 1000));
+          const polled = await fetchSchwabOrderStatus(userId, result.orderId);
+          if (!polled) continue;
+          if (polled.rejected || polled.filled) {
+            await db
+              .update(brokerPaperOrders)
+              .set({ status: polled.rejected ? "REJECTED" : "FILLED" })
+              .where(eq(brokerPaperOrders.id, result.orderId));
+            console.warn(
+              `SCHWAB_ORDER_POLL alert=${alert.id} orderId=${result.orderId} status=${polled.status}`,
+            );
+            if (polled.rejected) {
+              await dropUnfilledLiveTracker(alert.id, `schwab_rejected:${polled.status}`);
             }
+            break;
           }
-        })();
+        }
       } else {
         console.error(
           `SCHWAB_AUTO_ORDER alert=${alert.id} ok=false status=${result.status} detail=${result.detail ?? ""}`,
         );
+        await dropUnfilledLiveTracker(alert.id, `submit_failed:${result.status}`);
       }
     } catch (e) {
       console.error(`SCHWAB_AUTO_ORDER_FAIL alert=${alert.id} ${(e as Error).message}`);
+      await dropUnfilledLiveTracker(alert.id, "submit_exception");
     }
     return;
   }
@@ -5594,7 +5683,9 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }
   }
 
-  const activeSymbols = SYMBOLS.filter((s) => getOrbBoundsForScanner(s) != null);
+  const activeSymbols = SYMBOLS.filter(
+    (s) => getOrbBoundsForScanner(s) != null && !LIVE_EMIT_SYMBOL_BLOCKLIST.has(s),
+  );
   if (activeSymbols.length === 0) {
     if (Date.now() % 60000 < 20000) console.log("⚠️ generateQualifiedTrades: 0 active symbols (no ORB bounds yet)");
     return [];
@@ -8565,7 +8656,7 @@ async function buildEmitTradeWithExecution(
     const positionExpiry =
       usedDebitSpread && spreadCommitExpiry ? spreadCommitExpiry : trade.expirationDate;
 
-    void maybeAutoPaperOrderFromAlert({
+    await maybeAutoPaperOrderFromAlert({
       id: inserted.id,
       symbol: trade.symbol,
       premium: entryPremium,
@@ -8576,6 +8667,10 @@ async function buildEmitTradeWithExecution(
       optionType: trade.optionType,
       contracts: contractQty,
     });
+    if (await liveBrokerDidNotFill(inserted.id)) {
+      await dropUnfilledLiveTracker(inserted.id, "schwab_unfilled");
+      return true;
+    }
 
     void appendTradeToSheet([
       trade.symbol,
@@ -8748,6 +8843,10 @@ async function buildEmitTradeWithExecution(
         const ranked = computeLiveSignalScore(trade, atMs);
         const emitSym = String(trade.symbol ?? "").toUpperCase();
         const emitDir = String(trade.optionType ?? "").toUpperCase().startsWith("P") ? "P" : "C";
+        if (LIVE_EMIT_SYMBOL_BLOCKLIST.has(emitSym)) {
+          bumpReject("symbol_blocked", emitSym);
+          continue;
+        }
         if (openSymDirKeys.has(`${emitSym}_${emitDir}`)) {
           bumpReject("open_position", emitSym);
           console.warn(
@@ -9606,7 +9705,7 @@ async function buildEmitTradeWithExecution(
     backtestMonitorRunning = true;
     try {
       await updateRealPriceState();
-      let open = await storage.getOpenBacktestPositions();
+      let open = await sweepUnfilledOpenTracker(await storage.getOpenBacktestPositions());
       if (open.length === 0) {
         // No open positions — drop any leftover peak entries from prior closes.
         for (const k of Object.keys(peakPnlByPosId)) delete peakPnlByPosId[Number(k)];
