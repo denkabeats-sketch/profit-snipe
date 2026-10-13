@@ -1803,6 +1803,7 @@ function isGtcProtectiveOrderType(orderType: string | null | undefined): boolean
 }
 
 const gtcProtectiveLastAttemptMs = new Map<number, number>();
+const gtcStopVerifyMs = new Map<number, number>();
 const gtcProtectiveInFlight = new Set<number>();
 
 async function postSchwabJsonOrder(input: {
@@ -1961,7 +1962,31 @@ async function ensureSchwabGtcProtectives(input: {
   const stopMatches =
     currentStopPx != null && Math.abs(currentStopPx - desired.credit) < 0.025;
 
-  if (liveProfit.length === 0 && liveStops.length > 0 && stopMatches) return;
+  if (liveProfit.length === 0 && liveStops.length > 0 && stopMatches) {
+    const lastVerify = gtcStopVerifyMs.get(alertId) ?? 0;
+    if (Date.now() - lastVerify < 20_000) return;
+    gtcStopVerifyMs.set(alertId, Date.now());
+    let stillWorking = false;
+    for (const st of liveStops) {
+      if (!/^\d+$/.test(String(st.id))) continue;
+      const polled = await fetchSchwabOrderStatus(input.userId, String(st.id));
+      if (!polled || (!polled.rejected && !polled.filled)) {
+        stillWorking = true;
+        if (polled?.status && polled.status !== String(st.status ?? "").toUpperCase()) {
+          await db
+            .update(brokerPaperOrders)
+            .set({ status: polled.status })
+            .where(eq(brokerPaperOrders.id, String(st.id)));
+        }
+      } else if (polled.rejected) {
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "REJECTED" })
+          .where(eq(brokerPaperOrders.id, String(st.id)));
+      }
+    }
+    if (stillWorking) return;
+  }
 
   const now = Date.now();
   const last = gtcProtectiveLastAttemptMs.get(alertId) ?? 0;
@@ -1990,44 +2015,50 @@ async function ensureSchwabGtcProtectives(input: {
     const legs = schwabVerticalCloseLegs({ ...input, quantity: qty });
     const limitFloor = schwabOrderPrice(Math.max(0.01, desired.credit - 0.05));
 
+    const stopLegs = legs.orderLegCollection;
     const attempts: Array<{ label: string; body: Record<string, unknown> }> = [
-      {
-        label: "gtc_stop",
-        body: {
-          orderType: "STOP",
-          session: "NORMAL",
-          duration: "GOOD_TILL_CANCEL",
-          stopPrice: desired.credit,
-          orderStrategyType: "SINGLE",
-          complexOrderStrategyType: "VERTICAL",
-          orderLegCollection: legs.orderLegCollection,
-        },
-      },
       {
         label: "gtc_stop_limit",
         body: {
-          orderType: "STOP_LIMIT",
           session: "NORMAL",
           duration: "GOOD_TILL_CANCEL",
+          orderType: "STOP_LIMIT",
           stopPrice: desired.credit,
           price: limitFloor,
+          stopType: "STANDARD",
           orderStrategyType: "SINGLE",
           complexOrderStrategyType: "VERTICAL",
-          orderLegCollection: legs.orderLegCollection,
+          quantity: qty,
+          orderLegCollection: stopLegs,
         },
       },
       {
-        label: "gtc_trailing_stop",
+        label: "gtc_stop",
         body: {
-          orderType: "TRAILING_STOP",
           session: "NORMAL",
           duration: "GOOD_TILL_CANCEL",
-          stopPriceLinkBasis: "MARK",
-          stopPriceLinkType: "VALUE",
-          stopPriceOffset: schwabOrderPrice(Math.max(0.01, entry - desired.credit)),
+          orderType: "STOP",
+          stopPrice: desired.credit,
+          price: limitFloor,
+          stopType: "STANDARD",
           orderStrategyType: "SINGLE",
           complexOrderStrategyType: "VERTICAL",
-          orderLegCollection: legs.orderLegCollection,
+          quantity: qty,
+          orderLegCollection: stopLegs,
+        },
+      },
+      {
+        label: "gtc_stop_mark",
+        body: {
+          session: "NORMAL",
+          duration: "GOOD_TILL_CANCEL",
+          orderType: "STOP",
+          stopPrice: desired.credit,
+          stopType: "MARK",
+          orderStrategyType: "SINGLE",
+          complexOrderStrategyType: "VERTICAL",
+          quantity: qty,
+          orderLegCollection: stopLegs,
         },
       },
     ];
