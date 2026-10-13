@@ -100,7 +100,7 @@ export const MIN_TRADES_TARGET = 20;      // minimum real trades per symbol for 
 // deteriorating.
 const SAFETY_NET_SYMBOLS = new Set<string>([
   "APP",  // full safety net (wins + flats)
-  "AMD", "SPY", "QCOM", "META", "MU", "MCD", "TSLA", "ARM",
+  "AMD", "META", "MU", "MCD", "TSLA", "ARM",
   "GE", "NFLX", "DIS", "AMAT", "PLTR", "ABNB",
   "CRWD", "SHOP", "HD", "NET", "AVGO",
 ]);

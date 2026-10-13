@@ -6,12 +6,11 @@ export const COND_MIN_PREMIUM = 1.0;
 /**
  * Minimum mid net debit for a debit spread to open/emit (spread builder + emit gate).
  *
- * Live book Aug 3 – Oct 7 2026 (188 closed): spreads built at the old $1.00 floor with a mid of
- * $1.00–$1.19 went 52W/45L (54%) and carried 45 of the 67 losses. Mid ≥ $1.20 went 69W/22L (76%).
- * The builder walks short strikes until mid clears this floor, so raising it widens the vertical
- * instead of starving the book.
+ * Live book Aug 3 – Oct 7 2026: mid $1.00–$1.09 went 30W/33L (48%). Mid ≥ $1.10 went 91W/34L (73%).
+ * $1.20 starved live IWM/ETF quotes (spread_quote_required all morning). Builder walks short
+ * strikes until mid clears this floor.
  */
-export const LIVE_SPREAD_MIN_NET_DEBIT = 1.2;
+export const LIVE_SPREAD_MIN_NET_DEBIT = 1.1;
 
 /**
  * Emit blocklist — tickers that lost money over the full live book (Aug–Oct 2026):
@@ -73,13 +72,13 @@ export const LIVE_MAX_EMIT_PREMIUM = 5;
 export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
 
 /**
- * Real momentum flow floor: volume must reach at least half of open interest.
- * Restored to 0.5× — the v3.53 unclog drop to 0.10× let hedging/sideways prints through.
+ * Real momentum flow floor. 0.50× starved live NVDA/SPCX this session (flow_vol_oi_too_low_emit
+ * with nothing else left to fire). 0.25× still cuts dead 0.10× hedge prints.
  */
-export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.5;
+export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.25;
 
-/** Vol/OI emit cap — live book: ≥5× chase prints went 1W/4L. Pick scoring still prefers 1–4×. */
-export const LIVE_MAX_VOL_OI_EMIT_RATIO = 5;
+/** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
+export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
 
 /**
  * Emit-time gamma floor. `COND_GAMMA_MIN` (0.02) still governs scanner qualification;

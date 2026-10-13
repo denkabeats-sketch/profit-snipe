@@ -19,7 +19,7 @@ interface Props {
 }
 
 const PUT_ONLY  = new Set(["CRM","RCL","MU","BA","META","ADBE","NKE","UNH","SHOP","DIS","MA","AMD","CRWD","AMAT","SNOW","JNJ","LMT","NET","CAT","ABNB"]);
-const CALL_ONLY = new Set(["GE","TXN","V","TSLA","AMZN","NVDA","COST","PANW","HD","NFLX","GOOGL","UBER","NOW","ARM","AAPL","MSFT","HON","APP","SPY","QQQ"]);
+const CALL_ONLY = new Set(["GE","TXN","V","TSLA","AMZN","NVDA","COST","PANW","HD","NFLX","GOOGL","NOW","ARM","AAPL","MSFT","HON","APP","QQQ"]);
 
 function getDirection(symbol: string) {
   if (PUT_ONLY.has(symbol))  return "PUT";
