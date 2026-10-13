@@ -96,12 +96,12 @@ export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /**
- * Alert window: 9:45 AM–4:00 PM ET.
+ * Alert window: 9:45 AM–2:45 PM ET.
  * 9:30–9:45 is ORB only — no alerts until the opening range locks.
- * 390 min after 9:30 = 4:00 PM; scanner also stops when the market is closed.
+ * 315 min after 9:30 = 2:45 PM ET.
  */
 export const LIVE_MIN_MINS_SINCE_OPEN_ET = 15;
-export const LIVE_MAX_MINS_SINCE_OPEN_ET = 390;
+export const LIVE_MAX_MINS_SINCE_OPEN_ET = 315;
 
 export function contractNotionalUsd(input: {
   volume: number;
