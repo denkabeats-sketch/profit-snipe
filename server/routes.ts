@@ -1197,9 +1197,9 @@ const IS_PRODUCTION_DEPLOY = process.env.NODE_ENV === "production";
 type BrokerMode = "paper" | "live";
 /**
  * Master kill switch. Off = no Schwab order POST and no paper fills.
- * Alerts and market data stay on. Flip to true only when you want orders again.
+ * Alerts and market data stay on. On = live debit-spread orders go to Schwab in production.
  */
-const BROKER_ORDER_DISPATCH_ENABLED = false;
+const BROKER_ORDER_DISPATCH_ENABLED = true;
 /** Production would otherwise force live mode; dispatch flag below still blocks every order POST. */
 const BROKER_MODE: BrokerMode = IS_PRODUCTION_DEPLOY
   ? "live"
@@ -2308,8 +2308,10 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   console.warn(
     `BROKER_ORDER_ATTEMPT alert=${alert.id} symbol=${alert.symbol} mode=${BROKER_MODE} live=${LIVE_SCHWAB_ORDERS_ENABLED}`,
   );
-  // String() keeps TS from narrowing BROKER_MODE to "paper" for the live branch below.
-  if (!BROKER_ORDER_DISPATCH_ENABLED || String(BROKER_MODE) !== "paper" || ALLOW_LIVE_ORDERS || LIVE_SCHWAB_ORDERS_ENABLED) return;
+  if (!BROKER_ORDER_DISPATCH_ENABLED) {
+    console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=dispatch_disconnected`);
+    return;
+  }
   const [meta] = await db
     .select({
       premium: optionTrades.premium,
