@@ -130,33 +130,41 @@ import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-opti
 
 // Live alert symbol universe — mirrors historical-backtest.ts exactly.
 // Per-symbol direction filters and parameter tuning are in historical-backtest.ts.
+/**
+ * Scan universe. Removed after the Aug 3 – Oct 7 2026 live book (188 closed) — every one of these
+ * was a net loser: SPY 5W/6L, ORCL 4W/6L, GDX 2W/3L, QCOM 1W/3L, UBER 1W/2L, MSTR 0W/1L, PYPL 0W/1L.
+ * They are not scanned, not ORB-locked, and cannot emit. SPY is still quoted separately
+ * (`MARKET_BIAS_SYMBOL`) because the CALL/PUT bias check reads its intraday move.
+ */
 const SYMBOLS = [
   // Mega-cap tech / quality growth
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   // Software / cloud
-  "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
+  "CRM", "ADBE", "NOW", "NET", "SNOW",
   // Semiconductors
-  "MU", "QCOM", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
+  "MU", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
   // Consumer / retail
   "COST", "NKE",
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
   // Broad market & index ETFs / proxies
-  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
+  "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
   // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
   "SPCX",
   // Sector / thematic ETFs
-  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "GDX", "HYG", "EEM",
+  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
   // High-momentum / growth
-  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB", "MSTR",
+  "TSLA", "PLTR", "RCL", "COIN", "APP", "ABNB",
   "HOOD", "RDDT", "SOFI", "RBLX", "RKLB", "HIMS",
   // Entertainment / media
   "NFLX",
   // Cybersecurity
   "CRWD", "PANW",
   // Other
-  "ARM", "PYPL",
+  "ARM",
 ];
+/** Quoted for the market-bias check only — not in SYMBOLS, never scanned or emitted. */
+const MARKET_BIAS_SYMBOL = "SPY";
 
 /** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
  * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
@@ -2900,7 +2908,7 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
 
   try {
     let schwabHits = 0;
-    const batched = await fetchLivePricesBatch(SYMBOLS);
+    const batched = await fetchLivePricesBatch([...SYMBOLS, MARKET_BIAS_SYMBOL]);
     for (const [sym, px] of Object.entries(batched)) {
       livePrices[sym] = px;
       livePriceUpdatedAt[sym] = now;
@@ -2909,7 +2917,7 @@ async function fetchLivePrices(): Promise<Record<string, number>> {
     }
 
     // Fallback fetch for any symbols missing from batch payload.
-    const missing = SYMBOLS.filter((s) => !(s in batched));
+    const missing = [...SYMBOLS, MARKET_BIAS_SYMBOL].filter((s) => !(s in batched));
     for (const sym of missing) {
       try {
         const price = await fetchPriceForSymbol(sym);

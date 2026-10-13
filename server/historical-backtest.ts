@@ -46,28 +46,28 @@ export const SYMBOLS = [
   // Mega-cap tech / quality growth
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   // Software / cloud
-  "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
+  "CRM", "ADBE", "NOW", "NET", "SNOW",
   // Semiconductors
-  "MU", "QCOM", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
+  "MU", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
   // Consumer / retail
   "COST", "NKE",
   // Industrials / healthcare
   "HON", "JNJ", "UNH",
   // Broad market & index ETFs / proxies
-  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
+  "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
   // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
   "SPCX",
   // Sector / thematic ETFs
-  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "GDX", "HYG", "EEM",
+  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
   // High-momentum / growth
-  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB", "MSTR",
+  "TSLA", "PLTR", "RCL", "COIN", "APP", "ABNB",
   "HOOD", "RDDT", "SOFI", "RBLX", "RKLB", "HIMS",
   // Entertainment / media
   "NFLX",
   // Cybersecurity
   "CRWD", "PANW",
   // Other
-  "ARM", "PYPL",
+  "ARM",
 ];
 
 // ── Direction: fully bidirectional ────────────────────────────────────────────
