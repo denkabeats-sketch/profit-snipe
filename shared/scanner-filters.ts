@@ -96,9 +96,11 @@ export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /**
- * Session-time emit cap. 390 min = 4:00 PM ET (full regular session).
- * The 11:30 AM (120 min) cutoff is off — scanner already stops when the market is closed.
+ * Alert window: 9:45 AM–4:00 PM ET.
+ * 9:30–9:45 is ORB only — no alerts until the opening range locks.
+ * 390 min after 9:30 = 4:00 PM; scanner also stops when the market is closed.
  */
+export const LIVE_MIN_MINS_SINCE_OPEN_ET = 15;
 export const LIVE_MAX_MINS_SINCE_OPEN_ET = 390;
 
 export function contractNotionalUsd(input: {
@@ -169,6 +171,7 @@ export type LiveFlowQualityReject =
   | "rank_too_low_emit"
   | "symbol_blocked"
   | "weak_gamma"
+  | "orb_window"
   | "late_session";
 
 /**
@@ -338,6 +341,9 @@ export function passesLiveQualityEmitGate(input: {
     input.minsSinceOpenEt != null && Number.isFinite(Number(input.minsSinceOpenEt))
       ? Number(input.minsSinceOpenEt)
       : null;
+  if (minsOpen != null && minsOpen < LIVE_MIN_MINS_SINCE_OPEN_ET) {
+    return { ok: false, reason: "orb_window" };
+  }
   if (minsOpen != null && minsOpen > LIVE_MAX_MINS_SINCE_OPEN_ET) {
     return { ok: false, reason: "late_session" };
   }

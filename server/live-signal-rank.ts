@@ -935,9 +935,9 @@ export async function evaluateLiveAlertEmit(
     thresholdReason: "normal",
   };
 
-  // First 15m block is opt-in: set LIVE_BLOCK_FIRST_15M=1 if you want it (default allows opening window).
+  // First 15m is ORB lock (9:30–9:45 ET). Set LIVE_BLOCK_FIRST_15M=0 to allow emits during ORB.
   const blockFirst15m =
-    process.env.LIVE_BLOCK_FIRST_15M === "1" &&
+    process.env.LIVE_BLOCK_FIRST_15M !== "0" &&
     minutesSinceOpen < FIRST_15_MINUTES_BLOCK;
   if (blockFirst15m) {
     logAlertControlDecision({
