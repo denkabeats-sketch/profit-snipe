@@ -9400,16 +9400,15 @@ async function buildEmitTradeWithExecution(
         );
       }
 
-      // Entry is natural debit (long ask − short bid). Prefer that unit; fall back to mid / leg
-      // marks when NBBO is one-sided so P&L never freezes on a live Schwab snapshot.
+      // Open MTM = Schwab leg marks (same as Positions Net Liq / P/L). Not the natural open debit.
       const liveMark = debitSpreadRepriceMark(longLeg, shortLeg);
-      if (liveMark == null || !(liveMark > 0)) {
+      if (liveMark == null || !Number.isFinite(liveMark)) {
         console.warn(
           `SPREAD_REPRICE_MARK_UNAVAILABLE id=${pos.id ?? "?"} symbol=${symbol} long=${strike} short=${shortK} ` +
             `long[bid=${longLeg?.bid ?? "-"} ask=${longLeg?.ask ?? "-"} mark=${longLeg?.mark ?? "-"}] ` +
             `short[bid=${shortLeg?.bid ?? "-"} ask=${shortLeg?.ask ?? "-"} mark=${shortLeg?.mark ?? "-"}]`,
         );
-        return dataUnavailable("spread_natural_debit(long_ask+short_bid)");
+        return dataUnavailable("spread_schwab_mark(long_mark-short_mark)");
       }
 
       const spreadQuotesFresh =

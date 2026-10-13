@@ -111,16 +111,15 @@ export function debitSpreadNaturalMark(longLeg: SpreadLegQuote, shortLeg: Spread
 }
 
 /**
- * Broker-style MTM for a debit spread (account valuation), from Schwab leg marks only.
- * Do NOT use this against a natural-debit entry basis — that produces phantom −10% / −30% at open.
- * Journal P&L must use {@link debitSpreadJournalMark} so entry and current share one unit.
+ * Broker-style MTM for a debit spread — Schwab Positions Net Liq / P/L uses each leg's mark.
+ * long mark − short mark. Allows 0 / small nets so a dying vertical is not treated as "no quote".
  */
 export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   const lm = legMark(longLeg);
   const sm = legMark(shortLeg);
   if (lm == null || sm == null) return null;
   const net = lm - sm;
-  return net > 0 ? net : null;
+  return Number.isFinite(net) ? net : null;
 }
 
 /**
@@ -132,13 +131,17 @@ export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: Spread
 }
 
 /**
- * Live reprice mark for an open debit spread. Locked to the natural debit — the same unit the
- * position was booked at — so P&L and stop decisions never switch pricing basis mid-position.
- * Returns null when either leg is not fully two-sided; callers must treat that as
- * DATA_UNAVAILABLE rather than valuing the position on a substituted price.
+ * Live reprice for an open debit spread — same basis as Schwab Positions (leg marks).
+ * Fallback: mid−mid, then natural exit (long bid − short ask). Do not use natural open
+ * (long ask − short bid) here: that is the cost to buy another spread, so the book
+ * stays green while the account is red.
  */
 export function debitSpreadRepriceMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  return debitSpreadNaturalNet(longLeg, shortLeg);
+  const mtm = debitSpreadLiveMark(longLeg, shortLeg);
+  if (mtm != null) return mtm;
+  const mid = debitSpreadMidNet(longLeg, shortLeg);
+  if (mid != null) return mid;
+  return debitSpreadNaturalMark(longLeg, shortLeg);
 }
 
 /**
