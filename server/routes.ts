@@ -1540,6 +1540,42 @@ const SCHWAB_REJECTED_ORDER_STATUSES = new Set([
   "EXPIRED",
   "REPLACED",
 ]);
+/** Accepted/working/filled at Schwab — never VOID these; they still need stop/trail closes. */
+const SCHWAB_LIVE_ORDER_STATUSES = new Set([
+  "FILLED",
+  "WORKING",
+  "SUBMITTED",
+  "QUEUED",
+  "ACCEPTED",
+  "PENDING_ACTIVATION",
+  "AWAITING_PARENT_ORDER",
+  "AWAITING_MANUAL_REVIEW",
+  "AWAITING_CONDITION",
+  "PENDING_CANCEL",
+  "PENDING_REPLACE",
+]);
+
+function isLiveBrokerStatus(status: string | null | undefined): boolean {
+  return SCHWAB_LIVE_ORDER_STATUSES.has(String(status ?? "").toUpperCase());
+}
+
+function isUnfilledBrokerStatus(status: string | null | undefined): boolean {
+  return SCHWAB_REJECTED_ORDER_STATUSES.has(String(status ?? "").toUpperCase());
+}
+
+type LiveSchwabCloseResult = {
+  ok: boolean;
+  kind:
+    | "already_filled"
+    | "already_working"
+    | "posted"
+    | "failed"
+    | "no_open"
+    | "open_rejected"
+    | "missing_legs"
+    | "no_user"
+    | "skipped";
+};
 
 async function fetchSchwabOrderStatus(
   userId: number,
@@ -1677,21 +1713,22 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
 
 /** One close attempt per alert — prevents stop/trail monitor from spamming Schwab. */
 const schwabCloseSubmittedAlertIds = new Set<number>();
-const schwabCloseInFlightByAlertId = new Map<number, Promise<void>>();
+const schwabCloseInFlightByAlertId = new Map<number, Promise<LiveSchwabCloseResult>>();
 
 async function hydrateSchwabCloseSubmittedAlertIds(): Promise<void> {
   try {
     const rows = await db
-      .select({ sourceAlertId: brokerPaperOrders.sourceAlertId })
+      .select({
+        sourceAlertId: brokerPaperOrders.sourceAlertId,
+        side: brokerPaperOrders.side,
+        status: brokerPaperOrders.status,
+      })
       .from(brokerPaperOrders);
-    const counts = new Map<number, number>();
     for (const r of rows) {
       const id = Number(r.sourceAlertId);
       if (!Number.isFinite(id) || id <= 0) continue;
-      counts.set(id, (counts.get(id) ?? 0) + 1);
-    }
-    for (const [id, cnt] of counts) {
-      if (cnt >= 2) schwabCloseSubmittedAlertIds.add(id);
+      if (String(r.side ?? "").toUpperCase() !== "SELL") continue;
+      if (isLiveBrokerStatus(r.status)) schwabCloseSubmittedAlertIds.add(id);
     }
   } catch (e) {
     console.error("hydrateSchwabCloseSubmittedAlertIds failed:", e);
@@ -1836,19 +1873,17 @@ async function submitLiveSchwabCloseFromPosition(input: {
   limitNetCredit: number;
   exitReason: string;
   quantity?: number;
-}): Promise<void> {
-  if (!BROKER_ORDER_DISPATCH_ENABLED || !LIVE_SCHWAB_ORDERS_ENABLED) return;
+}): Promise<LiveSchwabCloseResult> {
+  if (!BROKER_ORDER_DISPATCH_ENABLED || !LIVE_SCHWAB_ORDERS_ENABLED) {
+    return { ok: false, kind: "skipped" };
+  }
   const alertId = Number(input.sourceAlertId);
-  if (!Number.isFinite(alertId) || alertId <= 0) return;
-  if (schwabCloseSubmittedAlertIds.has(alertId)) return;
+  if (!Number.isFinite(alertId) || alertId <= 0) return { ok: false, kind: "failed" };
 
   const existing = schwabCloseInFlightByAlertId.get(alertId);
-  if (existing) {
-    await existing.catch(() => {});
-    return;
-  }
+  if (existing) return existing.catch(() => ({ ok: false, kind: "failed" as const }));
 
-  const job = (async () => {
+  const job = (async (): Promise<LiveSchwabCloseResult> => {
     if (
       !Number.isFinite(input.longStrike) ||
       !Number.isFinite(input.shortStrike) ||
@@ -1858,7 +1893,7 @@ async function submitLiveSchwabCloseFromPosition(input: {
       console.warn(
         `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=missing_spread_legs`,
       );
-      return;
+      return { ok: false, kind: "missing_legs" };
     }
 
     const brokerRows = await db
@@ -1866,31 +1901,68 @@ async function submitLiveSchwabCloseFromPosition(input: {
       .from(brokerPaperOrders)
       .where(eq(brokerPaperOrders.sourceAlertId, alertId))
       .orderBy(asc(brokerPaperOrders.createdAt))
-      .limit(5);
-    if (brokerRows.length >= 2) {
-      schwabCloseSubmittedAlertIds.add(alertId);
-      return;
-    }
-    const openRow = brokerRows[0];
-    if (!openRow || !/^\d+$/.test(String(openRow.id))) {
-      console.warn(
-        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=no_schwab_open_order`,
-      );
-      return;
-    }
-    if (String(openRow.status ?? "").toUpperCase() === "REJECTED") {
-      console.warn(
-        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=open_order_rejected`,
-      );
-      return;
-    }
-
-    schwabCloseSubmittedAlertIds.add(alertId);
+      .limit(8);
+    const buys = brokerRows.filter((r) => String(r.side ?? "").toUpperCase() === "BUY");
+    const sells = brokerRows.filter((r) => String(r.side ?? "").toUpperCase() === "SELL");
+    const openRow = buys[0] ?? brokerRows[0];
+    const hasFilledBuy = buys.some((r) => String(r.status ?? "").toUpperCase() === "FILLED")
+      || brokerRows.some((r) => String(r.status ?? "").toUpperCase() === "FILLED" && String(r.side ?? "").toUpperCase() !== "SELL");
 
     const userId = await resolveSchwabExecUserIdAsync();
     if (!userId) {
       console.error(`SCHWAB_CLOSE_SKIP alert=${alertId} reason=no_schwab_user`);
-      return;
+      return { ok: false, kind: "no_user" };
+    }
+
+    const latestLiveSell = [...sells].reverse().find((s) => isLiveBrokerStatus(s.status));
+    if (latestLiveSell && /^\d+$/.test(String(latestLiveSell.id))) {
+      const polled = await fetchSchwabOrderStatus(userId, String(latestLiveSell.id));
+      if (polled) {
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: polled.rejected ? "REJECTED" : polled.filled ? "FILLED" : polled.status })
+          .where(eq(brokerPaperOrders.id, String(latestLiveSell.id)));
+        console.warn(
+          `SCHWAB_CLOSE_POLL alert=${alertId} orderId=${latestLiveSell.id} status=${polled.status}`,
+        );
+        if (polled.filled) {
+          schwabCloseSubmittedAlertIds.add(alertId);
+          return { ok: true, kind: "already_filled" };
+        }
+        if (polled.rejected) {
+          schwabCloseSubmittedAlertIds.delete(alertId);
+        } else {
+          schwabCloseSubmittedAlertIds.add(alertId);
+          return { ok: true, kind: "already_working" };
+        }
+      } else {
+        schwabCloseSubmittedAlertIds.add(alertId);
+        return { ok: true, kind: "already_working" };
+      }
+    }
+    if (sells.some((s) => String(s.status ?? "").toUpperCase() === "FILLED")) {
+      schwabCloseSubmittedAlertIds.add(alertId);
+      return { ok: true, kind: "already_filled" };
+    }
+
+    if (!openRow || !/^\d+$/.test(String(openRow.id))) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=no_schwab_open_order`,
+      );
+      return { ok: false, kind: "no_open" };
+    }
+    const openSt = String(openRow.status ?? "").toUpperCase();
+    if (isUnfilledBrokerStatus(openSt) && !hasFilledBuy) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=open_order_rejected`,
+      );
+      return { ok: false, kind: "open_rejected" };
+    }
+    if (!isLiveBrokerStatus(openSt) && !hasFilledBuy) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=open_not_live status=${openSt}`,
+      );
+      return { ok: false, kind: "open_rejected" };
     }
 
     const qty = Math.max(
@@ -1928,34 +2000,41 @@ async function submitLiveSchwabCloseFromPosition(input: {
           createdAt: new Date().toISOString(),
           sourceAlertId: alertId,
         });
-        if (result.ok) {
-          void (async () => {
-            for (let i = 0; i < 4; i++) {
-              await new Promise<void>((r) => setTimeout(r, 1000));
-              const polled = await fetchSchwabOrderStatus(userId, result.orderId);
-              if (!polled) continue;
-              if (polled.rejected || polled.filled) {
-                await db
-                  .update(brokerPaperOrders)
-                  .set({ status: polled.rejected ? "REJECTED" : "FILLED" })
-                  .where(eq(brokerPaperOrders.id, result.orderId));
-                console.warn(
-                  `SCHWAB_CLOSE_POLL alert=${alertId} orderId=${result.orderId} status=${polled.status}`,
-                );
-                break;
-              }
-            }
-          })();
+      }
+      if (!result.ok) {
+        schwabCloseSubmittedAlertIds.delete(alertId);
+        console.error(
+          `SCHWAB_CLOSE_RETRY_ARMED alert=${alertId} position=${input.positionId} status=${result.status}`,
+        );
+        return { ok: false, kind: "failed" };
+      }
+      schwabCloseSubmittedAlertIds.add(alertId);
+      const polled = await fetchSchwabOrderStatus(userId, result.orderId);
+      if (polled) {
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: polled.rejected ? "REJECTED" : polled.filled ? "FILLED" : polled.status })
+          .where(eq(brokerPaperOrders.id, result.orderId));
+        console.warn(
+          `SCHWAB_CLOSE_POLL alert=${alertId} orderId=${result.orderId} status=${polled.status}`,
+        );
+        if (polled.filled) return { ok: true, kind: "already_filled" };
+        if (polled.rejected) {
+          schwabCloseSubmittedAlertIds.delete(alertId);
+          return { ok: false, kind: "failed" };
         }
       }
+      return { ok: true, kind: "posted" };
     } catch (e) {
+      schwabCloseSubmittedAlertIds.delete(alertId);
       console.error(`SCHWAB_CLOSE_FAIL alert=${alertId} position=${input.positionId} ${(e as Error).message}`);
+      return { ok: false, kind: "failed" };
     }
   })();
 
   schwabCloseInFlightByAlertId.set(alertId, job);
   try {
-    await job;
+    return await job;
   } finally {
     if (schwabCloseInFlightByAlertId.get(alertId) === job) schwabCloseInFlightByAlertId.delete(alertId);
   }
@@ -2258,6 +2337,16 @@ async function dropUnfilledLiveTracker(alertId: number, reason: string): Promise
   const id = Number(alertId);
   if (!Number.isFinite(id) || id <= 0) return;
   try {
+    const brokerRows = await db
+      .select({ status: brokerPaperOrders.status, side: brokerPaperOrders.side })
+      .from(brokerPaperOrders)
+      .where(eq(brokerPaperOrders.sourceAlertId, id));
+    if (brokerRows.some((r) => isLiveBrokerStatus(r.status))) {
+      console.warn(
+        `TRACKER_DROP_SKIP_LIVE_ORDER alert=${id} reason=${reason} — filled/working Schwab orders stay on tracker for stop/trail`,
+      );
+      return;
+    }
     const closed = await db
       .update(backtestPositions)
       .set({
@@ -2277,10 +2366,6 @@ async function dropUnfilledLiveTracker(alertId: number, reason: string): Promise
   }
 }
 
-function isUnfilledBrokerStatus(status: string | null | undefined): boolean {
-  return SCHWAB_REJECTED_ORDER_STATUSES.has(String(status ?? "").toUpperCase());
-}
-
 /** True when Schwab never accepted/filled this alert — do not keep it on the live tracker. */
 async function liveBrokerDidNotFill(alertId: number): Promise<boolean> {
   if (!LIVE_SCHWAB_ORDERS_ENABLED) return false;
@@ -2289,14 +2374,7 @@ async function liveBrokerDidNotFill(alertId: number): Promise<boolean> {
     .from(brokerPaperOrders)
     .where(eq(brokerPaperOrders.sourceAlertId, alertId));
   if (rows.length === 0) return true;
-  let filled = false;
-  let unfilled = false;
-  for (const row of rows) {
-    const st = String(row.status ?? "").toUpperCase();
-    if (st === "FILLED") filled = true;
-    if (isUnfilledBrokerStatus(st)) unfilled = true;
-  }
-  return unfilled && !filled;
+  return !rows.some((row) => isLiveBrokerStatus(row.status));
 }
 
 async function sweepUnfilledOpenTracker<T extends { alertId?: number | null }>(
@@ -2316,19 +2394,18 @@ async function sweepUnfilledOpenTracker<T extends { alertId?: number | null }>(
     })
     .from(brokerPaperOrders)
     .where(inArray(brokerPaperOrders.sourceAlertId, alertIds));
-  const byAlert = new Map<number, { filled: boolean; unfilled: boolean }>();
+  const byAlert = new Map<number, { live: boolean; unfilled: boolean }>();
   for (const row of rows) {
     const id = Number(row.sourceAlertId);
     if (!Number.isFinite(id) || id <= 0) continue;
-    const rec = byAlert.get(id) ?? { filled: false, unfilled: false };
-    const st = String(row.status ?? "").toUpperCase();
-    if (st === "FILLED") rec.filled = true;
-    if (isUnfilledBrokerStatus(st)) rec.unfilled = true;
+    const rec = byAlert.get(id) ?? { live: false, unfilled: false };
+    if (isLiveBrokerStatus(row.status)) rec.live = true;
+    if (isUnfilledBrokerStatus(row.status)) rec.unfilled = true;
     byAlert.set(id, rec);
   }
   const dropIds = new Set<number>();
   for (const [id, rec] of byAlert) {
-    if (rec.unfilled && !rec.filled) dropIds.add(id);
+    if (rec.unfilled && !rec.live) dropIds.add(id);
   }
   if (dropIds.size === 0) return open;
   for (const id of dropIds) {
@@ -9652,7 +9729,7 @@ async function buildEmitTradeWithExecution(
     const expiry = String(pos.expirationDate ?? "").trim();
 
     if (LIVE_SCHWAB_ORDERS_ENABLED && isDebitSpread) {
-      await submitLiveSchwabCloseFromPosition({
+      const close = await submitLiveSchwabCloseFromPosition({
         sourceAlertId: alertId,
         positionId: Number(pos.id),
         symbol: String(pos.symbol),
@@ -9663,6 +9740,22 @@ async function buildEmitTradeWithExecution(
         limitNetCredit: Math.max(0.01, exitPremium),
         exitReason,
       });
+      if (close.kind === "open_rejected" || close.kind === "no_open") {
+        await dropUnfilledLiveTracker(alertId, `exit_${close.kind}`);
+        return;
+      }
+      if (!close.ok) {
+        console.error(
+          `SCHWAB_CLOSE_KEEP_OPEN position=${pos.id} alert=${alertId} kind=${close.kind} reason=${exitReason} — filled tracker stays OPEN and will retry`,
+        );
+        return;
+      }
+      if (close.kind !== "already_filled") {
+        console.warn(
+          `SCHWAB_CLOSE_PENDING position=${pos.id} alert=${alertId} kind=${close.kind} reason=${exitReason} — waiting for Schwab fill`,
+        );
+        return;
+      }
     } else if (!LIVE_SCHWAB_ORDERS_ENABLED) {
       await recordPaperCloseFromPosition({
         sourceAlertId: alertId,
