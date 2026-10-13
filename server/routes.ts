@@ -1195,15 +1195,21 @@ async function runSchwabTokenGuardianPass(reason: "boot" | "interval" | "panic")
 }
 const IS_PRODUCTION_DEPLOY = process.env.NODE_ENV === "production";
 type BrokerMode = "paper" | "live";
-/** Production: live Schwab orders cannot be disabled by env drift. */
+/**
+ * Master kill switch. Off = no Schwab order POST and no paper fills.
+ * Alerts and market data stay on. Flip to true only when you want orders again.
+ */
+const BROKER_ORDER_DISPATCH_ENABLED = false;
+/** Production would otherwise force live mode; dispatch flag below still blocks every order POST. */
 const BROKER_MODE: BrokerMode = IS_PRODUCTION_DEPLOY
   ? "live"
   : String(process.env.BROKER_MODE ?? "paper").toLowerCase() === "live"
     ? "live"
     : "paper";
 const ALLOW_LIVE_ORDERS = IS_PRODUCTION_DEPLOY || process.env.ALLOW_LIVE_ORDERS === "true";
-/** Live Schwab order path — both env vars required; production always on. */
-const LIVE_SCHWAB_ORDERS_ENABLED = BROKER_MODE === "live" && ALLOW_LIVE_ORDERS;
+/** Live Schwab order path — requires the kill switch. Dispatch off means this is always false. */
+const LIVE_SCHWAB_ORDERS_ENABLED =
+  BROKER_ORDER_DISPATCH_ENABLED && BROKER_MODE === "live" && ALLOW_LIVE_ORDERS;
 /** Live broker contract count — defaults to 1; alert book sizing must not flow to Schwab. */
 const SCHWAB_ORDER_CONTRACTS = Math.max(
   1,
@@ -1221,10 +1227,9 @@ console.warn(
     `schwabAccountHash=${String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim() ? "(set)" : "(unset)"} ` +
     `schwabMarketDataApp=${SCHWAB_MARKETDATA_APP_KIND} schwabMarketDataClientId=${maskSchwabClientId(SCHWAB_MARKETDATA_OAUTH.clientId)} ` +
     `schwabTraderApp=${SCHWAB_TRADER_APP_KIND} schwabTraderClientId=${maskSchwabClientId(SCHWAB_TRADER_OAUTH.clientId)} ` +
-    `schwabTraderRedirect=${SCHWAB_TRADER_OAUTH.redirectUri || "(unset)"} schwabOrderContracts=${SCHWAB_ORDER_CONTRACTS}`,
+    `schwabTraderRedirect=${SCHWAB_TRADER_OAUTH.redirectUri || "(unset)"} schwabOrderContracts=${SCHWAB_ORDER_CONTRACTS} ` +
+    `orderDispatchEnabled=${BROKER_ORDER_DISPATCH_ENABLED}`,
 );
-/** Off: alerts and quotes stay on. No paper fills and no Schwab order dispatch. */
-const BROKER_ORDER_DISPATCH_ENABLED = false;
 
 type PaperOrder = {
   id: string;
@@ -1570,6 +1575,10 @@ async function submitSchwabVerticalDebitSpreadOrder(input: {
   limitNetDebit: number;
   sourceAlertId: number;
 }): Promise<SchwabOrderSubmitResult> {
+  if (!BROKER_ORDER_DISPATCH_ENABLED) {
+    console.warn(`SCHWAB_ORDER_SKIP alert=${input.sourceAlertId} reason=dispatch_disconnected`);
+    return { ok: false, orderId: "", status: "SKIPPED", limitPrice: input.limitNetDebit, detail: "dispatch_disconnected" };
+  }
   const app = resolveSchwabTraderAppKind();
   const userId = input.userId;
   const cfg = getSchwabOAuthEnv(app);
@@ -1747,6 +1756,10 @@ async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
   sourceAlertId: number;
   exitReason: string;
 }): Promise<SchwabOrderSubmitResult> {
+  if (!BROKER_ORDER_DISPATCH_ENABLED) {
+    console.warn(`SCHWAB_CLOSE_SKIP alert=${input.sourceAlertId} reason=dispatch_disconnected`);
+    return { ok: false, orderId: "", status: "SKIPPED", limitPrice: input.limitNetCredit, detail: "dispatch_disconnected" };
+  }
   const app = resolveSchwabTraderAppKind();
   const userId = input.userId;
   const cfg = getSchwabOAuthEnv(app);
@@ -1823,7 +1836,7 @@ async function submitLiveSchwabCloseFromPosition(input: {
   exitReason: string;
   quantity?: number;
 }): Promise<void> {
-  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  if (!BROKER_ORDER_DISPATCH_ENABLED || !LIVE_SCHWAB_ORDERS_ENABLED) return;
   const alertId = Number(input.sourceAlertId);
   if (!Number.isFinite(alertId) || alertId <= 0) return;
   if (schwabCloseSubmittedAlertIds.has(alertId)) return;
@@ -6910,6 +6923,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         mode: BROKER_MODE,
         allowLiveOrders: ALLOW_LIVE_ORDERS,
         liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
+        orderDispatchEnabled: BROKER_ORDER_DISPATCH_ENABLED,
         schwabExecUserId: process.env.SCHWAB_EXEC_USER_ID ?? null,
         schwabAccountHashSet: Boolean(String(process.env.SCHWAB_ACCOUNT_HASH ?? "").trim()),
         schwabMarketDataApp: SCHWAB_MARKETDATA_APP_KIND,
@@ -7487,7 +7501,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Broker execution mode/status (paper is default and safest mode).
   app.get("/api/broker/mode", (req, res) => {
     if (!req.isAuthenticated?.()) return res.status(401).json({ message: "Please log in" });
-    res.json({ mode: BROKER_MODE, allowLiveOrders: ALLOW_LIVE_ORDERS, liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED });
+    res.json({
+      mode: BROKER_MODE,
+      allowLiveOrders: ALLOW_LIVE_ORDERS,
+      liveSchwabOrdersEnabled: LIVE_SCHWAB_ORDERS_ENABLED,
+      orderDispatchEnabled: BROKER_ORDER_DISPATCH_ENABLED,
+    });
   });
 
   // Paper order simulation endpoint: records simulated fills only.
