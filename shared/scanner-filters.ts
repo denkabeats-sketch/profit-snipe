@@ -96,10 +96,10 @@ export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /**
- * Hard emit cutoff: 120 min after 9:30 ET → 11:30 AM ET — no new alerts after this.
- * Live book: alerts fired 120–180 min after open went 19W/19L (50%); 0–120 min went 102W/48L.
+ * Session-time emit cap. 390 min = 4:00 PM ET (full regular session).
+ * The 11:30 AM (120 min) cutoff is off — scanner already stops when the market is closed.
  */
-export const LIVE_MAX_MINS_SINCE_OPEN_ET = 120;
+export const LIVE_MAX_MINS_SINCE_OPEN_ET = 390;
 
 export function contractNotionalUsd(input: {
   volume: number;
