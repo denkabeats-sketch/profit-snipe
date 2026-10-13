@@ -2088,9 +2088,11 @@ async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
   const userId = input.userId;
   const cfg = getSchwabOAuthEnv(app);
   const accountHash = await resolveSchwabAccountHash(userId, app, input.sourceAlertId);
+  const stopLossExit =
+    input.exitReason === "STOP_LOSS" || input.exitReason === "EXPIRED";
   const body = buildSchwabVerticalDebitSpreadCloseOrder({
     ...input,
-    duration: "DAY",
+    duration: stopLossExit ? "GOOD_TILL_CANCEL" : "DAY",
   });
   const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
   console.warn(
@@ -2239,23 +2241,9 @@ async function submitLiveSchwabCloseFromPosition(input: {
     const reason = String(input.exitReason ?? "").toUpperCase();
     const isStopExit = reason === "STOP_LOSS" || reason === "EXPIRED";
     const isProfitExit = reason === "PROFIT_TARGET" || reason === "BREAKEVEN";
-    if (liveStopOrTrail.length > 0 && !isStopExit) {
+    if (liveStopOrTrail.length > 0) {
       schwabCloseSubmittedAlertIds.add(alertId);
       return { ok: true, kind: "already_working" };
-    }
-    if (isStopExit && liveStopOrTrail.length > 0) {
-      for (const st of liveStopOrTrail) {
-        if (/^\d+$/.test(String(st.id))) {
-          await cancelSchwabOrder(userId, String(st.id), alertId);
-          await db
-            .update(brokerPaperOrders)
-            .set({ status: "CANCELED" })
-            .where(eq(brokerPaperOrders.id, String(st.id)));
-        }
-      }
-      console.warn(
-        `SCHWAB_STOP_SWEEP alert=${alertId} canceled=${liveStopOrTrail.length} — price is through -50%, sending a marketable close`,
-      );
     }
     if (isProfitExit && liveTp.length > 0) {
       schwabCloseSubmittedAlertIds.add(alertId);
