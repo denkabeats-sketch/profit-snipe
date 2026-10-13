@@ -1848,24 +1848,10 @@ async function postSchwabJsonOrder(input: {
 }
 
 async function cancelSchwabOrder(userId: number, orderId: string, sourceAlertId: number): Promise<boolean> {
-  if (!orderId || !/^\d+$/.test(orderId)) return false;
-  try {
-    const app = resolveSchwabTraderAppKind();
-    const accountHash = await resolveSchwabAccountHash(userId, app, sourceAlertId);
-    const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders/${encodeURIComponent(orderId)}`;
-    const resp = await schwabTraderFetchWithAuthRetry({
-      userId,
-      appKind: app,
-      url,
-      init: { method: "DELETE" },
-    });
-    const ok = resp.ok || resp.status === 404;
-    console.warn(`SCHWAB_ORDER_CANCEL alert=${sourceAlertId} orderId=${orderId} http=${resp.status}`);
-    return ok;
-  } catch (e) {
-    console.error(`SCHWAB_ORDER_CANCEL_FAIL alert=${sourceAlertId} orderId=${orderId} ${(e as Error).message}`);
-    return false;
-  }
+  console.error(
+    `SCHWAB_ORDER_CANCEL_BLOCKED alert=${sourceAlertId} orderId=${orderId} user=${userId} — working orders are never canceled`,
+  );
+  return false;
 }
 
 async function recordLiveSellOrder(input: {
@@ -2149,34 +2135,11 @@ async function submitLiveSchwabCloseFromPosition(input: {
       return { ok: true, kind: "already_filled" };
     }
     const liveNow = sellRows.filter((s) => isLiveBrokerStatus(s.status));
-    const liveStopOrTrail = liveNow.filter((s) => {
-      const t = String(s.orderType ?? "").toUpperCase();
-      return t === "GTC_STOP" || t === "GTC_TRAIL";
-    });
-    const liveTp = liveNow.filter((s) => String(s.orderType ?? "").toUpperCase() === "GTC_PROFIT");
-    const reason = String(input.exitReason ?? "").toUpperCase();
-    const isStopExit = reason === "STOP_LOSS" || reason === "EXPIRED";
-    const isProfitExit = reason === "PROFIT_TARGET" || reason === "BREAKEVEN";
-    if (liveStopOrTrail.length > 0) {
+    if (liveNow.length > 0) {
       schwabCloseSubmittedAlertIds.add(alertId);
-      return { ok: true, kind: "already_working" };
-    }
-    if (isProfitExit && liveTp.length > 0) {
-      schwabCloseSubmittedAlertIds.add(alertId);
-      return { ok: true, kind: "already_working" };
-    }
-    if (isStopExit && liveTp.length > 0) {
-      for (const tp of liveTp) {
-        if (/^\d+$/.test(String(tp.id))) {
-          await cancelSchwabOrder(userId, String(tp.id), alertId);
-          await db
-            .update(brokerPaperOrders)
-            .set({ status: "CANCELED" })
-            .where(eq(brokerPaperOrders.id, String(tp.id)));
-        }
-      }
-    } else if (liveNow.length > 0 && !isStopExit) {
-      schwabCloseSubmittedAlertIds.add(alertId);
+      console.warn(
+        `SCHWAB_CLOSE_KEEP_WORKING alert=${alertId} orders=${liveNow.length} — will not cancel a working order`,
+      );
       return { ok: true, kind: "already_working" };
     }
 
