@@ -1908,11 +1908,11 @@ function desiredGtcStopCredit(entryDebit: number, peakPnlPct: number): {
   const peak = Number.isFinite(peakPnlPct) ? peakPnlPct : 0;
   const hardStop = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.stopLossPct / 100)));
   if (!cfg.trailingDisabled && peak + 1e-9 >= cfg.spreadTrailActivatePct) {
-    const trailPnl = Math.max(cfg.spreadPreTrailTakeProfitPct, peak - cfg.trailDrawdownPct);
+    const trailPnl = peak - cfg.trailDrawdownPct;
     return {
       credit: schwabOrderPrice(Math.max(hardStop, entry * (1 + trailPnl / 100))),
       kind: "GTC_TRAIL",
-      label: `trail peak=${peak.toFixed(1)} bank=${trailPnl.toFixed(1)}`,
+      label: `trail peak=${peak.toFixed(1)} stop=${trailPnl.toFixed(1)}`,
     };
   }
   if (peak + 1e-9 >= cfg.breakevenArmPct) {
@@ -2088,7 +2088,10 @@ async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
   const userId = input.userId;
   const cfg = getSchwabOAuthEnv(app);
   const accountHash = await resolveSchwabAccountHash(userId, app, input.sourceAlertId);
-  const body = buildSchwabVerticalDebitSpreadCloseOrder(input);
+  const body = buildSchwabVerticalDebitSpreadCloseOrder({
+    ...input,
+    duration: "DAY",
+  });
   const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
   console.warn(
     `SCHWAB_CLOSE_SUBMIT alert=${input.sourceAlertId} reason=${input.exitReason} symbol=${input.symbol} ${input.optionType} ` +
@@ -2236,9 +2239,23 @@ async function submitLiveSchwabCloseFromPosition(input: {
     const reason = String(input.exitReason ?? "").toUpperCase();
     const isStopExit = reason === "STOP_LOSS" || reason === "EXPIRED";
     const isProfitExit = reason === "PROFIT_TARGET" || reason === "BREAKEVEN";
-    if (liveStopOrTrail.length > 0) {
+    if (liveStopOrTrail.length > 0 && !isStopExit) {
       schwabCloseSubmittedAlertIds.add(alertId);
       return { ok: true, kind: "already_working" };
+    }
+    if (isStopExit && liveStopOrTrail.length > 0) {
+      for (const st of liveStopOrTrail) {
+        if (/^\d+$/.test(String(st.id))) {
+          await cancelSchwabOrder(userId, String(st.id), alertId);
+          await db
+            .update(brokerPaperOrders)
+            .set({ status: "CANCELED" })
+            .where(eq(brokerPaperOrders.id, String(st.id)));
+        }
+      }
+      console.warn(
+        `SCHWAB_STOP_SWEEP alert=${alertId} canceled=${liveStopOrTrail.length} — price is through -50%, sending a marketable close`,
+      );
     }
     if (isProfitExit && liveTp.length > 0) {
       schwabCloseSubmittedAlertIds.add(alertId);
@@ -10094,7 +10111,10 @@ async function buildEmitTradeWithExecution(
         longStrike: longK,
         shortStrike: shortK,
         expirationDate: expiry,
-        limitNetCredit: Math.max(0.01, exitPremium),
+        limitNetCredit:
+          exitReason === "STOP_LOSS" || exitReason === "EXPIRED"
+            ? Math.max(0.01, Math.round((exitPremium - 0.05) * 100) / 100)
+            : Math.max(0.01, exitPremium),
         exitReason,
       });
       if (close.kind === "open_rejected" || close.kind === "no_open") {
@@ -10263,8 +10283,6 @@ async function buildEmitTradeWithExecution(
       // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
       // price granularity but absorbs the FP error.
       const EPS = 1e-9;
-      const MIN_TP_PCT_SINGLE = minTakeProfitExitPct(exitCfg);
-      const spreadPreTrailPct = exitCfg.spreadPreTrailTakeProfitPct;
       const spreadTrailArmPct = exitCfg.spreadTrailActivatePct;
       /** Money rounding used by the UI (`normalizeClosedPositionDisplayPnl`) — TARGET must clear the floor AFTER this. */
       const money2 = (n: number) => Math.round(n * 100) / 100;
@@ -10348,13 +10366,9 @@ async function buildEmitTradeWithExecution(
           (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
 
         const trailArmPct = isDebitSpreadOpen ? spreadTrailArmPct : exitCfg.trailActivatePct;
-        const preTrailBankPct = isDebitSpreadOpen ? spreadPreTrailPct : exitCfg.preTrailTakeProfitPct;
-        const minTpPct = isDebitSpreadOpen ? spreadPreTrailPct : MIN_TP_PCT_SINGLE;
 
         const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
         const markRounded = money2(currentPremium);
-        const markPnlRounded =
-          Number.isFinite(entryPrem) && entryPrem > 0 ? pnlAt(entryPrem, markRounded) : pnlPct;
 
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
@@ -10403,10 +10417,7 @@ async function buildEmitTradeWithExecution(
           });
         } else if (
           inTrailingRegime &&
-          pnlPct <= peak - TRAIL_PCT + EPS &&
-          // Floor after money rounding — AAPL TARGET booked 30% with exit $1.75 → UI 29.63%.
-          Number.isFinite(markPnlRounded) &&
-          markPnlRounded + EPS >= minTpPct
+          pnlPct <= peak - TRAIL_PCT + EPS
         ) {
           const exitStr = markRounded.toFixed(2);
           const bookedPnlPct = pnlAt(entryPrem, markRounded);
@@ -10419,52 +10430,8 @@ async function buildEmitTradeWithExecution(
             exitPremium: markRounded,
             now,
             triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} roundedPnl=${markPnlRounded.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} trailArm=${trailArmPct} fromLive=${fromLive}`,
-            consoleLog: `✅ Backtest closed ${pos.optionType} ${pos.symbol}: ${pnlStr}% booked (trail from peak ${peak.toFixed(1)}%)`,
-          });
-        } else if (
-          !inTrailingRegime &&
-          peak + EPS >= preTrailBankPct &&
-          peak + EPS < trailArmPct &&
-          markPnlRounded <= preTrailBankPct + EPS &&
-          Number.isFinite(markPnlRounded) &&
-          markPnlRounded + EPS >= minTpPct
-        ) {
-          const exitStr = markRounded.toFixed(2);
-          const bookedPnlPct = pnlAt(entryPrem, markRounded);
-          const pnlStr = bookedPnlPct.toFixed(2);
-          await closePositionWithBrokerExit({
-            pos: pos as any,
-            exitStr,
-            pnlStr,
-            exitReason: "PROFIT_TARGET",
-            exitPremium: markRounded,
-            now,
-            triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=pre_trail_bank markPnlPct=${pnlPct.toFixed(2)} roundedPnl=${markPnlRounded.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Pre-trail take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
-          });
-        } else if (
-          !inTrailingRegime &&
-          exitCfg.fixedTakeProfitPct != null &&
-          peak + EPS >= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) &&
-          markPnlRounded <= Math.max(minTpPct, exitCfg.fixedTakeProfitPct) + EPS &&
-          Number.isFinite(markPnlRounded) &&
-          markPnlRounded + EPS >= minTpPct
-        ) {
-          const exitStr = markRounded.toFixed(2);
-          const bookedPnlPct = pnlAt(entryPrem, markRounded);
-          const pnlStr = bookedPnlPct.toFixed(2);
-          await closePositionWithBrokerExit({
-            pos: pos as any,
-            exitStr,
-            pnlStr,
-            exitReason: "PROFIT_TARGET",
-            exitPremium: markRounded,
-            now,
-            triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=fixed_tp markPnlPct=${pnlPct.toFixed(2)} roundedPnl=${markPnlRounded.toFixed(2)} bookedPnlPct=${pnlStr} minTp=${minTpPct} peakPct=${peak.toFixed(2)} fromLive=${fromLive}`,
-            consoleLog: `✅ Fixed take-profit bank ${pos.optionType} ${pos.symbol}: ${pnlStr}%`,
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} trailArm=${trailArmPct} giveback=${TRAIL_PCT} fromLive=${fromLive}`,
+            consoleLog: `✅ Trailed ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%, no fixed cap)`,
           });
         } else {
           await storage.updateBacktestPosition(pos.id, {
