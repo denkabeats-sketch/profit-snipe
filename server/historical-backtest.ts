@@ -354,6 +354,7 @@ export function simulateDailyExit(
 
   const EPS = 1e-9;
   const stopLossFrac = exitCfg.stopLossPct / 100;
+  const beArmFrac = exitCfg.breakevenArmPct / 100;
   const trailActivateFrac = exitCfg.trailActivatePct / 100;
   const trailDrawdownFrac = exitCfg.trailDrawdownPct / 100;
   const preTrailFrac = exitCfg.preTrailTakeProfitPct / 100;
@@ -379,6 +380,13 @@ export function simulateDailyExit(
     exitPremium = Math.max(0.01, bar.c);
     const currPnlPct = (exitPremium - entryPremium) / entryPremium;
 
+    if (peakPnlPct + EPS >= beArmFrac && unfavPnlPct <= EPS) {
+      return {
+        exitPremium: Math.max(0.01, entryPremium),
+        exitReason: "STOP_LOSS",
+        lastDayIdx,
+      };
+    }
     if (unfavPnlPct <= stopLossFrac + EPS) {
       return {
         exitPremium: entryPremium * (1 + stopLossFrac),

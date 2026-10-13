@@ -6212,6 +6212,7 @@ function simulateIntradayExit(
   const TRAIL_PCT = cfg.trailDrawdownPct / 100;
   const STOP_LOSS_PCT = cfg.stopLossPct / 100;
   const PRE_TRAIL_TP = cfg.preTrailTakeProfitPct / 100;
+  const BE_ARM = cfg.breakevenArmPct / 100;
   const EPS = 1e-9;
 
   const subsequentTs = sortedTs.filter(t => t > entryBarTime);
@@ -6233,6 +6234,10 @@ function simulateIntradayExit(
       lastClosePremium = Math.max(0.01, bar.c);
       const closePnl = (lastClosePremium - entryPremium) / entryPremium;
 
+      if (peakPnl + EPS >= BE_ARM && unfavPnl <= EPS) {
+        const exitVal = Math.max(0.01, entryPremium);
+        return { exitPremium: exitVal, pnlPct: 0, exitReason: "STOP_LOSS", exitBarTime: t };
+      }
       if (unfavPnl <= STOP_LOSS_PCT + EPS) {
         const exitVal = entryPremium * (1 + STOP_LOSS_PCT);
         return { exitPremium: exitVal, pnlPct: STOP_LOSS_PCT * 100, exitReason: "STOP_LOSS", exitBarTime: t };
@@ -6989,6 +6994,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({
       ok: true,
       stopLossPct: c.stopLossPct,
+      breakevenArmPct: c.breakevenArmPct,
       trailActivatePct: c.trailActivatePct,
       trailDrawdownPct: c.trailDrawdownPct,
       preTrailTakeProfitPct: c.preTrailTakeProfitPct,
@@ -9623,6 +9629,7 @@ async function buildEmitTradeWithExecution(
       // Rules match shared/position-exit-config.ts (singles + debit spreads).
       const TRAIL_PCT = exitCfg.trailDrawdownPct;
       const STOP_LOSS_PCT = exitCfg.stopLossPct;
+      const BE_ARM_PCT = exitCfg.breakevenArmPct;
       // Epsilon-tolerant comparison: pnlPct = ((cur-entry)/entry)*100 has FP
       // noise up to ~1e-13. Without epsilon, peak=41.999... and pnl=37.000...007
       // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
@@ -9724,10 +9731,29 @@ async function buildEmitTradeWithExecution(
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
 
-        // Hard stop is enforced immediately on the live mark — no min-hold grace. A trade must never
-        // ride past the configured stop (−50% default). The booked P&L records the real mark: a gap
-        // through the stop is a fact about the fill, not something to round back up to the stop.
-        if (pnlPct <= STOP_LOSS_PCT + EPS) {
+        // Once a trade has been +15% (peak), it cannot ride back to the −50% stop.
+        // Live book: 15 overnight losers had already been +15% the same day, then died at −50%.
+        if (peak + EPS >= BE_ARM_PCT && pnlPct <= EPS) {
+          const exitPremiumLive = markRounded;
+          const markPnl =
+            Number.isFinite(entryPrem) && entryPrem > 0
+              ? pnlAt(entryPrem, exitPremiumLive)
+              : pnlPct;
+          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0 ? markPnl : pnlPct;
+          const exitStr = exitPremiumLive.toFixed(2);
+          const pnlStr = bookedPnlPct.toFixed(2);
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr,
+            pnlStr,
+            exitReason: bookedPnlPct > EPS ? "PROFIT_TARGET" : "BREAKEVEN",
+            exitPremium: exitPremiumLive,
+            now,
+            triggerLog:
+              `POSITION_BREAKEVEN_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} beArm=${BE_ARM_PCT} fromLive=${fromLive}`,
+            consoleLog: `🟡 Breakeven lock ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%)`,
+          });
+        } else if (pnlPct <= STOP_LOSS_PCT + EPS) {
           const exitPremiumLive = markRounded;
           const markPnl =
             Number.isFinite(entryPrem) && entryPrem > 0
