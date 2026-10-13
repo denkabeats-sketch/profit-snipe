@@ -1898,7 +1898,30 @@ async function recordLiveSellOrder(input: {
   });
 }
 
-/** Resting GTC take-profit + stop/trail on Schwab so they show as Working after a fill — not DAY closes the monitor fires later. */
+function desiredGtcStopCredit(entryDebit: number, peakPnlPct: number): {
+  credit: number;
+  kind: "GTC_STOP" | "GTC_TRAIL";
+  label: string;
+} {
+  const cfg = resolvePositionExitConfig();
+  const entry = Number(entryDebit);
+  const peak = Number.isFinite(peakPnlPct) ? peakPnlPct : 0;
+  const hardStop = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.stopLossPct / 100)));
+  if (!cfg.trailingDisabled && peak + 1e-9 >= cfg.spreadTrailActivatePct) {
+    const trailPnl = Math.max(cfg.spreadPreTrailTakeProfitPct, peak - cfg.trailDrawdownPct);
+    return {
+      credit: schwabOrderPrice(Math.max(hardStop, entry * (1 + trailPnl / 100))),
+      kind: "GTC_TRAIL",
+      label: `trail peak=${peak.toFixed(1)} bank=${trailPnl.toFixed(1)}`,
+    };
+  }
+  if (peak + 1e-9 >= cfg.breakevenArmPct) {
+    return { credit: schwabOrderPrice(Math.max(hardStop, entry)), kind: "GTC_STOP", label: "breakeven" };
+  }
+  return { credit: hardStop, kind: "GTC_STOP", label: "hard_-50" };
+}
+
+/** Resting GTC stop on Schwab (Working). No take-profit limit — that would flatten winners at +20%. Trail ratchets the stop up. */
 async function ensureSchwabGtcProtectives(input: {
   userId: number;
   sourceAlertId: number;
@@ -1909,6 +1932,7 @@ async function ensureSchwabGtcProtectives(input: {
   expirationDate: string;
   quantity: number;
   entryDebit: number;
+  peakPnlPct?: number;
 }): Promise<void> {
   if (!BROKER_ORDER_DISPATCH_ENABLED || !LIVE_SCHWAB_ORDERS_ENABLED) return;
   const alertId = Number(input.sourceAlertId);
@@ -1916,46 +1940,104 @@ async function ensureSchwabGtcProtectives(input: {
   const entry = Number(input.entryDebit);
   if (!Number.isFinite(entry) || entry <= 0) return;
   if (gtcProtectiveInFlight.has(alertId)) return;
+
+  const rows = await db
+    .select()
+    .from(brokerPaperOrders)
+    .where(eq(brokerPaperOrders.sourceAlertId, alertId));
+  const liveSells = rows.filter(
+    (r) => String(r.side ?? "").toUpperCase() === "SELL" && isLiveBrokerStatus(r.status),
+  );
+  const liveProfit = liveSells.filter((r) => String(r.orderType ?? "").toUpperCase() === "GTC_PROFIT");
+  const liveStops = liveSells.filter((r) => {
+    const t = String(r.orderType ?? "").toUpperCase();
+    return t === "GTC_STOP" || t === "GTC_TRAIL";
+  });
+  const desired = desiredGtcStopCredit(entry, Number(input.peakPnlPct ?? 0));
+  const currentStopPx = liveStops
+    .map((r) => Number(r.limitPrice))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => b - a)[0];
+  const stopMatches =
+    currentStopPx != null && Math.abs(currentStopPx - desired.credit) < 0.025;
+
+  if (liveProfit.length === 0 && liveStops.length > 0 && stopMatches) return;
+
   const now = Date.now();
   const last = gtcProtectiveLastAttemptMs.get(alertId) ?? 0;
-  if (now - last < 15_000) return;
+  const urgent = liveProfit.length > 0 || liveStops.length === 0;
+  if (!urgent && now - last < 15_000) return;
   gtcProtectiveLastAttemptMs.set(alertId, now);
   gtcProtectiveInFlight.add(alertId);
   try {
-    const rows = await db
-      .select()
-      .from(brokerPaperOrders)
-      .where(eq(brokerPaperOrders.sourceAlertId, alertId));
-    const liveProtective = (kind: string) =>
-      rows.some(
-        (r) =>
-          String(r.side ?? "").toUpperCase() === "SELL" &&
-          String(r.orderType ?? "").toUpperCase() === kind &&
-          isLiveBrokerStatus(r.status),
-      );
-    const hasProfit = liveProtective("GTC_PROFIT");
-    const hasStop = liveProtective("GTC_STOP") || liveProtective("GTC_TRAIL");
-    if (hasProfit && hasStop) return;
+    for (const tp of liveProfit) {
+      if (/^\d+$/.test(String(tp.id))) {
+        await cancelSchwabOrder(input.userId, String(tp.id), alertId);
+        await db.update(brokerPaperOrders).set({ status: "CANCELED" }).where(eq(brokerPaperOrders.id, String(tp.id)));
+      }
+      console.warn(`SCHWAB_GTC_PROFIT_CANCEL alert=${alertId} orderId=${tp.id} — a +20% limit is not a trail`);
+    }
 
-    const cfg = resolvePositionExitConfig();
+    if (liveStops.length > 0 && stopMatches) return;
+    for (const st of liveStops) {
+      if (/^\d+$/.test(String(st.id))) {
+        await cancelSchwabOrder(input.userId, String(st.id), alertId);
+        await db.update(brokerPaperOrders).set({ status: "CANCELED" }).where(eq(brokerPaperOrders.id, String(st.id)));
+      }
+    }
+
     const qty = Math.max(1, Math.min(SCHWAB_ORDER_CONTRACTS, Number(input.quantity) || 1));
     const legs = schwabVerticalCloseLegs({ ...input, quantity: qty });
-    const profitCredit = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.spreadPreTrailTakeProfitPct / 100)));
-    const stopCredit = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.stopLossPct / 100)));
-    const trailOffset = schwabOrderPrice(Math.max(0.01, entry * (Math.abs(cfg.stopLossPct) / 100)));
+    const limitFloor = schwabOrderPrice(Math.max(0.01, desired.credit - 0.05));
 
-    if (!hasProfit) {
-      const body = buildSchwabVerticalDebitSpreadCloseOrder({
-        ...input,
-        quantity: qty,
-        limitNetCredit: profitCredit,
-        duration: "GOOD_TILL_CANCEL",
-      });
+    const attempts: Array<{ label: string; body: Record<string, unknown> }> = [
+      {
+        label: "gtc_stop",
+        body: {
+          orderType: "STOP",
+          session: "NORMAL",
+          duration: "GOOD_TILL_CANCEL",
+          stopPrice: desired.credit,
+          orderStrategyType: "SINGLE",
+          complexOrderStrategyType: "VERTICAL",
+          orderLegCollection: legs.orderLegCollection,
+        },
+      },
+      {
+        label: "gtc_stop_limit",
+        body: {
+          orderType: "STOP_LIMIT",
+          session: "NORMAL",
+          duration: "GOOD_TILL_CANCEL",
+          stopPrice: desired.credit,
+          price: limitFloor,
+          orderStrategyType: "SINGLE",
+          complexOrderStrategyType: "VERTICAL",
+          orderLegCollection: legs.orderLegCollection,
+        },
+      },
+      {
+        label: "gtc_trailing_stop",
+        body: {
+          orderType: "TRAILING_STOP",
+          session: "NORMAL",
+          duration: "GOOD_TILL_CANCEL",
+          stopPriceLinkBasis: "MARK",
+          stopPriceLinkType: "VALUE",
+          stopPriceOffset: schwabOrderPrice(Math.max(0.01, entry - desired.credit)),
+          orderStrategyType: "SINGLE",
+          complexOrderStrategyType: "VERTICAL",
+          orderLegCollection: legs.orderLegCollection,
+        },
+      },
+    ];
+
+    for (const attempt of attempts) {
       const result = await postSchwabJsonOrder({
         userId: input.userId,
         sourceAlertId: alertId,
-        body,
-        logLabel: "gtc_take_profit",
+        body: attempt.body,
+        logLabel: `${attempt.label}:${desired.label}`,
       });
       if (result.orderId) {
         await recordLiveSellOrder({
@@ -1963,81 +2045,20 @@ async function ensureSchwabGtcProtectives(input: {
           userId: input.userId,
           symbol: input.symbol,
           quantity: qty,
-          orderType: "GTC_PROFIT",
-          limitPrice: result.limitPrice,
+          orderType: desired.kind,
+          limitPrice: desired.credit,
           status: result.ok ? result.status : "REJECTED",
           sourceAlertId: alertId,
         });
       }
-      console.warn(
-        `SCHWAB_GTC_PROFIT alert=${alertId} ok=${result.ok} credit=${profitCredit} status=${result.status} detail=${result.detail ?? ""}`,
-      );
-    }
-
-    if (!hasStop) {
-      const trailBody = {
-        orderType: "TRAILING_STOP",
-        session: "NORMAL",
-        duration: "GOOD_TILL_CANCEL",
-        stopPriceLinkBasis: "MARK",
-        stopPriceLinkType: "VALUE",
-        stopPriceOffset: trailOffset,
-        orderStrategyType: "SINGLE",
-        complexOrderStrategyType: "VERTICAL",
-        orderLegCollection: legs.orderLegCollection,
-      };
-      const trail = await postSchwabJsonOrder({
-        userId: input.userId,
-        sourceAlertId: alertId,
-        body: trailBody,
-        logLabel: "gtc_trailing_stop",
-      });
-      if (trail.ok && trail.orderId) {
-        await recordLiveSellOrder({
-          orderId: trail.orderId,
-          userId: input.userId,
-          symbol: input.symbol,
-          quantity: qty,
-          orderType: "GTC_TRAIL",
-          limitPrice: trailOffset,
-          status: trail.status,
-          sourceAlertId: alertId,
-        });
-        console.warn(`SCHWAB_GTC_TRAIL alert=${alertId} ok=true offset=${trailOffset} orderId=${trail.orderId}`);
+      if (result.ok) {
+        console.warn(
+          `SCHWAB_GTC_STOP_WORKING alert=${alertId} kind=${desired.kind} ${desired.label} stop=${desired.credit} via=${attempt.label} orderId=${result.orderId}`,
+        );
         return;
       }
       console.warn(
-        `SCHWAB_GTC_TRAIL alert=${alertId} ok=false status=${trail.status} detail=${trail.detail ?? ""} — trying GTC STOP`,
-      );
-      const stopBody = {
-        orderType: "STOP",
-        session: "NORMAL",
-        duration: "GOOD_TILL_CANCEL",
-        stopPrice: stopCredit,
-        orderStrategyType: "SINGLE",
-        complexOrderStrategyType: "VERTICAL",
-        orderLegCollection: legs.orderLegCollection,
-      };
-      const stop = await postSchwabJsonOrder({
-        userId: input.userId,
-        sourceAlertId: alertId,
-        body: stopBody,
-        logLabel: "gtc_stop_loss",
-      });
-      if (stop.orderId) {
-        await recordLiveSellOrder({
-          orderId: stop.orderId,
-          userId: input.userId,
-          symbol: input.symbol,
-          quantity: qty,
-          orderType: "GTC_STOP",
-          limitPrice: stopCredit,
-          status: stop.ok ? stop.status : "REJECTED",
-          sourceAlertId: alertId,
-        });
-      }
-      console.warn(
-        `SCHWAB_GTC_STOP alert=${alertId} ok=${stop.ok} stop=${stopCredit} status=${stop.status} detail=${stop.detail ?? ""}`,
+        `SCHWAB_GTC_STOP_REJECTED alert=${alertId} via=${attempt.label} ${desired.label} status=${result.status} detail=${result.detail ?? ""}`,
       );
     }
   } catch (e) {
@@ -10174,6 +10195,7 @@ async function buildEmitTradeWithExecution(
         expirationDate: expiry,
         quantity: SCHWAB_ORDER_CONTRACTS,
         entryDebit: entry,
+        peakPnlPct: pos.id != null ? Number(peakPnlByPosId[Number(pos.id)] ?? 0) : 0,
       });
     }
   }
@@ -10456,6 +10478,7 @@ async function buildEmitTradeWithExecution(
           }
         }
       }
+      await placeGtcProtectivesForOpenPositions(open);
     } catch (err) {
       console.error("Backtest monitor error:", err);
     } finally {
