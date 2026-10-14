@@ -1816,6 +1816,14 @@ function buildSchwabVerticalDebitSpreadCloseOrder(input: {
 const gtcProtectiveLastAttemptMs = new Map<number, number>();
 const gtcProtectiveInFlight = new Set<number>();
 
+/**
+ * HOOD 113/117 call, alert 8054, expiration 2026-10-23.
+ * This open is already through -50%. Do not sell it and do not touch its working profit order.
+ * Profit target only, until expiration.
+ */
+const HOLD_TO_EXPIRY_ALERT_IDS = new Set<number>([8054]);
+const schwabFilledCloseAlertIds = new Set<number>();
+
 async function postSchwabJsonOrder(input: {
   userId: number;
   sourceAlertId: number;
@@ -1953,8 +1961,20 @@ async function ensureSchwabGtcProtectives(input: {
     const sellRows = rows.filter((r) => String(r.side ?? "").toUpperCase() === "SELL");
     for (const sell of sellRows) {
       if (!/^\d+$/.test(String(sell.id))) continue;
+      if (String(sell.status ?? "").toUpperCase() === "FILLED") {
+        schwabFilledCloseAlertIds.add(alertId);
+        return;
+      }
       const polled = await fetchSchwabOrderStatus(input.userId, String(sell.id));
-      if (!polled || polled.filled) continue;
+      if (polled?.filled) {
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "FILLED" })
+          .where(eq(brokerPaperOrders.id, String(sell.id)));
+        schwabFilledCloseAlertIds.add(alertId);
+        return;
+      }
+      if (!polled) continue;
       if (polled.rejected) {
         if (String(sell.status ?? "").toUpperCase() !== "REJECTED" && String(sell.status ?? "").toUpperCase() !== "CANCELED") {
           await db
@@ -2120,6 +2140,15 @@ async function submitLiveSchwabCloseFromPosition(input: {
   if (existing) return existing.catch(() => ({ ok: false, kind: "failed" as const }));
 
   const job = (async (): Promise<LiveSchwabCloseResult> => {
+    if (
+      HOLD_TO_EXPIRY_ALERT_IDS.has(alertId) &&
+      (input.exitReason === "STOP_LOSS" || input.exitReason === "BREAKEVEN")
+    ) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=hold_to_expiry exit=${input.exitReason} — profit order stays working`,
+      );
+      return { ok: false, kind: "skipped" };
+    }
     if (
       !Number.isFinite(input.longStrike) ||
       !Number.isFinite(input.shortStrike) ||
@@ -10347,10 +10376,49 @@ async function buildEmitTradeWithExecution(
 
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
+        const holdToExpiry = HOLD_TO_EXPIRY_ALERT_IDS.has(Number(pos.alertId));
+        if (holdToExpiry && schwabFilledCloseAlertIds.has(Number(pos.alertId))) {
+          const sellRows = await db
+            .select()
+            .from(brokerPaperOrders)
+            .where(eq(brokerPaperOrders.sourceAlertId, Number(pos.alertId)));
+          const filledSell = sellRows.find(
+            (s) =>
+              String(s.side ?? "").toUpperCase() === "SELL" &&
+              String(s.status ?? "").toUpperCase() === "FILLED",
+          );
+          const fillPx = Number(filledSell?.limitPrice);
+          const exitPremiumLive = Number.isFinite(fillPx) && fillPx > 0 ? fillPx : markRounded;
+          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0
+            ? pnlAt(entryPrem, exitPremiumLive)
+            : pnlPct;
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr: exitPremiumLive.toFixed(2),
+            pnlStr: (Number.isFinite(bookedPnlPct) ? bookedPnlPct : pnlPct).toFixed(2),
+            exitReason: "PROFIT_TARGET",
+            exitPremium: exitPremiumLive,
+            now,
+            triggerLog:
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=gtc_filled bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : pnlPct.toFixed(2)}`,
+            consoleLog: `✅ Profit target filled ${pos.optionType} ${pos.symbol}`,
+          });
+          continue;
+        }
+        if (holdToExpiry && (hardStopHit || (peak + EPS >= BE_ARM_PCT && pnlPct <= EPS))) {
+          const holdKey = Number(pos.id);
+          const holdNow = Date.now();
+          if (holdNow - (spreadFloorHoldLogMs.get(holdKey) ?? 0) > 5 * 60_000) {
+            spreadFloorHoldLogMs.set(holdKey, holdNow);
+            console.warn(
+              `POSITION_HOLD_TO_EXPIRY id=${pos.id} alert=${pos.alertId} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} — stop is off for this trade, profit order stays working until expiration`,
+            );
+          }
+        }
 
         // Hard stop first. A trade that already tagged +15% still gets stopped if it gaps
         // through −50%; the breakeven lock only applies while P&L is still above that stop.
-        if (hardStopHit) {
+        if (!holdToExpiry && hardStopHit) {
           const exitPremiumLive = markRounded;
           const markPnl =
             Number.isFinite(entryPrem) && entryPrem > 0
@@ -10370,7 +10438,7 @@ async function buildEmitTradeWithExecution(
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
-        } else if (peak + EPS >= BE_ARM_PCT && pnlPct <= EPS) {
+        } else if (!holdToExpiry && peak + EPS >= BE_ARM_PCT && pnlPct <= EPS) {
           const exitPremiumLive = markRounded;
           const markPnl =
             Number.isFinite(entryPrem) && entryPrem > 0
