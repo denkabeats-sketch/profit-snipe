@@ -60,10 +60,10 @@ export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
  */
 export const LIVE_MIN_ORB_EXTENSION_PCT = 0.08;
 /**
- * Blow-off cap. 1.0% rejected the actual movers (AAPL/AMZN routinely 1–2% by
- * mid-morning). Keep a ceiling so 3%+ verticals still get cut.
+ * Blow-off cap. Alerts belong on the first close through the opening range.
+ * A name already 1%+ through is a late chase, not that first candle.
  */
-export const LIVE_MAX_ORB_EXTENSION_PCT = 2.5;
+export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;

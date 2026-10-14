@@ -5194,62 +5194,18 @@ const closedFiveMinBarCache: Record<string, { bar: FiveMinBar; ts: number }> = {
 const FIVE_MIN_BAR_CACHE_MS = 4 * 60 * 1000;
 
 async function getLastFiveMinuteBar(symbol: string): Promise<FiveMinBar | null> {
-  const sym = symbol.toUpperCase();
-  const now = Date.now();
-  const cached = closedFiveMinBarCache[sym];
-  if (cached && now - cached.ts < FIVE_MIN_BAR_CACHE_MS) return cached.bar;
-
-  const end = now;
-  const start = end - 24 * 60 * 60 * 1000;
-  const params = new URLSearchParams({
-    symbol: symbol.toUpperCase(),
-    periodType: "day",
-    period: "1",
-    frequencyType: "minute",
-    frequency: "5",
-    needExtendedHoursData: "false",
-    startDate: String(start),
-    endDate: String(end),
-  });
-  const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
-  try {
-    const bars = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; close?: number; c?: number; high?: number; h?: number; low?: number; l?: number; open?: number; o?: number; volume?: number; v?: number }> | undefined;
-    if (!bars?.length) return null;
-
-    const now = Date.now();
-    const FIVE_MIN_MS = 5 * 60 * 1000;
-    const withT = bars
-      .map((b) => ({
-        t: normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0)),
-        b,
-      }))
-      .filter((x) => Number.isFinite(x.t) && x.t > 0);
-    withT.sort((a, b) => a.t - b.t);
-    const closedBars = withT.filter((x) => x.t < now - FIVE_MIN_MS).slice(-8);
-    if (closedBars.length === 0) return null;
-    const lastEntry = closedBars[closedBars.length - 1];
-    const last = lastEntry.b;
-    const barStartMs = lastEntry.t;
-    const barEndMs = barStartMs + FIVE_MIN_MS;
-    const close = Number(last.close ?? last.c);
-    const high = Number(last.high ?? last.h);
-    const low = Number(last.low ?? last.l);
-    if (!Number.isFinite(close) || !Number.isFinite(high) || !Number.isFinite(low)) return null;
-    const open = Number(last.open ?? last.o);
-    const volume = Number(last.volume ?? last.v);
-    const bar: FiveMinBar = {
-      close,
-      high,
-      low,
-      barEndMs,
-      ...(Number.isFinite(open) ? { open } : {}),
-      ...(Number.isFinite(volume) ? { volume } : {}),
-    };
-    closedFiveMinBarCache[sym] = { bar, ts: now };
-    return bar;
-  } catch {
-    return null;
-  }
+  const bars = await getRecentFiveMinuteBars(symbol, 420);
+  const last = bars[bars.length - 1];
+  if (!last) return null;
+  const FIVE_MIN_MS = 5 * 60 * 1000;
+  return {
+    close: last.close,
+    high: last.high,
+    low: last.low,
+    barEndMs: last.t + FIVE_MIN_MS,
+    ...(last.open != null && Number.isFinite(last.open) ? { open: last.open } : {}),
+    ...(Number.isFinite(last.volume) ? { volume: last.volume } : {}),
+  };
 }
 
 const SIDEWAYS_RANGE_MAX = 0.01; // <1% range over recent window
@@ -5292,7 +5248,7 @@ function pruneLiveEmitMemory(nowMs: number = Date.now()): void {
 }
 
 const recentFiveMinBarsCache = new Map<string, { at: number; bars: FiveMinBarExt[] }>();
-const RECENT_FIVE_MIN_BARS_CACHE_MS = 90_000;
+const RECENT_FIVE_MIN_BARS_CACHE_MS = 45_000;
 
 async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Promise<FiveMinBarExt[]> {
   const normalizedSymbol = String(symbol ?? "").trim().toUpperCase();
@@ -5323,28 +5279,64 @@ async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Pr
     h?: number;
     low?: number;
     l?: number;
+    open?: number;
+    o?: number;
     volume?: number;
     v?: number;
   }> | undefined;
   if (!bars?.length) return [];
   const cutoff = end - lookbackMinutes * 60_000;
   const out = bars
-    .map((b) => ({
-      t: normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0)),
-      close: Number(b.close ?? b.c),
-      high: Number(b.high ?? b.h),
-      low: Number(b.low ?? b.l),
-      volume: Number(b.volume ?? b.v ?? 0),
-    }))
+    .map((b) => {
+      const open = Number(b.open ?? b.o);
+      return {
+        t: normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0)),
+        close: Number(b.close ?? b.c),
+        high: Number(b.high ?? b.h),
+        low: Number(b.low ?? b.l),
+        volume: Number(b.volume ?? b.v ?? 0),
+        ...(Number.isFinite(open) ? { open } : {}),
+      };
+    })
     .filter((b) => Number.isFinite(b.t) && b.t >= cutoff && b.t < end - 5 * 60_000)
     .filter((b) => Number.isFinite(b.close) && Number.isFinite(b.high) && Number.isFinite(b.low))
     .sort((a, b) => a.t - b.t);
   recentFiveMinBarsCache.set(cacheKey, { at: end, bars: out });
-  if (recentFiveMinBarsCache.size > 48) {
+  if (recentFiveMinBarsCache.size > 160) {
     const oldest = [...recentFiveMinBarsCache.entries()].sort((a, b) => a[1].at - b[1].at);
-    for (let i = 0; i < oldest.length - 32; i++) recentFiveMinBarsCache.delete(oldest[i]![0]);
+    for (let i = 0; i < oldest.length - 140; i++) recentFiveMinBarsCache.delete(oldest[i]![0]);
   }
   return out;
+}
+
+const FIRST_CLOSE_RETRY_MS = 5 * 60 * 1000;
+
+/**
+ * Earliest 5-minute bar today that starts at or after 9:45 ET and closes outside the ORB.
+ * That bar, and the next one, are the only bars allowed to alert.
+ */
+function firstPostOrbCloseBreak(
+  bars: FiveMinBarExt[],
+  orbHigh: number,
+  orbLow: number,
+  etDate: string,
+): { callStartMs: number | null; putStartMs: number | null } {
+  let callStartMs: number | null = null;
+  let putStartMs: number | null = null;
+  for (const b of bars) {
+    if (getEtClockParts(new Date(b.t)).ymd !== etDate) continue;
+    const { hour, minute } = getEtHourMinute(b.t);
+    if (hour < 9 || (hour === 9 && minute < 45)) continue;
+    if (callStartMs == null && b.close > orbHigh) callStartMs = b.t;
+    if (putStartMs == null && b.close < orbLow) putStartMs = b.t;
+    if (callStartMs != null && putStartMs != null) break;
+  }
+  return { callStartMs, putStartMs };
+}
+
+function isFirstCloseAlertBar(barStartMs: number, firstStartMs: number): boolean {
+  const delta = barStartMs - firstStartMs;
+  return Math.abs(delta) < 15_000 || Math.abs(delta - FIRST_CLOSE_RETRY_MS) < 15_000;
 }
 
 function calcApproxVwap(bars: FiveMinBarExt[]): number | null {
@@ -5445,27 +5437,6 @@ function orbExtensionPct(trade: {
   return 0;
 }
 
-function hasTwoClosedBarsOutsideOrb(
-  bars: FiveMinBarExt[],
-  optionType: string,
-  orbHigh: number,
-  orbLow: number,
-): { ok: boolean; snappedBack: boolean } {
-  if (bars.length < 3) return { ok: false, snappedBack: false };
-  const isCall = String(optionType ?? "").toUpperCase().startsWith("C");
-  const last = bars[bars.length - 1];
-  const prev1 = bars[bars.length - 2];
-  const prev2 = bars[bars.length - 3];
-  if (isCall) {
-    const ok = prev1.close > orbHigh && prev2.close > orbHigh;
-    const snappedBack = last.close <= orbHigh;
-    return { ok, snappedBack };
-  }
-  const ok = prev1.close < orbLow && prev2.close < orbLow;
-  const snappedBack = last.close >= orbLow;
-  return { ok, snappedBack };
-}
-
 async function evaluateSidewaysPreTradeFilter(params: {
   trade: {
     symbol: string;
@@ -5498,19 +5469,6 @@ async function evaluateSidewaysPreTradeFilter(params: {
   const ext = orbExtensionPct(trade);
   if (ext < SIDEWAYS_MIN_ORB_EXTENSION) {
     return block("sideways_weak_orb_extension");
-  }
-
-  const orbHigh = Number(trade.openingHigh ?? 0);
-  const orbLow = Number(trade.openingLow ?? 0);
-  if (orbHigh > 0 && orbLow > 0) {
-    const bars = await getRecentFiveMinuteBars(trade.symbol, 60);
-    const conf = hasTwoClosedBarsOutsideOrb(bars, trade.optionType, orbHigh, orbLow);
-    if (!conf.ok) {
-      return block("sideways_orb_not_held_2_candles");
-    }
-    if (conf.snappedBack) {
-      return block("sideways_orb_snapback");
-    }
   }
 
   return { blocked: false, marketCondition: "SIDEWAYS" };
@@ -6304,6 +6262,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     atmDistance: 0,
     premium: 0,
     momentum: 0,
+    lateBreak: 0,
   };
 
   const trades: ScannerQualifiedTrade[] = [];
@@ -6326,6 +6285,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     atmDistance: 0,
     premium: 0,
     momentum: 0,
+    lateBreak: 0,
   });
   const mergeScannerBlockTally = (into: ScannerBlockTally, from: ScannerBlockTally) => {
     (Object.keys(into) as (keyof ScannerBlockTally)[]).forEach((k) => {
@@ -6380,34 +6340,29 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     const callLevel = orbHigh;
     const putLevel = orbLow;
-    // Use wick or close — requiring only the 5m *close* outside ORB suppressed most real breakouts.
-    const callBreakout = close5m > callLevel || high5m > callLevel;
-    const putBreakout = close5m < putLevel || low5m < putLevel;
+    // The candle must CLOSE outside the opening range. A wick is not a breakout.
+    const callBreakout = close5m > callLevel;
+    const putBreakout = close5m < putLevel;
 
-    if (callBreakout && !putBreakout) {
+    if (callBreakout) {
       isCall = true;
-      breakPct = Math.max(
-        (close5m - orbHigh) / orbHigh,
-        (high5m - orbHigh) / orbHigh,
-      );
-    } else if (putBreakout && !callBreakout) {
+      breakPct = (close5m - orbHigh) / orbHigh;
+    } else if (putBreakout) {
       isCall = false;
-      breakPct = Math.max(
-        (orbLow - close5m) / orbLow,
-        (orbLow - low5m) / orbLow,
-      );
-    } else if (callBreakout && putBreakout) {
-      const up = Math.max((high5m - orbHigh) / orbHigh, (close5m - orbHigh) / orbHigh);
-      const dn = Math.max((orbLow - low5m) / orbLow, (orbLow - close5m) / orbLow);
-      if (up >= dn) {
-        isCall = true;
-        breakPct = up;
-      } else {
-        isCall = false;
-        breakPct = dn;
-      }
+      breakPct = (orbLow - close5m) / orbLow;
     } else {
       b.insideOrb++;
+      return { trade: null, b, sigDelta };
+    }
+
+    // Only the first close through the range, plus the next 5-minute candle if filters miss it.
+    const sessionBars = await getRecentFiveMinuteBars(symbol, 420);
+    const barStartMs = breakoutBarEndMs - FIRST_CLOSE_RETRY_MS;
+    const etDate = getEtClockParts(new Date(barStartMs)).ymd;
+    const firstBreak = firstPostOrbCloseBreak(sessionBars, orbHigh, orbLow, etDate);
+    const firstStartMs = isCall ? firstBreak.callStartMs : firstBreak.putStartMs;
+    if (firstStartMs == null || !isFirstCloseAlertBar(barStartMs, firstStartMs)) {
+      b.lateBreak++;
       return { trade: null, b, sigDelta };
     }
 
