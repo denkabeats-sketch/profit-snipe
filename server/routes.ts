@@ -5309,11 +5309,9 @@ async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Pr
   return out;
 }
 
-const FIRST_CLOSE_RETRY_MS = 5 * 60 * 1000;
-
 /**
  * Earliest 5-minute bar today that starts at or after 9:45 ET and closes outside the ORB.
- * That bar, and the next one, are the only bars allowed to alert.
+ * That first close is the alert, whether it prints at 9:50 or late in the session.
  */
 function firstPostOrbCloseBreak(
   bars: FiveMinBarExt[],
@@ -5332,11 +5330,6 @@ function firstPostOrbCloseBreak(
     if (callStartMs != null && putStartMs != null) break;
   }
   return { callStartMs, putStartMs };
-}
-
-function isFirstCloseAlertBar(barStartMs: number, firstStartMs: number): boolean {
-  const delta = barStartMs - firstStartMs;
-  return Math.abs(delta) < 15_000 || Math.abs(delta - FIRST_CLOSE_RETRY_MS) < 15_000;
 }
 
 function calcApproxVwap(bars: FiveMinBarExt[]): number | null {
@@ -6355,13 +6348,14 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
-    // Only the first close through the range, plus the next 5-minute candle if filters miss it.
+    // First close through the range, at any time before the close. A later candle
+    // does not alert if an earlier one already closed outside.
     const sessionBars = await getRecentFiveMinuteBars(symbol, 420);
-    const barStartMs = breakoutBarEndMs - FIRST_CLOSE_RETRY_MS;
+    const barStartMs = breakoutBarEndMs - 5 * 60 * 1000;
     const etDate = getEtClockParts(new Date(barStartMs)).ymd;
     const firstBreak = firstPostOrbCloseBreak(sessionBars, orbHigh, orbLow, etDate);
     const firstStartMs = isCall ? firstBreak.callStartMs : firstBreak.putStartMs;
-    if (firstStartMs == null || !isFirstCloseAlertBar(barStartMs, firstStartMs)) {
+    if (firstStartMs == null || Math.abs(barStartMs - firstStartMs) >= 15_000) {
       b.lateBreak++;
       return { trade: null, b, sigDelta };
     }
