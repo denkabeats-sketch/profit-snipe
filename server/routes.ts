@@ -1937,7 +1937,11 @@ async function recordLiveSellOrder(input: {
   });
 }
 
-/** Keep a GTC working close on Schwab. Never cancel one that is already working. */
+/**
+ * Working sells for open spreads.
+ * The original HOOD call is left alone.
+ * Every other trade must not keep a fixed profit limit, or Schwab sells at that price and the trail never runs.
+ */
 async function ensureSchwabGtcProtectives(input: {
   userId: number;
   sourceAlertId: number;
@@ -2019,6 +2023,24 @@ async function ensureSchwabGtcProtectives(input: {
         }
         continue;
       }
+      const orderType = String(sell.orderType ?? "").toUpperCase();
+      if (orderType === "GTC_PROFIT") {
+        const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
+        if (!canceled) {
+          console.error(
+            `SCHWAB_PROFIT_CAP_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — fixed profit limit is still working, trail cannot run`,
+          );
+          return;
+        }
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "CANCELED" })
+          .where(eq(brokerPaperOrders.id, String(sell.id)));
+        console.warn(
+          `SCHWAB_PROFIT_CAP_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} — removed so the trade can trail above 30%`,
+        );
+        continue;
+      }
       await db
         .update(brokerPaperOrders)
         .set({ status: polled.status || "WORKING" })
@@ -2028,36 +2050,8 @@ async function ensureSchwabGtcProtectives(input: {
       );
       return;
     }
-
-    const cfg = resolvePositionExitConfig();
-    const credit = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.spreadPreTrailTakeProfitPct / 100)));
-    const qty = Math.max(1, Math.min(SCHWAB_ORDER_CONTRACTS, Number(input.quantity) || 1));
-    const body = buildSchwabVerticalDebitSpreadCloseOrder({
-      ...input,
-      quantity: qty,
-      limitNetCredit: credit,
-      duration: "GOOD_TILL_CANCEL",
-    });
-    const result = await postSchwabJsonOrder({
-      userId: input.userId,
-      sourceAlertId: alertId,
-      body,
-      logLabel: `gtc_working_credit:${credit}`,
-    });
-    if (result.orderId) {
-      await recordLiveSellOrder({
-        orderId: result.orderId,
-        userId: input.userId,
-        symbol: input.symbol,
-        quantity: qty,
-        orderType: "GTC_PROFIT",
-        limitPrice: credit,
-        status: result.ok ? result.status : "REJECTED",
-        sourceAlertId: alertId,
-      });
-    }
     console.warn(
-      `SCHWAB_GTC_WORKING_RESTORE alert=${alertId} symbol=${input.symbol} ok=${result.ok} credit=${credit} orderId=${result.orderId || "(none)"} detail=${result.detail ?? ""}`,
+      `SCHWAB_TRAIL_NO_FIXED_CAP alert=${alertId} symbol=${input.symbol} — no resting profit limit; trail sells after +35% with a 5 point giveback, and never under +30%`,
     );
   } catch (e) {
     console.error(`SCHWAB_GTC_PROTECT_FAIL alert=${alertId} ${(e as Error).message}`);
@@ -2252,13 +2246,18 @@ async function submitLiveSchwabCloseFromPosition(input: {
         input.exitReason === "BREAKEVEN";
       const neededCredit = schwabOrderPrice(Math.max(0.01, input.limitNetCredit));
       // A profit GTC sits far above a stop. Leaving it "working" means the −50% exit never reaches Schwab.
+      const trailReplacesCap =
+        input.exitReason === "PROFIT_TARGET" &&
+        !isHoldToExpiryTrade(alertId, input.positionId);
       const blocking = protectiveExit
         ? workingSells.filter((s) => {
             const limit = Number(s.limitPrice);
             return !Number.isFinite(limit) || limit > neededCredit + 0.05;
           })
-        : [];
-      if (!protectiveExit || blocking.length === 0) {
+        : trailReplacesCap
+          ? workingSells.filter((s) => String(s.orderType ?? "").toUpperCase() === "GTC_PROFIT")
+          : [];
+      if (blocking.length === 0) {
         schwabCloseSubmittedAlertIds.add(alertId);
         console.warn(
           `SCHWAB_CLOSE_KEEP_WORKING alert=${alertId} orders=${workingSells.length} reason=${input.exitReason} neededCredit=${neededCredit}`,
@@ -10519,6 +10518,33 @@ async function buildEmitTradeWithExecution(
               `POSITION_BREAKEVEN_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} beArm=${BE_ARM_PCT} fromLive=${fromLive}`,
             consoleLog: `🟡 Breakeven lock ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%)`,
           });
+        } else if (
+          isDebitSpreadOpen &&
+          peak + EPS >= spreadProfitFloorPct &&
+          peak + EPS < trailArmPct &&
+          pnlPct <= spreadProfitFloorPct + EPS &&
+          peak >= pnlPct + 1
+        ) {
+          const floorCredit = schwabOrderPrice(Math.max(0.01, entryPrem * (1 + spreadProfitFloorPct / 100)));
+          if (markRounded + 0.05 < floorCredit) {
+            await storage.updateBacktestPosition(pos.id, {
+              currentPrice: currentPremium.toFixed(2),
+              pnlPct: pnlPct.toFixed(2),
+            });
+          } else {
+            const bookedPnlPct = pnlAt(entryPrem, floorCredit);
+            await closePositionWithBrokerExit({
+              pos: pos as any,
+              exitStr: floorCredit.toFixed(2),
+              pnlStr: (Number.isFinite(bookedPnlPct) ? bookedPnlPct : pnlPct).toFixed(2),
+              exitReason: "PROFIT_TARGET",
+              exitPremium: floorCredit,
+              now,
+              triggerLog:
+                `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : "na"} floor=${spreadProfitFloorPct} peakPct=${peak.toFixed(2)}`,
+              consoleLog: `✅ Banked ${pos.optionType} ${pos.symbol} at ${spreadProfitFloorPct}% after a retrace`,
+            });
+          }
         } else if (
           inTrailingRegime &&
           pnlPct <= peak - TRAIL_PCT + EPS
