@@ -1286,6 +1286,22 @@ function schwabOrderPrice(px: number): number {
   return Number(px.toFixed(2));
 }
 
+/**
+ * Credit floor for a protective close. A NET_CREDIT limit is the minimum credit Schwab may fill,
+ * so a stop has to sit under the live mark or the order just rests while the spread keeps falling.
+ * Price improvement fills it at the bid when the bid is better than this floor.
+ */
+function marketableProtectiveCredit(exitReason: string, exitPremium: number): number {
+  const mark = Number.isFinite(exitPremium) && exitPremium > 0 ? exitPremium : 0.01;
+  const protective =
+    exitReason === "STOP_LOSS" || exitReason === "EXPIRED" || exitReason === "BREAKEVEN";
+  if (!protective) return schwabOrderPrice(Math.max(0.01, mark));
+  const concession = exitReason === "STOP_LOSS" || exitReason === "EXPIRED"
+    ? Math.max(0.1, mark * 0.5)
+    : Math.max(0.05, mark * 0.1);
+  return schwabOrderPrice(Math.max(0.01, mark - concession));
+}
+
 async function getValidSchwabTokensForUserGlobal(
   userId: number,
   app: SchwabAppKind = "default",
@@ -1847,11 +1863,36 @@ async function postSchwabJsonOrder(input: {
   };
 }
 
+/** Cancel one working Schwab order. Used only so a hard stop can replace a profit limit that cannot fill. */
 async function cancelSchwabOrder(userId: number, orderId: string, sourceAlertId: number): Promise<boolean> {
-  console.error(
-    `SCHWAB_ORDER_CANCEL_BLOCKED alert=${sourceAlertId} orderId=${orderId} user=${userId} — working orders are never canceled`,
-  );
-  return false;
+  if (!orderId || !/^\d+$/.test(orderId)) return false;
+  try {
+    const app = resolveSchwabTraderAppKind();
+    const accountHash = await resolveSchwabAccountHash(userId, app, sourceAlertId);
+    const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders/${encodeURIComponent(orderId)}`;
+    const resp = await schwabTraderFetchWithAuthRetry({
+      userId,
+      appKind: app,
+      url,
+      init: { method: "DELETE" },
+    });
+    const body = await resp.text().catch(() => "");
+    if (resp.ok || resp.status === 404) {
+      console.warn(
+        `SCHWAB_ORDER_CANCELED alert=${sourceAlertId} orderId=${orderId} http=${resp.status} — cleared so the protective exit can go out`,
+      );
+      return true;
+    }
+    console.error(
+      `SCHWAB_ORDER_CANCEL_FAIL alert=${sourceAlertId} orderId=${orderId} http=${resp.status} body=${body.slice(0, 300)}`,
+    );
+    return false;
+  } catch (e) {
+    console.error(
+      `SCHWAB_ORDER_CANCEL_FAIL alert=${sourceAlertId} orderId=${orderId} ${(e as Error).message}`,
+    );
+    return false;
+  }
 }
 
 async function recordLiveSellOrder(input: {
@@ -1990,11 +2031,13 @@ async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
   const userId = input.userId;
   const cfg = getSchwabOAuthEnv(app);
   const accountHash = await resolveSchwabAccountHash(userId, app, input.sourceAlertId);
-  const stopLossExit =
-    input.exitReason === "STOP_LOSS" || input.exitReason === "EXPIRED";
+  const protectiveExit =
+    input.exitReason === "STOP_LOSS" ||
+    input.exitReason === "EXPIRED" ||
+    input.exitReason === "BREAKEVEN";
   const body = buildSchwabVerticalDebitSpreadCloseOrder({
     ...input,
-    duration: stopLossExit ? "GOOD_TILL_CANCEL" : "DAY",
+    duration: protectiveExit ? "GOOD_TILL_CANCEL" : "DAY",
   });
   const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
   console.warn(
@@ -2134,13 +2177,61 @@ async function submitLiveSchwabCloseFromPosition(input: {
       schwabCloseSubmittedAlertIds.add(alertId);
       return { ok: true, kind: "already_filled" };
     }
-    const liveNow = sellRows.filter((s) => isLiveBrokerStatus(s.status));
-    if (liveNow.length > 0) {
-      schwabCloseSubmittedAlertIds.add(alertId);
-      console.warn(
-        `SCHWAB_CLOSE_KEEP_WORKING alert=${alertId} orders=${liveNow.length} — will not cancel a working order`,
-      );
-      return { ok: true, kind: "already_working" };
+    const workingSells = sellRows.filter((s) => {
+      const st = String(s.status ?? "").toUpperCase();
+      return st !== "FILLED" && isLiveBrokerStatus(st);
+    });
+    if (workingSells.length > 0) {
+      const protectiveExit =
+        input.exitReason === "STOP_LOSS" ||
+        input.exitReason === "EXPIRED" ||
+        input.exitReason === "BREAKEVEN";
+      const neededCredit = schwabOrderPrice(Math.max(0.01, input.limitNetCredit));
+      // A profit GTC sits far above a stop. Leaving it "working" means the −50% exit never reaches Schwab.
+      const blocking = protectiveExit
+        ? workingSells.filter((s) => {
+            const limit = Number(s.limitPrice);
+            return !Number.isFinite(limit) || limit > neededCredit + 0.05;
+          })
+        : [];
+      if (!protectiveExit || blocking.length === 0) {
+        schwabCloseSubmittedAlertIds.add(alertId);
+        console.warn(
+          `SCHWAB_CLOSE_KEEP_WORKING alert=${alertId} orders=${workingSells.length} reason=${input.exitReason} neededCredit=${neededCredit}`,
+        );
+        return { ok: true, kind: "already_working" };
+      }
+      for (const sell of blocking) {
+        const canceled = await cancelSchwabOrder(userId, String(sell.id), alertId);
+        if (!canceled) {
+          console.error(
+            `SCHWAB_STOP_BLOCKED alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} neededCredit=${neededCredit} — profit order is still working, stop was not sent`,
+          );
+          return { ok: false, kind: "failed" };
+        }
+        const afterCancel = await fetchSchwabOrderStatus(userId, String(sell.id));
+        if (afterCancel?.filled) {
+          schwabCloseSubmittedAlertIds.add(alertId);
+          return { ok: true, kind: "already_filled" };
+        }
+        if (
+          afterCancel &&
+          !afterCancel.rejected &&
+          isLiveBrokerStatus(afterCancel.status)
+        ) {
+          console.error(
+            `SCHWAB_STOP_BLOCKED alert=${alertId} orderId=${sell.id} status=${afterCancel.status} — cancel did not clear the working order`,
+          );
+          return { ok: false, kind: "failed" };
+        }
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "CANCELED" })
+          .where(eq(brokerPaperOrders.id, String(sell.id)));
+        console.warn(
+          `SCHWAB_STOP_REPLACES_PROFIT alert=${alertId} canceledOrder=${sell.id} oldLimit=${String(sell.limitPrice)} stopCredit=${neededCredit}`,
+        );
+      }
     }
 
     if (!openRow || !/^\d+$/.test(String(openRow.id))) {
@@ -8530,6 +8621,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   /** Throttle for the always-on missing-leg warning (position id → last warn epoch ms). */
   const spreadLegGapWarnMsByPositionId = new Map<number, number>();
   const peakPnlByPosId: Record<number, number> = {};
+  const spreadFloorHoldLogMs = new Map<number, number>();
 
   function clearPostResetEntryMemory(): void {
     liveDebitSpreadShortKByPositionId.clear();
@@ -9978,10 +10070,7 @@ async function buildEmitTradeWithExecution(
         longStrike: longK,
         shortStrike: shortK,
         expirationDate: expiry,
-        limitNetCredit:
-          exitReason === "STOP_LOSS" || exitReason === "EXPIRED"
-            ? Math.max(0.01, Math.round((exitPremium - 0.05) * 100) / 100)
-            : Math.max(0.01, exitPremium),
+        limitNetCredit: marketableProtectiveCredit(exitReason, exitPremium),
         exitReason,
       });
       if (close.kind === "open_rejected" || close.kind === "no_open") {
@@ -9992,12 +10081,20 @@ async function buildEmitTradeWithExecution(
         console.error(
           `SCHWAB_CLOSE_KEEP_OPEN position=${pos.id} alert=${alertId} kind=${close.kind} reason=${exitReason} — filled tracker stays OPEN and will retry`,
         );
+        await storage.updateBacktestPosition(pos.id, {
+          currentPrice: exitStr,
+          pnlPct: pnlStr,
+        });
         return;
       }
       if (close.kind !== "already_filled") {
         console.warn(
           `SCHWAB_CLOSE_PENDING position=${pos.id} alert=${alertId} kind=${close.kind} reason=${exitReason} — waiting for Schwab fill`,
         );
+        await storage.updateBacktestPosition(pos.id, {
+          currentPrice: exitStr,
+          pnlPct: pnlStr,
+        });
         return;
       }
     } else if (!LIVE_SCHWAB_ORDERS_ENABLED) {
@@ -10232,37 +10329,28 @@ async function buildEmitTradeWithExecution(
           hasShortDb ||
           (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
 
-        const trailArmPct = isDebitSpreadOpen ? spreadTrailArmPct : exitCfg.trailActivatePct;
+        const spreadProfitFloorPct = exitCfg.spreadPreTrailTakeProfitPct;
+        const trailArmPct = isDebitSpreadOpen
+          ? Math.max(spreadTrailArmPct, spreadProfitFloorPct + TRAIL_PCT)
+          : exitCfg.trailActivatePct;
 
         const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
         const markRounded = money2(currentPremium);
+        // Stop on the cent the screen shows. $1.40 → $0.70 is the −50% stop even when the
+        // unrounded percent is still −49.6.
+        const stopMark = Number.isFinite(entryPrem) && entryPrem > 0
+          ? money2(entryPrem * (1 + STOP_LOSS_PCT / 100))
+          : NaN;
+        const hardStopHit =
+          pnlPct <= STOP_LOSS_PCT + EPS ||
+          (Number.isFinite(stopMark) && markRounded <= stopMark + EPS);
 
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
 
-        // Once a trade has been +15% (peak), it cannot ride back to the −50% stop.
-        // Live book: 15 overnight losers had already been +15% the same day, then died at −50%.
-        if (peak + EPS >= BE_ARM_PCT && pnlPct <= EPS) {
-          const exitPremiumLive = markRounded;
-          const markPnl =
-            Number.isFinite(entryPrem) && entryPrem > 0
-              ? pnlAt(entryPrem, exitPremiumLive)
-              : pnlPct;
-          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0 ? markPnl : pnlPct;
-          const exitStr = exitPremiumLive.toFixed(2);
-          const pnlStr = bookedPnlPct.toFixed(2);
-          await closePositionWithBrokerExit({
-            pos: pos as any,
-            exitStr,
-            pnlStr,
-            exitReason: bookedPnlPct > EPS ? "PROFIT_TARGET" : "BREAKEVEN",
-            exitPremium: exitPremiumLive,
-            now,
-            triggerLog:
-              `POSITION_BREAKEVEN_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} beArm=${BE_ARM_PCT} fromLive=${fromLive}`,
-            consoleLog: `🟡 Breakeven lock ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%)`,
-          });
-        } else if (pnlPct <= STOP_LOSS_PCT + EPS) {
+        // Hard stop first. A trade that already tagged +15% still gets stopped if it gaps
+        // through −50%; the breakeven lock only applies while P&L is still above that stop.
+        if (hardStopHit) {
           const exitPremiumLive = markRounded;
           const markPnl =
             Number.isFinite(entryPrem) && entryPrem > 0
@@ -10282,6 +10370,26 @@ async function buildEmitTradeWithExecution(
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
+        } else if (peak + EPS >= BE_ARM_PCT && pnlPct <= EPS) {
+          const exitPremiumLive = markRounded;
+          const markPnl =
+            Number.isFinite(entryPrem) && entryPrem > 0
+              ? pnlAt(entryPrem, exitPremiumLive)
+              : pnlPct;
+          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0 ? markPnl : pnlPct;
+          const exitStr = exitPremiumLive.toFixed(2);
+          const pnlStr = bookedPnlPct.toFixed(2);
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr,
+            pnlStr,
+            exitReason: bookedPnlPct > EPS ? "PROFIT_TARGET" : "BREAKEVEN",
+            exitPremium: exitPremiumLive,
+            now,
+            triggerLog:
+              `POSITION_BREAKEVEN_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} beArm=${BE_ARM_PCT} fromLive=${fromLive}`,
+            consoleLog: `🟡 Breakeven lock ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%)`,
+          });
         } else if (
           inTrailingRegime &&
           pnlPct <= peak - TRAIL_PCT + EPS
@@ -10289,6 +10397,23 @@ async function buildEmitTradeWithExecution(
           const exitStr = markRounded.toFixed(2);
           const bookedPnlPct = pnlAt(entryPrem, markRounded);
           const pnlStr = bookedPnlPct.toFixed(2);
+          if (
+            isDebitSpreadOpen &&
+            (!Number.isFinite(bookedPnlPct) || bookedPnlPct + EPS < spreadProfitFloorPct)
+          ) {
+            await storage.updateBacktestPosition(pos.id, {
+              currentPrice: currentPremium.toFixed(2),
+              pnlPct: pnlPct.toFixed(2),
+            });
+            const holdKey = Number(pos.id);
+            const holdNow = Date.now();
+            if (holdNow - (spreadFloorHoldLogMs.get(holdKey) ?? 0) > 5 * 60_000) {
+              spreadFloorHoldLogMs.set(holdKey, holdNow);
+              console.warn(
+                `POSITION_TRAIL_HELD id=${pos.id} symbol=${pos.symbol} bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : "na"} floor=${spreadProfitFloorPct} peakPct=${peak.toFixed(2)} — gap is below the debit-spread profit floor, leaving the working target`,
+              );
+            }
+          } else {
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
@@ -10298,8 +10423,9 @@ async function buildEmitTradeWithExecution(
             now,
             triggerLog:
               `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} trailArm=${trailArmPct} giveback=${TRAIL_PCT} fromLive=${fromLive}`,
-            consoleLog: `✅ Trailed ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%, no fixed cap)`,
+            consoleLog: `✅ Trailed ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%, floor ${isDebitSpreadOpen ? spreadProfitFloorPct : 0}%)`,
           });
+          }
         } else {
           await storage.updateBacktestPosition(pos.id, {
             currentPrice: currentPremium.toFixed(2),
