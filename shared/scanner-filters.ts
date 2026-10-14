@@ -96,13 +96,14 @@ export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /**
- * Alert window: 9:45 AM–2:40 PM ET.
+ * Alert window: 9:45 AM–11:30 AM ET.
  * 9:30–9:45 is ORB only — no alerts until the opening range locks.
- * The first close through that range can happen any time before 2:40.
- * 310 min after 9:30 = 2:40 PM ET.
+ * The first close through that range can happen any time before 11:30.
+ * Live book: alerts after 11:30 were 19W/19L; alerts before 11:30 were 102W/48L.
+ * 120 min after 9:30 = 11:30 AM ET.
  */
 export const LIVE_MIN_MINS_SINCE_OPEN_ET = 15;
-export const LIVE_MAX_MINS_SINCE_OPEN_ET = 310;
+export const LIVE_MAX_MINS_SINCE_OPEN_ET = 120;
 
 export function contractNotionalUsd(input: {
   volume: number;

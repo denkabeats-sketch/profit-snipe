@@ -5311,7 +5311,7 @@ async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Pr
 
 /**
  * Earliest 5-minute bar today that starts at or after 9:45 ET and closes outside the ORB.
- * That first close is the alert, whether it prints at 9:50 or later, until 2:40 PM ET.
+ * That first close is the alert, whether it prints at 9:50 or later, until 11:30 AM ET.
  */
 function firstPostOrbCloseBreak(
   bars: FiveMinBarExt[],
@@ -6348,7 +6348,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       return { trade: null, b, sigDelta };
     }
 
-    // First close through the range, at any time until 2:40 PM ET. A later candle
+    // First close through the range, at any time until 11:30 AM ET. A later candle
     // does not alert if an earlier one already closed outside.
     const sessionBars = await getRecentFiveMinuteBars(symbol, 420);
     const barStartMs = breakoutBarEndMs - 5 * 60 * 1000;
