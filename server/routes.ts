@@ -1296,10 +1296,15 @@ function marketableProtectiveCredit(exitReason: string, exitPremium: number): nu
   const protective =
     exitReason === "STOP_LOSS" || exitReason === "EXPIRED" || exitReason === "BREAKEVEN";
   if (!protective) return schwabOrderPrice(Math.max(0.01, mark));
-  const concession = exitReason === "STOP_LOSS" || exitReason === "EXPIRED"
-    ? Math.max(0.1, mark * 0.5)
-    : Math.max(0.05, mark * 0.1);
-  return schwabOrderPrice(Math.max(0.01, mark - concession));
+  return schwabOrderPrice(Math.max(0.01, mark - 0.05));
+}
+
+/** Dollar credit for a -50% stop. This is the worst credit the stop order is allowed to accept. */
+function stopLossCredit(entryPrice: string | null | undefined): number | null {
+  const entry = parseFloat(String(entryPrice ?? ""));
+  if (!Number.isFinite(entry) || entry <= 0) return null;
+  const stopPct = resolvePositionExitConfig().stopLossPct;
+  return schwabOrderPrice(Math.max(0.01, entry * (1 + stopPct / 100)));
 }
 
 async function getValidSchwabTokensForUserGlobal(
@@ -1822,6 +1827,10 @@ const gtcProtectiveInFlight = new Set<number>();
  * Profit target only, until expiration.
  */
 const HOLD_TO_EXPIRY_ALERT_IDS = new Set<number>([8054]);
+const HOLD_TO_EXPIRY_POSITION_IDS = new Set<number>([6607]);
+function isHoldToExpiryTrade(alertId: number, positionId?: number | null): boolean {
+  return HOLD_TO_EXPIRY_ALERT_IDS.has(Number(alertId)) || HOLD_TO_EXPIRY_POSITION_IDS.has(Number(positionId));
+}
 const schwabFilledCloseAlertIds = new Set<number>();
 
 async function postSchwabJsonOrder(input: {
@@ -1959,6 +1968,32 @@ async function ensureSchwabGtcProtectives(input: {
       .from(brokerPaperOrders)
       .where(eq(brokerPaperOrders.sourceAlertId, alertId));
     const sellRows = rows.filter((r) => String(r.side ?? "").toUpperCase() === "SELL");
+    if (isHoldToExpiryTrade(alertId)) {
+      for (const sell of sellRows) {
+        if (!/^\d+$/.test(String(sell.id))) continue;
+        const dbStatus = String(sell.status ?? "").toUpperCase();
+        if (dbStatus === "FILLED") {
+          schwabFilledCloseAlertIds.add(alertId);
+          return;
+        }
+        const polled = await fetchSchwabOrderStatus(input.userId, String(sell.id));
+        if (polled?.filled) {
+          await db
+            .update(brokerPaperOrders)
+            .set({ status: "FILLED" })
+            .where(eq(brokerPaperOrders.id, String(sell.id)));
+          schwabFilledCloseAlertIds.add(alertId);
+          return;
+        }
+        if (dbStatus === "WORKING" || (polled && !polled.rejected && isLiveBrokerStatus(polled.status))) {
+          return;
+        }
+      }
+      console.warn(
+        `SCHWAB_GTC_HOLD_SKIP alert=${alertId} symbol=${input.symbol} — profit order is left alone, no new order will be sent`,
+      );
+      return;
+    }
     for (const sell of sellRows) {
       if (!/^\d+$/.test(String(sell.id))) continue;
       if (String(sell.status ?? "").toUpperCase() === "FILLED") {
@@ -2141,8 +2176,8 @@ async function submitLiveSchwabCloseFromPosition(input: {
 
   const job = (async (): Promise<LiveSchwabCloseResult> => {
     if (
-      HOLD_TO_EXPIRY_ALERT_IDS.has(alertId) &&
-      (input.exitReason === "STOP_LOSS" || input.exitReason === "BREAKEVEN")
+      isHoldToExpiryTrade(alertId, input.positionId) &&
+      (input.exitReason === "STOP_LOSS" || input.exitReason === "BREAKEVEN" || input.exitReason === "EXPIRED")
     ) {
       console.warn(
         `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=hold_to_expiry exit=${input.exitReason} — profit order stays working`,
@@ -10099,7 +10134,10 @@ async function buildEmitTradeWithExecution(
         longStrike: longK,
         shortStrike: shortK,
         expirationDate: expiry,
-        limitNetCredit: marketableProtectiveCredit(exitReason, exitPremium),
+        limitNetCredit:
+          exitReason === "STOP_LOSS"
+            ? (stopLossCredit(pos.entryPrice) ?? marketableProtectiveCredit(exitReason, exitPremium))
+            : marketableProtectiveCredit(exitReason, exitPremium),
         exitReason,
       });
       if (close.kind === "open_rejected" || close.kind === "no_open") {
@@ -10138,12 +10176,23 @@ async function buildEmitTradeWithExecution(
     liveDebitSpreadShortKByPositionId.delete(Number(pos.id));
     spreadPnlBasisMidByPositionId.delete(Number(pos.id));
 
+    let bookedExitStr = exitStr;
+    let bookedPnlStr = pnlStr;
+    if (exitReason === "STOP_LOSS") {
+      const credit = stopLossCredit(pos.entryPrice);
+      const entry = parseFloat(String(pos.entryPrice ?? ""));
+      if (credit != null && Number.isFinite(entry) && entry > 0) {
+        bookedExitStr = credit.toFixed(2);
+        bookedPnlStr = (((credit - entry) / entry) * 100).toFixed(2);
+      }
+    }
+
     await storage.updateBacktestPosition(pos.id, {
-      currentPrice: exitStr,
-      exitPrice: exitStr,
+      currentPrice: bookedExitStr,
+      exitPrice: bookedExitStr,
       exitTime: now,
       exitReason,
-      pnlPct: pnlStr,
+      pnlPct: bookedPnlStr,
       status: "CLOSED",
     });
     void fillExitOnSheet({
@@ -10152,9 +10201,9 @@ async function buildEmitTradeWithExecution(
       strike: pos.strikePrice as string,
       entryPrice: pos.entryPrice as string,
       entryTime: (pos.entryTime as any)?.toString() ?? "",
-      exitPrice: exitStr,
+      exitPrice: bookedExitStr,
       exitTime: now.toISOString(),
-      pnlPct: pnlStr,
+      pnlPct: bookedPnlStr,
       optionType: pos.optionType as string,
       alertId: pos.alertId ?? null,
     });
@@ -10284,7 +10333,12 @@ async function buildEmitTradeWithExecution(
 
       for (const pos of open) {
         const exp = String(pos.expirationDate ?? "").slice(0, 10);
-        if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < etToday) {
+        if (
+          exp &&
+          /^\d{4}-\d{2}-\d{2}$/.test(exp) &&
+          exp < etToday &&
+          !isHoldToExpiryTrade(Number(pos.alertId), Number(pos.id))
+        ) {
           const symbol = String(pos.symbol ?? "").toUpperCase();
           const strikeNum = toQuoteNum(pos.strikePrice);
           const shortStrikeNum = toQuoteNum(pos.shortStrikePrice);
@@ -10376,7 +10430,7 @@ async function buildEmitTradeWithExecution(
 
         const inTrailingRegime =
           !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
-        const holdToExpiry = HOLD_TO_EXPIRY_ALERT_IDS.has(Number(pos.alertId));
+        const holdToExpiry = isHoldToExpiryTrade(Number(pos.alertId), Number(pos.id));
         if (holdToExpiry && schwabFilledCloseAlertIds.has(Number(pos.alertId))) {
           const sellRows = await db
             .select()
@@ -10405,15 +10459,22 @@ async function buildEmitTradeWithExecution(
           });
           continue;
         }
-        if (holdToExpiry && (hardStopHit || (peak + EPS >= BE_ARM_PCT && pnlPct <= EPS))) {
-          const holdKey = Number(pos.id);
-          const holdNow = Date.now();
-          if (holdNow - (spreadFloorHoldLogMs.get(holdKey) ?? 0) > 5 * 60_000) {
-            spreadFloorHoldLogMs.set(holdKey, holdNow);
-            console.warn(
-              `POSITION_HOLD_TO_EXPIRY id=${pos.id} alert=${pos.alertId} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} — stop is off for this trade, profit order stays working until expiration`,
-            );
+        if (holdToExpiry) {
+          await storage.updateBacktestPosition(pos.id, {
+            currentPrice: currentPremium.toFixed(2),
+            pnlPct: pnlPct.toFixed(2),
+          });
+          if (hardStopHit || pnlPct <= EPS) {
+            const holdKey = Number(pos.id);
+            const holdNow = Date.now();
+            if (holdNow - (spreadFloorHoldLogMs.get(holdKey) ?? 0) > 5 * 60_000) {
+              spreadFloorHoldLogMs.set(holdKey, holdNow);
+              console.warn(
+                `POSITION_HOLD_TO_EXPIRY id=${pos.id} alert=${pos.alertId} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} — this trade is not stopped and its profit order is not canceled`,
+              );
+            }
           }
+          continue;
         }
 
         // Hard stop first. A trade that already tagged +15% still gets stopped if it gaps
