@@ -1596,12 +1596,50 @@ type LiveSchwabCloseResult = {
     | "missing_legs"
     | "no_user"
     | "skipped";
+  /** Net credit Schwab actually filled, when the order payload includes it. */
+  fillPrice?: number;
 };
+
+type SchwabOrderPayload = {
+  status?: string;
+  price?: number;
+  orderLegCollection?: Array<{ legId?: number; instruction?: string }>;
+  orderActivityCollection?: Array<{
+    executionLegs?: Array<{ legId?: number; price?: number; quantity?: number }>;
+  }>;
+};
+
+/** Net credit of a filled vertical: price sold minus price paid, from Schwab execution legs. */
+function schwabVerticalFillCredit(json: SchwabOrderPayload): number | null {
+  const legs = json.orderLegCollection ?? [];
+  const sellLeg = legs.find((leg) => String(leg.instruction ?? "").toUpperCase().includes("SELL"));
+  const buyLeg = legs.find((leg) => String(leg.instruction ?? "").toUpperCase().includes("BUY"));
+  const exec = (json.orderActivityCollection ?? []).flatMap((activity) => activity.executionLegs ?? []);
+  const avg = (legId: number | undefined): number | null => {
+    if (legId == null) return null;
+    let qty = 0;
+    let notional = 0;
+    for (const leg of exec) {
+      if (Number(leg.legId) !== Number(legId)) continue;
+      const px = Number(leg.price);
+      if (!Number.isFinite(px) || px <= 0) continue;
+      const q = Number(leg.quantity) > 0 ? Number(leg.quantity) : 1;
+      qty += q;
+      notional += px * q;
+    }
+    return qty > 0 ? notional / qty : null;
+  };
+  const sellPx = avg(sellLeg?.legId);
+  const buyPx = avg(buyLeg?.legId);
+  if (sellPx == null || buyPx == null) return null;
+  const net = sellPx - buyPx;
+  return Number.isFinite(net) && net > 0 ? schwabOrderPrice(net) : null;
+}
 
 async function fetchSchwabOrderStatus(
   userId: number,
   orderId: string,
-): Promise<{ status: string; filled: boolean; rejected: boolean } | null> {
+): Promise<{ status: string; filled: boolean; rejected: boolean; fillPrice: number | null } | null> {
   if (!orderId || !/^\d+$/.test(orderId)) return null;
   try {
     const app = resolveSchwabTraderAppKind();
@@ -1609,13 +1647,15 @@ async function fetchSchwabOrderStatus(
     const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders/${encodeURIComponent(orderId)}`;
     const resp = await schwabTraderFetchWithAuthRetry({ userId, appKind: app, url, timeoutMs: SCHWAB_HTTP_TIMEOUT_MS });
     if (!resp.ok) return null;
-    const json = (await resp.json()) as { status?: string };
+    const json = (await resp.json()) as SchwabOrderPayload;
     const status = String(json?.status ?? "").toUpperCase();
     if (!status) return null;
+    const filled = status === "FILLED";
     return {
       status,
-      filled: status === "FILLED",
+      filled,
       rejected: SCHWAB_REJECTED_ORDER_STATUSES.has(status),
+      fillPrice: filled ? schwabVerticalFillCredit(json) : null,
     };
   } catch {
     return null;
@@ -2224,8 +2264,7 @@ async function submitLiveSchwabCloseFromPosition(input: {
       .select()
       .from(brokerPaperOrders)
       .where(eq(brokerPaperOrders.sourceAlertId, alertId))
-      .orderBy(asc(brokerPaperOrders.createdAt))
-      .limit(8);
+      .orderBy(asc(brokerPaperOrders.createdAt));
     const buys = brokerRows.filter((r) => String(r.side ?? "").toUpperCase() === "BUY");
     const sells = brokerRows.filter((r) => String(r.side ?? "").toUpperCase() === "SELL");
     const openRow = buys[0] ?? brokerRows[0];
@@ -2252,7 +2291,16 @@ async function submitLiveSchwabCloseFromPosition(input: {
       );
       if (polled.filled) {
         schwabCloseSubmittedAlertIds.add(alertId);
-        return { ok: true, kind: "already_filled" };
+        const limitFallback = Number(sell.limitPrice);
+        const fillPrice = polled.fillPrice
+          ?? (Number.isFinite(limitFallback) && limitFallback > 0 ? schwabOrderPrice(limitFallback) : undefined);
+        if (fillPrice != null) {
+          await db
+            .update(brokerPaperOrders)
+            .set({ fillPrice: fillPrice.toFixed(2) })
+            .where(eq(brokerPaperOrders.id, String(sell.id)));
+        }
+        return { ok: true, kind: "already_filled", fillPrice };
       }
     }
     const sellsNow = await db
@@ -2261,9 +2309,19 @@ async function submitLiveSchwabCloseFromPosition(input: {
       .where(eq(brokerPaperOrders.sourceAlertId, alertId))
       .orderBy(asc(brokerPaperOrders.createdAt));
     const sellRows = sellsNow.filter((r) => String(r.side ?? "").toUpperCase() === "SELL");
-    if (sellRows.some((s) => String(s.status ?? "").toUpperCase() === "FILLED")) {
+    const filledSell = [...sellRows].reverse().find((s) => String(s.status ?? "").toUpperCase() === "FILLED");
+    if (filledSell) {
       schwabCloseSubmittedAlertIds.add(alertId);
-      return { ok: true, kind: "already_filled" };
+      let fillPrice = Number(filledSell.limitPrice);
+      if (/^\d+$/.test(String(filledSell.id))) {
+        const polledFill = await fetchSchwabOrderStatus(userId, String(filledSell.id));
+        if (polledFill?.fillPrice != null) fillPrice = polledFill.fillPrice;
+      }
+      return {
+        ok: true,
+        kind: "already_filled",
+        fillPrice: Number.isFinite(fillPrice) && fillPrice > 0 ? schwabOrderPrice(fillPrice) : undefined,
+      };
     }
     const workingSells = sellRows.filter((s) => {
       const st = String(s.status ?? "").toUpperCase();
@@ -2308,7 +2366,13 @@ async function submitLiveSchwabCloseFromPosition(input: {
         const afterCancel = await fetchSchwabOrderStatus(userId, String(sell.id));
         if (afterCancel?.filled) {
           schwabCloseSubmittedAlertIds.add(alertId);
-          return { ok: true, kind: "already_filled" };
+          const limitFallback = Number(sell.limitPrice);
+          return {
+            ok: true,
+            kind: "already_filled",
+            fillPrice: afterCancel.fillPrice
+              ?? (Number.isFinite(limitFallback) && limitFallback > 0 ? schwabOrderPrice(limitFallback) : undefined),
+          };
         }
         if (
           afterCancel &&
@@ -2403,7 +2467,15 @@ async function submitLiveSchwabCloseFromPosition(input: {
         console.warn(
           `SCHWAB_CLOSE_POLL alert=${alertId} orderId=${result.orderId} status=${polled.status}`,
         );
-        if (polled.filled) return { ok: true, kind: "already_filled" };
+        if (polled.filled) {
+          const limitFallback = Number(result.limitPrice);
+          return {
+            ok: true,
+            kind: "already_filled",
+            fillPrice: polled.fillPrice
+              ?? (Number.isFinite(limitFallback) && limitFallback > 0 ? schwabOrderPrice(limitFallback) : undefined),
+          };
+        }
         if (polled.rejected) {
           schwabCloseSubmittedAlertIds.delete(alertId);
           return { ok: false, kind: "failed" };
@@ -10157,6 +10229,7 @@ async function buildEmitTradeWithExecution(
     const opt = String(pos.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
     const expiry = String(pos.expirationDate ?? "").trim();
 
+    let brokerFill: number | null = null;
     if (LIVE_SCHWAB_ORDERS_ENABLED && isDebitSpread) {
       const close = await submitLiveSchwabCloseFromPosition({
         sourceAlertId: alertId,
@@ -10196,6 +10269,9 @@ async function buildEmitTradeWithExecution(
         });
         return;
       }
+      if (close.fillPrice != null && Number.isFinite(close.fillPrice) && close.fillPrice > 0) {
+        brokerFill = close.fillPrice;
+      }
     } else if (!LIVE_SCHWAB_ORDERS_ENABLED) {
       await recordPaperCloseFromPosition({
         sourceAlertId: alertId,
@@ -10210,7 +10286,13 @@ async function buildEmitTradeWithExecution(
 
     let bookedExitStr = exitStr;
     let bookedPnlStr = pnlStr;
-    if (exitReason === "STOP_LOSS") {
+    if (brokerFill != null) {
+      const entry = parseFloat(String(pos.entryPrice ?? ""));
+      bookedExitStr = schwabOrderPrice(brokerFill).toFixed(2);
+      if (Number.isFinite(entry) && entry > 0) {
+        bookedPnlStr = (((brokerFill - entry) / entry) * 100).toFixed(2);
+      }
+    } else if (exitReason === "STOP_LOSS") {
       const credit = stopLossCredit(pos.entryPrice);
       const entry = parseFloat(String(pos.entryPrice ?? ""));
       if (credit != null && Number.isFinite(entry) && entry > 0) {
