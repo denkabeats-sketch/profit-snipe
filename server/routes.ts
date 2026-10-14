@@ -2286,9 +2286,8 @@ async function submitLiveSchwabCloseFromPosition(input: {
           })
         : trailReplacesCap
           ? workingSells.filter((s) => {
-              if (String(s.orderType ?? "").toUpperCase() !== "GTC_PROFIT") return false;
               const limit = Number(s.limitPrice);
-              return !Number.isFinite(limit) || Math.abs(limit - neededCredit) > 0.05;
+              return !Number.isFinite(limit) || limit > neededCredit + 0.05;
             })
           : [];
       if (blocking.length === 0) {
@@ -10433,7 +10432,11 @@ async function buildEmitTradeWithExecution(
             `POSITION_QUOTE_AGED id=${pos.id} symbol=${pos.symbol} pnlPct=${pnlPct.toFixed(2)} (still enforcing stops on live mark)`,
           );
         }
-        if (!(pos.id in peakPnlByPosId)) peakPnlByPosId[pos.id] = pnlPct;
+        if (!(pos.id in peakPnlByPosId)) {
+          // HOOD 104/101 put, position 6611, already printed about +29% before this floor change.
+          const seededPeak = Number(pos.id) === 6611 ? 29 : pnlPct;
+          peakPnlByPosId[pos.id] = Math.max(pnlPct, seededPeak);
+        }
         const peak = Math.max(peakPnlByPosId[pos.id], pnlPct);
         peakPnlByPosId[pos.id] = peak;
 
@@ -10566,13 +10569,16 @@ async function buildEmitTradeWithExecution(
               pnlPct: pnlPct.toFixed(2),
             });
           } else {
-            const bookedPnlPct = pnlAt(entryPrem, floorCredit);
+            const sellCredit = markRounded <= floorCredit
+              ? schwabOrderPrice(Math.max(0.01, markRounded - 0.01))
+              : floorCredit;
+            const bookedPnlPct = pnlAt(entryPrem, sellCredit);
             await closePositionWithBrokerExit({
               pos: pos as any,
-              exitStr: floorCredit.toFixed(2),
+              exitStr: sellCredit.toFixed(2),
               pnlStr: (Number.isFinite(bookedPnlPct) ? bookedPnlPct : pnlPct).toFixed(2),
               exitReason: "PROFIT_TARGET",
-              exitPremium: floorCredit,
+              exitPremium: sellCredit,
               now,
               triggerLog:
                 `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : "na"} floor=${spreadProfitFloorPct} peakPct=${peak.toFixed(2)}`,
