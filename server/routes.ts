@@ -167,8 +167,8 @@ const SYMBOLS = [
 /** Quoted for the market-bias check only — not in SYMBOLS, never scanned or emitted. */
 const MARKET_BIAS_SYMBOL = "SPY";
 
-/** Live scanner + emit: all 5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
- * Rank runs only after all 5 pass. Storage rejects a save that misses any of them.
+/** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
+ * Rank/capital thresholds in `evaluateLiveAlertEmit`. Storage insert min ALERT_MIN_FILTER_HITS=3.
  * Sideways emit suppression: ON by default. Set LIVE_SIDEWAYS_EMIT_GUARD=0 to disable.
  */
 const LIVE_ALERT_FILTER_HITS_REQUIRED = LIVE_EMIT_MIN_FILTER_HITS;
@@ -6676,7 +6676,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
 
     await enrichContractGammaFromQuotes(symbol, optionType, qualifying);
 
-    // A contract must clear all 5 filters before rank is considered.
+    // Rank emit floor scales with hit count (4/5→50, 5/5→55); see effectiveEmitFloor.
     const withHits = qualifying.map((c) => ({
       c,
       hits: alertFilterHitCount({
