@@ -1299,12 +1299,25 @@ function marketableProtectiveCredit(exitReason: string, exitPremium: number): nu
   return schwabOrderPrice(Math.max(0.01, mark - 0.05));
 }
 
-/** Dollar credit for a -50% stop. This is the worst credit the stop order is allowed to accept. */
+/** Dollar credit at the -50% stop. A limit above the live mark will not fill. */
 function stopLossCredit(entryPrice: string | null | undefined): number | null {
   const entry = parseFloat(String(entryPrice ?? ""));
   if (!Number.isFinite(entry) || entry <= 0) return null;
   const stopPct = resolvePositionExitConfig().stopLossPct;
   return schwabOrderPrice(Math.max(0.01, entry * (1 + stopPct / 100)));
+}
+
+/**
+ * Credit to send for a stop. The -50% price is the most we insist on.
+ * Once the spread has traded through that price, a limit parked there just rests
+ * (GLD sat working at $0.67 while the mark was $0.43). $0.01 takes the bid.
+ */
+function stopExitLimitCredit(entryPrice: string | null | undefined, liveMark: number): number {
+  const cap = stopLossCredit(entryPrice);
+  const marketable = marketableProtectiveCredit("STOP_LOSS", liveMark);
+  if (cap == null) return marketable;
+  if (Number.isFinite(liveMark) && liveMark + 0.02 < cap) return schwabOrderPrice(0.01);
+  return schwabOrderPrice(Math.max(0.01, Math.min(cap, marketable)));
 }
 
 async function getValidSchwabTokensForUserGlobal(
@@ -1861,13 +1874,9 @@ function buildSchwabVerticalDebitSpreadCloseOrder(input: {
 const gtcProtectiveLastAttemptMs = new Map<number, number>();
 const gtcProtectiveInFlight = new Set<number>();
 
-/**
- * HOOD 113/117 call, alert 8054, expiration 2026-10-23.
- * This open is already through -50%. Do not sell it and do not touch its working profit order.
- * Profit target only, until expiration.
- */
-const HOLD_TO_EXPIRY_ALERT_IDS = new Set<number>([8054]);
-const HOLD_TO_EXPIRY_POSITION_IDS = new Set<number>([6607]);
+/** No open trade is exempt from the hard stop. */
+const HOLD_TO_EXPIRY_ALERT_IDS = new Set<number>([]);
+const HOLD_TO_EXPIRY_POSITION_IDS = new Set<number>([]);
 function isHoldToExpiryTrade(alertId: number, positionId?: number | null): boolean {
   return HOLD_TO_EXPIRY_ALERT_IDS.has(Number(alertId)) || HOLD_TO_EXPIRY_POSITION_IDS.has(Number(positionId));
 }
@@ -10190,7 +10199,7 @@ async function buildEmitTradeWithExecution(
         expirationDate: expiry,
         limitNetCredit:
           exitReason === "STOP_LOSS"
-            ? (stopLossCredit(pos.entryPrice) ?? marketableProtectiveCredit(exitReason, exitPremium))
+            ? stopExitLimitCredit(pos.entryPrice, exitPremium)
             : marketableProtectiveCredit(exitReason, exitPremium),
         exitReason,
       });
