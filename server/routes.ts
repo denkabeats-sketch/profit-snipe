@@ -1988,8 +1988,7 @@ async function recordLiveSellOrder(input: {
 
 /**
  * Working sells for open spreads.
- * The original HOOD call is left alone.
- * Every other trade gets a resting +30% profit sell. A lower cap is replaced with that price.
+ * Every trade gets a resting +30% profit sell. A lower cap is replaced with that price.
  * The trail still sells a giveback after +35%, and it does not book under +30%.
  */
 async function ensureSchwabGtcProtectives(input: {
