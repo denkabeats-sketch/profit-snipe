@@ -322,8 +322,8 @@ export function passesLiveQualityEmitGate(input: {
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
   }
-  // V/OI is required even when the other filters are 4/5. Volume must be above open interest.
-  if (!contractPassesVolOiFilter({ volume: v, openInterest: input.openInterest ?? 0 })) {
+  // Volume has to be real. Open interest is allowed to be higher.
+  if (v < COND_VOL_OI_MIN_ABS_VOL) {
     return { ok: false, reason: "vol_oi_too_low_emit" };
   }
   if (volOi < LIVE_MIN_VOL_OI_EMIT_RATIO) {
@@ -393,7 +393,6 @@ export function pickBestFlowContract<T extends {
   const pool = withHits.filter(
     (x) =>
       x.hits >= LIVE_EMIT_MIN_FILTER_HITS &&
-      contractPassesVolOiFilter(x.c) &&
       x.c.premium >= COND_MIN_PREMIUM &&
       contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
   );

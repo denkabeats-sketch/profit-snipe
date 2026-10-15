@@ -6,7 +6,7 @@ import { optionTradeIsVisible } from "./option-trade-visible";
 import { archiveAndDeleteRows, newArchiveBatchId } from "./row-archive";
 import { notifyTradeFeedPersisted } from "./trade-feed-sync";
 import { recordTradeInserted } from "./trades-feed-diagnostics";
-import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN } from "@shared/scanner-filters";
+import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN, COND_VOL_OI_MIN_ABS_VOL } from "@shared/scanner-filters";
 
 const ALERT_MIN_FILTER_HITS = 3;
 
@@ -76,15 +76,14 @@ export class DatabaseStorage implements IStorage {
 
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
     const volume = toNum(trade.volume);
-    const openInterest = toNum(trade.openInterest);
-    if (!contractPassesVolOiFilter({ volume, openInterest })) {
+    if (volume < COND_VOL_OI_MIN_ABS_VOL) {
       const symbol = String(trade.symbol ?? "UNKNOWN");
       const optionType = String(trade.optionType ?? "UNKNOWN");
       console.warn(
-        `🚫 BLOCKED ALERT ${symbol} ${optionType} — V/OI miss (vol=${volume}, oi=${openInterest})`,
+        `🚫 BLOCKED ALERT ${symbol} ${optionType} — volume ${volume} is below ${COND_VOL_OI_MIN_ABS_VOL}`,
       );
       throw new Error(
-        `Alert rejected: vol_oi (volume ${volume} is not above open interest ${openInterest})`,
+        `Alert rejected: volume ${volume} is below ${COND_VOL_OI_MIN_ABS_VOL}`,
       );
     }
 

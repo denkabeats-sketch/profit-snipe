@@ -6690,7 +6690,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const eligibleHits = withHits.filter(
       (x) =>
         x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
-        contractPassesVolOiFilter(x.c) &&
         x.c.premium >= COND_MIN_PREMIUM &&
         contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
     );
@@ -7181,9 +7180,9 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
         );
         continue;
       }
-      if (!contractPassesVolOiFilter(best)) {
+      if (best.volume < COND_VOL_OI_MIN_ABS_VOL) {
         console.warn(
-          `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — V/OI miss (vol=${best.volume}, oi=${best.openInterest})`,
+          `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — volume ${best.volume} is below ${COND_VOL_OI_MIN_ABS_VOL}`,
         );
         continue;
       }
