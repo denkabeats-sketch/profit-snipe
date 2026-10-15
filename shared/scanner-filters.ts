@@ -47,8 +47,8 @@ export const LIVE_CALL_MIN_ORB_EXTENSION_PCT = 0.42;
 export const LIVE_CALL_ORB_GATE_NOTIONAL_MIN = 400_000;
 export const COND_BLOCK_MIN = 175;
 
-/** Live emit bar: 4/5 — quality bar without starving the book. */
-export const LIVE_EMIT_MIN_FILTER_HITS = 4;
+/** Live emit bar: all 5 filters. A miss on any one of them blocks the trade. */
+export const LIVE_EMIT_MIN_FILTER_HITS = 5;
 
 /** Sweet-spot flow band from live winners (blocks thin + mega-block losers). */
 export const LIVE_EMIT_NOTIONAL_MIN = 150_000;
@@ -242,7 +242,7 @@ export function passesLiveAntiHedgeGate(input: {
   return { ok: true };
 }
 
-/** Full live emit gate: 4/5 + $150k+ flow + ORB/premium/volOi caps + anti-hedge. */
+/** Full live emit gate: 5/5 + $150k+ flow + ORB/premium/volOi caps + anti-hedge. */
 export function passesLiveQualityEmitGate(input: {
   optionType: string;
   stockPrice: number;
@@ -427,8 +427,7 @@ export function contractPassesVolOiFilter(c: { volume: number; openInterest: num
 }
 
 /**
- * Contract pick ranking for live scanner (does not change 3/5 qualification).
- * Live book (n=14): 3–4/5 + moderate notional ($150k–$400k) outperformed 5/5 mega-block hedges.
+ * Ranks contracts that already cleared all 5 filters. A 4/5 contract is not a candidate.
  */
 export function contractFlowPickScore(input: {
   volume: number;
@@ -443,8 +442,7 @@ export function contractFlowPickScore(input: {
   const volOi = v / oi;
   const hits = input.filterHits ?? 0;
 
-  const hitScore =
-    hits === 4 ? 100 : hits === 3 ? 88 : hits === 5 ? 72 : hits === 2 ? 55 : 40;
+  const hitScore = hits >= 5 ? 100 : 0;
 
   let notionalScore = 0;
   if (notional >= 150_000 && notional <= 400_000) notionalScore = 100;

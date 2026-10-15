@@ -2,7 +2,7 @@
  * Live-only ranking / throttle layer (does not change scanner qualification rules).
  *
  * Calibrated from fields already on each alert (same inputs the desk sees post-hoc):
- * - 3–4/5 filter hits + moderate notional ($150k–$400k) beat 5/5 mega-block hedges in live book.
+ * - All 5 filters are required before rank runs. Rank does not waive a missed filter.
  * - Extreme vol/OI (>8×) and notional >$750k anti-correlate with winners — score down, not block.
  * - ORB break magnitude (spot past high/low) and mid-morning timing reduce opening noise.
  *

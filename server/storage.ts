@@ -6,9 +6,9 @@ import { optionTradeIsVisible } from "./option-trade-visible";
 import { archiveAndDeleteRows, newArchiveBatchId } from "./row-archive";
 import { notifyTradeFeedPersisted } from "./trade-feed-sync";
 import { recordTradeInserted } from "./trades-feed-diagnostics";
-import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN } from "@shared/scanner-filters";
+import { contractPassesVolOiFilter, COND_GAMMA_MIN, COND_NOTIONAL_MIN, COND_BLOCK_MIN, LIVE_EMIT_MIN_FILTER_HITS } from "@shared/scanner-filters";
 
-const ALERT_MIN_FILTER_HITS = 3;
+const ALERT_MIN_FILTER_HITS = LIVE_EMIT_MIN_FILTER_HITS;
 
 function toNum(value: unknown): number {
   const n = Number(value);
@@ -77,14 +77,14 @@ export class DatabaseStorage implements IStorage {
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
     const volume = toNum(trade.volume);
     const openInterest = toNum(trade.openInterest);
-    // Scanner already enforces the entry policy. Do not hard-reject here, or
-    // storage can suppress valid alerts when live quote fields update between
-    // scan-time and insert-time.
     if (!contractPassesVolOiFilter({ volume, openInterest })) {
       const symbol = String(trade.symbol ?? "UNKNOWN");
       const optionType = String(trade.optionType ?? "UNKNOWN");
       console.warn(
-        `⚠️ Persisting ${symbol} ${optionType} despite V/OI miss (vol=${volume}, oi=${openInterest}); scanner accepted by score.`,
+        `🚫 BLOCKED ALERT ${symbol} ${optionType} — V/OI miss (vol=${volume}, oi=${openInterest})`,
+      );
+      throw new Error(
+        `Alert rejected: vol_oi (volume ${volume} is not above open interest ${openInterest})`,
       );
     }
 
