@@ -1988,8 +1988,10 @@ async function recordLiveSellOrder(input: {
 
 /**
  * Working sells for open spreads.
- * Every trade gets a resting +30% profit sell. A lower cap is replaced with that price.
- * The trail still sells a giveback after +35%, and it does not book under +30%.
+ * Before the trail arms, every trade gets a resting +30% profit sell. A lower cap is replaced.
+ * Once the peak has reached the trail arm, that resting +30% order is canceled.
+ * The live trail then sells a 5-point giveback and will not sell under +30%.
+ * A resting +30% credit would fill on the way down and ignore the trail.
  */
 async function ensureSchwabGtcProtectives(input: {
   userId: number;
@@ -2049,6 +2051,7 @@ async function ensureSchwabGtcProtectives(input: {
     }
     const cfg = resolvePositionExitConfig();
     const targetCredit = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.spreadPreTrailTakeProfitPct / 100)));
+    const trailArmed = Number(input.peakPnlPct ?? 0) + 1e-9 >= cfg.spreadTrailActivatePct;
     for (const sell of sellRows) {
       if (!/^\d+$/.test(String(sell.id))) continue;
       if (String(sell.status ?? "").toUpperCase() === "FILLED") {
@@ -2076,6 +2079,25 @@ async function ensureSchwabGtcProtectives(input: {
       }
       const limit = Number(sell.limitPrice);
       const orderType = String(sell.orderType ?? "").toUpperCase();
+      const profitOrder =
+        orderType === "GTC_PROFIT" || (Number.isFinite(limit) && limit + 0.01 >= entry);
+      if (trailArmed && profitOrder) {
+        const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
+        if (!canceled) {
+          console.error(
+            `SCHWAB_GTC_TRAIL_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)}`,
+          );
+          return;
+        }
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "CANCELED" })
+          .where(eq(brokerPaperOrders.id, String(sell.id)));
+        console.warn(
+          `SCHWAB_GTC_TRAIL_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} — trail owns the exit, +30% order will not fill`,
+        );
+        continue;
+      }
       if (orderType === "GTC_PROFIT" && Number.isFinite(limit) && limit + 0.05 < targetCredit) {
         const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
         if (!canceled) {
@@ -2099,6 +2121,13 @@ async function ensureSchwabGtcProtectives(input: {
         .where(eq(brokerPaperOrders.id, String(sell.id)));
       console.warn(
         `SCHWAB_GTC_KEEP alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} status=${polled.status}`,
+      );
+      return;
+    }
+
+    if (trailArmed) {
+      console.warn(
+        `SCHWAB_GTC_TRAIL_OWNS alert=${alertId} symbol=${input.symbol} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} arm=${cfg.spreadTrailActivatePct} — no resting +30% order`,
       );
       return;
     }
@@ -10205,7 +10234,9 @@ async function buildEmitTradeWithExecution(
         limitNetCredit:
           exitReason === "STOP_LOSS"
             ? stopExitLimitCredit(pos.entryPrice, exitPremium)
-            : marketableProtectiveCredit(exitReason, exitPremium),
+            : exitReason === "BREAKEVEN"
+              ? schwabOrderPrice(Math.max(0.01, parseFloat(String(pos.entryPrice ?? "")) || exitPremium))
+              : marketableProtectiveCredit(exitReason, exitPremium),
         exitReason,
       });
       if (close.kind === "open_rejected" || close.kind === "no_open") {
@@ -10334,7 +10365,15 @@ async function buildEmitTradeWithExecution(
         expirationDate: expiry,
         quantity: SCHWAB_ORDER_CONTRACTS,
         entryDebit: entry,
-        peakPnlPct: pos.id != null ? Number(peakPnlByPosId[Number(pos.id)] ?? 0) : 0,
+        peakPnlPct: (() => {
+          const mem = pos.id != null ? Number(peakPnlByPosId[Number(pos.id)] ?? NaN) : NaN;
+          const dbPnl = Number((pos as { pnlPct?: string | null }).pnlPct ?? NaN);
+          const peakNow = Math.max(
+            Number.isFinite(mem) ? mem : -Infinity,
+            Number.isFinite(dbPnl) ? dbPnl : -Infinity,
+          );
+          return Number.isFinite(peakNow) ? peakNow : 0;
+        })(),
       });
     }
   }
@@ -10559,7 +10598,9 @@ async function buildEmitTradeWithExecution(
         }
 
         // Hard stop first. A trade that already tagged +15% still gets stopped if it gaps
-        // through −50%; the breakeven lock only applies while P&L is still above that stop.
+        // through −50%. Breakeven is a stop at 0% and only before the trail arms.
+        // It does not sell a gap that is already through flat (NVDA +76% was sold at −20%
+        // on the open because this branch booked the crashed quote).
         if (!holdToExpiry && hardStopHit) {
           const exitPremiumLive = markRounded;
           const markPnl =
@@ -10580,20 +10621,24 @@ async function buildEmitTradeWithExecution(
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
-        } else if (!holdToExpiry && peak + EPS >= BE_ARM_PCT && pnlPct <= EPS) {
-          const exitPremiumLive = markRounded;
-          const markPnl =
-            Number.isFinite(entryPrem) && entryPrem > 0
-              ? pnlAt(entryPrem, exitPremiumLive)
-              : pnlPct;
-          const bookedPnlPct = Number.isFinite(entryPrem) && entryPrem > 0 ? markPnl : pnlPct;
+        } else if (
+          !holdToExpiry &&
+          !inTrailingRegime &&
+          peak + EPS >= BE_ARM_PCT &&
+          pnlPct <= EPS &&
+          pnlPct + EPS >= -5
+        ) {
+          const exitPremiumLive =
+            Number.isFinite(entryPrem) && entryPrem > 0 ? money2(entryPrem) : markRounded;
+          const bookedPnlPct =
+            Number.isFinite(entryPrem) && entryPrem > 0 ? pnlAt(entryPrem, exitPremiumLive) : 0;
           const exitStr = exitPremiumLive.toFixed(2);
-          const pnlStr = bookedPnlPct.toFixed(2);
+          const pnlStr = (Number.isFinite(bookedPnlPct) ? bookedPnlPct : 0).toFixed(2);
           await closePositionWithBrokerExit({
             pos: pos as any,
             exitStr,
             pnlStr,
-            exitReason: bookedPnlPct > EPS ? "PROFIT_TARGET" : "BREAKEVEN",
+            exitReason: "BREAKEVEN",
             exitPremium: exitPremiumLive,
             now,
             triggerLog:
