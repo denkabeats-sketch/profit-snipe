@@ -3,20 +3,18 @@
  * historical simulateDailyExit). All percentages are whole numbers, e.g. -50 = -50%.
  *
  * Intended flow (defaults below):
- *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — premium touches adverse extreme for the bar.
- *   2. Breakeven: once peak ≥ POSITION_BREAKEVEN_ARM_PCT (+15%), the stop rises to 0%. A trade
- *      that was green cannot ride back through to the −50% stop (live book: 15 overnight
- *      losers had already been +15% the same day).
- *   3. Pre-trail bank: peak reached the bank level but trailing is not armed yet; exit when
+ *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — the only loss exit. Live orders are never
+ *      sent to close a trade at entry. A winner that comes back stays open until −50% or a profit rule.
+ *   2. Pre-trail bank: peak reached the bank level but trailing is not armed yet; exit when
  *      price retraces through that bank. Singles: POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%).
  *      Debit spreads: POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT (+30%).
- *   4. Trailing arms after peak ≥ the trail arm (+25% singles, +35% debit spreads); then exit
+ *   3. Trailing arms after peak ≥ the trail arm (+25% singles, +35% debit spreads); then exit
  *      when profit gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
  *      A debit-spread TARGET exit never books below +30%, including an overnight gap.
  *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
- *   POSITION_BREAKEVEN_ARM_PCT     default 15   — once peak ≥ this, stop moves to 0%
+ *   POSITION_BREAKEVEN_ARM_PCT     default 15   — historical replay only; live orders do not use it
  *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this (singles)
  *   POSITION_TRAIL_DRAWDOWN_PCT    default 5    — exit when current ≤ peak − this (percentage points)
  *   POSITION_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — singles bank level / TARGET floor

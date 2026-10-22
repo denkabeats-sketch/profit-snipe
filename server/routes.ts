@@ -2098,6 +2098,27 @@ async function ensureSchwabGtcProtectives(input: {
         );
         continue;
       }
+      // A sell parked at the entry price is a breakeven order. It is not a rule.
+      // Cancel it so the +30% profit order can go back out.
+      const flatExit =
+        Number.isFinite(limit) && limit <= entry + 0.05 && limit + 0.05 < targetCredit;
+      if (flatExit) {
+        const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
+        if (!canceled) {
+          console.error(
+            `SCHWAB_FLAT_EXIT_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} entry=${entry}`,
+          );
+          return;
+        }
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "CANCELED" })
+          .where(eq(brokerPaperOrders.id, String(sell.id)));
+        console.warn(
+          `SCHWAB_FLAT_EXIT_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} — breakeven order removed, +30% target stays`,
+        );
+        continue;
+      }
       if (orderType === "GTC_PROFIT" && Number.isFinite(limit) && limit + 0.05 < targetCredit) {
         const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
         if (!canceled) {
@@ -10435,7 +10456,6 @@ async function buildEmitTradeWithExecution(
       // Rules match shared/position-exit-config.ts (singles + debit spreads).
       const TRAIL_PCT = exitCfg.trailDrawdownPct;
       const STOP_LOSS_PCT = exitCfg.stopLossPct;
-      const BE_ARM_PCT = exitCfg.breakevenArmPct;
       // Epsilon-tolerant comparison: pnlPct = ((cur-entry)/entry)*100 has FP
       // noise up to ~1e-13. Without epsilon, peak=41.999... and pnl=37.000...007
       // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
@@ -10597,10 +10617,8 @@ async function buildEmitTradeWithExecution(
           continue;
         }
 
-        // Hard stop first. A trade that already tagged +15% still gets stopped if it gaps
-        // through −50%. Breakeven is a stop at 0% and only before the trail arms.
-        // It does not sell a gap that is already through flat (NVDA +76% was sold at −20%
-        // on the open because this branch booked the crashed quote).
+        // Hard stop first. The only loss exit is −50%. A trade is not sold at entry
+        // after it has been green. Profit is the +30% bank or the trail after +35%.
         if (!holdToExpiry && hardStopHit) {
           const exitPremiumLive = markRounded;
           const markPnl =
@@ -10620,30 +10638,6 @@ async function buildEmitTradeWithExecution(
             triggerLog:
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
-          });
-        } else if (
-          !holdToExpiry &&
-          !inTrailingRegime &&
-          peak + EPS >= BE_ARM_PCT &&
-          pnlPct <= EPS &&
-          pnlPct + EPS >= -5
-        ) {
-          const exitPremiumLive =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? money2(entryPrem) : markRounded;
-          const bookedPnlPct =
-            Number.isFinite(entryPrem) && entryPrem > 0 ? pnlAt(entryPrem, exitPremiumLive) : 0;
-          const exitStr = exitPremiumLive.toFixed(2);
-          const pnlStr = (Number.isFinite(bookedPnlPct) ? bookedPnlPct : 0).toFixed(2);
-          await closePositionWithBrokerExit({
-            pos: pos as any,
-            exitStr,
-            pnlStr,
-            exitReason: "BREAKEVEN",
-            exitPremium: exitPremiumLive,
-            now,
-            triggerLog:
-              `POSITION_BREAKEVEN_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} beArm=${BE_ARM_PCT} fromLive=${fromLive}`,
-            consoleLog: `🟡 Breakeven lock ${pos.optionType} ${pos.symbol}: ${pnlStr}% (peak ${peak.toFixed(1)}%)`,
           });
         } else if (
           isDebitSpreadOpen &&
