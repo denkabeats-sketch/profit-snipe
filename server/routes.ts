@@ -6902,7 +6902,6 @@ function simulateIntradayExit(
   const TRAIL_PCT = cfg.trailDrawdownPct / 100;
   const STOP_LOSS_PCT = cfg.stopLossPct / 100;
   const PRE_TRAIL_TP = cfg.preTrailTakeProfitPct / 100;
-  const BE_ARM = cfg.breakevenArmPct / 100;
   const EPS = 1e-9;
 
   const subsequentTs = sortedTs.filter(t => t > entryBarTime);
@@ -6924,10 +6923,6 @@ function simulateIntradayExit(
       lastClosePremium = Math.max(0.01, bar.c);
       const closePnl = (lastClosePremium - entryPremium) / entryPremium;
 
-      if (peakPnl + EPS >= BE_ARM && unfavPnl <= EPS) {
-        const exitVal = Math.max(0.01, entryPremium);
-        return { exitPremium: exitVal, pnlPct: 0, exitReason: "STOP_LOSS", exitBarTime: t };
-      }
       if (unfavPnl <= STOP_LOSS_PCT + EPS) {
         const exitVal = entryPremium * (1 + STOP_LOSS_PCT);
         return { exitPremium: exitVal, pnlPct: STOP_LOSS_PCT * 100, exitReason: "STOP_LOSS", exitBarTime: t };

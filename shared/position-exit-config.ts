@@ -3,8 +3,7 @@
  * historical simulateDailyExit). All percentages are whole numbers, e.g. -50 = -50%.
  *
  * Intended flow (defaults below):
- *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — the only loss exit. Live orders are never
- *      sent to close a trade at entry. A winner that comes back stays open until −50% or a profit rule.
+ *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — the only loss exit. There is no breakeven rule.
  *   2. Pre-trail bank: peak reached the bank level but trailing is not armed yet; exit when
  *      price retraces through that bank. Singles: POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%).
  *      Debit spreads: POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT (+30%).
@@ -14,7 +13,7 @@
  *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
- *   POSITION_BREAKEVEN_ARM_PCT     default 15   — historical replay only; live orders do not use it
+ *   POSITION_BREAKEVEN_ARM_PCT     ignored — not an exit rule
  *   POSITION_TRAIL_ACTIVATE_PCT    default 25   — trailing arms only after peak P&L ≥ this (singles)
  *   POSITION_TRAIL_DRAWDOWN_PCT    default 5    — exit when current ≤ peak − this (percentage points)
  *   POSITION_PRE_TRAIL_TAKE_PROFIT_PCT default 20 — singles bank level / TARGET floor
@@ -27,7 +26,7 @@
 
 export type ResolvedPositionExitConfig = {
   stopLossPct: number;
-  /** Once peak P&L ≥ this %, the hard stop rises from stopLossPct to 0 (breakeven). */
+  /** Unused. Kept so an old env var does not change behavior. Exits do not read it. */
   breakevenArmPct: number;
   trailActivatePct: number;
   trailDrawdownPct: number;
