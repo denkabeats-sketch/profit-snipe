@@ -1873,6 +1873,47 @@ function buildSchwabVerticalDebitSpreadCloseOrder(input: {
 
 const gtcProtectiveLastAttemptMs = new Map<number, number>();
 const gtcProtectiveInFlight = new Set<number>();
+/** After the user deletes a working order, do not send a replacement until this time. */
+const MANUAL_CANCEL_HOLD_MS = 60_000;
+const manualCancelHoldUntilMs = new Map<number, number>();
+/** Order ids this process asked Schwab to cancel. A later CANCELED status on these is not a manual delete. */
+const appCanceledSchwabOrderIds = new Set<string>();
+
+function noteAppCanceledSchwabOrder(orderId: string): void {
+  appCanceledSchwabOrderIds.add(String(orderId));
+}
+
+function clearAppCanceledSchwabOrder(orderId: string): void {
+  appCanceledSchwabOrderIds.delete(String(orderId));
+}
+
+function armManualCancelHold(alertId: number): void {
+  manualCancelHoldUntilMs.set(alertId, Date.now() + MANUAL_CANCEL_HOLD_MS);
+  console.warn(
+    `SCHWAB_MANUAL_CANCEL_HOLD alert=${alertId} seconds=60 — no replacement, so the working order can be closed by hand`,
+  );
+}
+
+function manualCancelHoldActive(alertId: number): boolean {
+  const until = manualCancelHoldUntilMs.get(alertId) ?? 0;
+  if (until <= Date.now()) {
+    if (until) manualCancelHoldUntilMs.delete(alertId);
+    return false;
+  }
+  return true;
+}
+
+/** True only when a still-live sell disappears at Schwab without this process canceling it. */
+function isExternalManualCancel(
+  orderId: string,
+  previousDbStatus: string | null | undefined,
+  polledStatus: string | null | undefined,
+): boolean {
+  const status = String(polledStatus ?? "").toUpperCase();
+  if (status !== "CANCELED" && status !== "CANCELLED") return false;
+  if (appCanceledSchwabOrderIds.has(String(orderId))) return false;
+  return isLiveBrokerStatus(previousDbStatus);
+}
 
 /** No open trade is exempt from the hard stop. */
 const HOLD_TO_EXPIRY_ALERT_IDS = new Set<number>([]);
@@ -1932,6 +1973,7 @@ async function postSchwabJsonOrder(input: {
 /** Cancel one working Schwab order. Used only so a hard stop can replace a profit limit that cannot fill. */
 async function cancelSchwabOrder(userId: number, orderId: string, sourceAlertId: number): Promise<boolean> {
   if (!orderId || !/^\d+$/.test(orderId)) return false;
+  noteAppCanceledSchwabOrder(orderId);
   try {
     const app = resolveSchwabTraderAppKind();
     const accountHash = await resolveSchwabAccountHash(userId, app, sourceAlertId);
@@ -1949,11 +1991,13 @@ async function cancelSchwabOrder(userId: number, orderId: string, sourceAlertId:
       );
       return true;
     }
+    clearAppCanceledSchwabOrder(orderId);
     console.error(
       `SCHWAB_ORDER_CANCEL_FAIL alert=${sourceAlertId} orderId=${orderId} http=${resp.status} body=${body.slice(0, 300)}`,
     );
     return false;
   } catch (e) {
+    clearAppCanceledSchwabOrder(orderId);
     console.error(
       `SCHWAB_ORDER_CANCEL_FAIL alert=${sourceAlertId} orderId=${orderId} ${(e as Error).message}`,
     );
@@ -2010,6 +2054,7 @@ async function ensureSchwabGtcProtectives(input: {
   if (!Number.isFinite(alertId) || alertId <= 0) return;
   const entry = Number(input.entryDebit);
   if (!Number.isFinite(entry) || entry <= 0) return;
+  if (manualCancelHoldActive(alertId)) return;
   if (gtcProtectiveInFlight.has(alertId)) return;
 
   const now = Date.now();
@@ -2069,11 +2114,17 @@ async function ensureSchwabGtcProtectives(input: {
       }
       if (!polled) continue;
       if (polled.rejected) {
-        if (String(sell.status ?? "").toUpperCase() !== "REJECTED" && String(sell.status ?? "").toUpperCase() !== "CANCELED") {
+        const prevStatus = String(sell.status ?? "");
+        const externalCancel = isExternalManualCancel(String(sell.id), prevStatus, polled.status);
+        if (prevStatus.toUpperCase() !== "REJECTED" && prevStatus.toUpperCase() !== "CANCELED") {
           await db
             .update(brokerPaperOrders)
             .set({ status: "CANCELED" })
             .where(eq(brokerPaperOrders.id, String(sell.id)));
+        }
+        if (externalCancel) {
+          armManualCancelHold(alertId);
+          return;
         }
         continue;
       }
@@ -2306,6 +2357,12 @@ async function submitLiveSchwabCloseFromPosition(input: {
       );
       return { ok: false, kind: "skipped" };
     }
+    if (manualCancelHoldActive(alertId)) {
+      console.warn(
+        `SCHWAB_CLOSE_SKIP alert=${alertId} position=${input.positionId} reason=manual_cancel_hold`,
+      );
+      return { ok: false, kind: "skipped" };
+    }
     if (
       !Number.isFinite(input.longStrike) ||
       !Number.isFinite(input.shortStrike) ||
@@ -2340,6 +2397,7 @@ async function submitLiveSchwabCloseFromPosition(input: {
       if (!/^\d+$/.test(String(sell.id))) continue;
       const polled = await fetchSchwabOrderStatus(userId, String(sell.id));
       if (!polled) continue;
+      const prevStatus = String(sell.status ?? "");
       await db
         .update(brokerPaperOrders)
         .set({ status: polled.rejected ? "REJECTED" : polled.filled ? "FILLED" : polled.status })
@@ -2347,6 +2405,13 @@ async function submitLiveSchwabCloseFromPosition(input: {
       console.warn(
         `SCHWAB_CLOSE_POLL alert=${alertId} orderId=${sell.id} type=${String(sell.orderType ?? "")} status=${polled.status}`,
       );
+      if (isExternalManualCancel(String(sell.id), prevStatus, polled.status)) {
+        armManualCancelHold(alertId);
+        console.warn(
+          `SCHWAB_CLOSE_SKIP alert=${alertId} orderId=${sell.id} reason=manual_cancel_hold`,
+        );
+        return { ok: false, kind: "skipped" };
+      }
       if (polled.filled) {
         schwabCloseSubmittedAlertIds.add(alertId);
         const limitFallback = Number(sell.limitPrice);
