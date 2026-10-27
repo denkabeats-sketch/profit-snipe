@@ -2032,10 +2032,12 @@ async function recordLiveSellOrder(input: {
 
 /**
  * Working sells for open spreads.
- * Before the trail arms, every trade gets a resting +30% profit sell. A lower cap is replaced.
- * Once the peak has reached the trail arm, that resting +30% order is canceled.
- * The live trail then sells a 5-point giveback and will not sell under +30%.
- * A resting +30% credit would fill on the way down and ignore the trail.
+ * A resting +30% sell fills the moment the bid touches +30%, so the trade is gone
+ * before the +35% trail can arm. Do not park that order.
+ * The monitor banks +30% only after a retrace from below +35%, and after +35%
+ * the trail sells a 5-point giveback and will not sell under +30%.
+ * A +30% order that is already working is canceled so price can trade through it.
+ * Once the peak has reached the trail arm, any leftover profit sell is canceled too.
  */
 async function ensureSchwabGtcProtectives(input: {
   userId: number;
@@ -2166,7 +2168,25 @@ async function ensureSchwabGtcProtectives(input: {
           .set({ status: "CANCELED" })
           .where(eq(brokerPaperOrders.id, String(sell.id)));
         console.warn(
-          `SCHWAB_FLAT_EXIT_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} — breakeven order removed, +30% target stays`,
+          `SCHWAB_FLAT_EXIT_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} — breakeven order removed, trade stays open for the trail`,
+        );
+        continue;
+      }
+      // A GTC parked at +30% fills on the way up. Pull it so the mark can reach the trail arm.
+      if (!trailArmed && orderType === "GTC_PROFIT") {
+        const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
+        if (!canceled) {
+          console.error(
+            `SCHWAB_GTC_CAP_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — +30% order is still working and will fill before the trail`,
+          );
+          return;
+        }
+        await db
+          .update(brokerPaperOrders)
+          .set({ status: "CANCELED" })
+          .where(eq(brokerPaperOrders.id, String(sell.id)));
+        console.warn(
+          `SCHWAB_GTC_CAP_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} — pulled so the trade can reach the +${cfg.spreadTrailActivatePct} trail`,
         );
         continue;
       }
@@ -2204,33 +2224,8 @@ async function ensureSchwabGtcProtectives(input: {
       return;
     }
 
-    const qty = Math.max(1, Math.min(SCHWAB_ORDER_CONTRACTS, Number(input.quantity) || 1));
-    const body = buildSchwabVerticalDebitSpreadCloseOrder({
-      ...input,
-      quantity: qty,
-      limitNetCredit: targetCredit,
-      duration: "GOOD_TILL_CANCEL",
-    });
-    const result = await postSchwabJsonOrder({
-      userId: input.userId,
-      sourceAlertId: alertId,
-      body,
-      logLabel: `gtc_profit_30:${targetCredit}`,
-    });
-    if (result.orderId) {
-      await recordLiveSellOrder({
-        orderId: result.orderId,
-        userId: input.userId,
-        symbol: input.symbol,
-        quantity: qty,
-        orderType: "GTC_PROFIT",
-        limitPrice: targetCredit,
-        status: result.ok ? result.status : "REJECTED",
-        sourceAlertId: alertId,
-      });
-    }
     console.warn(
-      `SCHWAB_GTC_PROFIT_PLACED alert=${alertId} symbol=${input.symbol} ok=${result.ok} credit=${targetCredit} orderId=${result.orderId || "(none)"} detail=${result.detail ?? ""}`,
+      `SCHWAB_GTC_NO_CAP alert=${alertId} symbol=${input.symbol} floor=${targetCredit} arm=${cfg.spreadTrailActivatePct} — no resting +30% order, the trail can arm`,
     );
   } catch (e) {
     console.error(`SCHWAB_GTC_PROTECT_FAIL alert=${alertId} ${(e as Error).message}`);
