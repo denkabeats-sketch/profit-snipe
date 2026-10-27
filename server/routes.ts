@@ -2032,11 +2032,11 @@ async function recordLiveSellOrder(input: {
 
 /**
  * Working sells for open spreads.
- * A resting +30% sell fills the moment the bid touches +30%, so the trade is gone
- * before the +35% trail can arm. Do not park that order.
- * The monitor banks +30% only after a retrace from below +35%, and after +35%
- * the trail sells a 5-point giveback and will not sell under +30%.
- * A +30% order that is already working is canceled so price can trade through it.
+ * A resting floor sell fills the moment the bid touches +20%, so the trade is gone
+ * before the +25% trail can arm. Do not park that order.
+ * The monitor banks +20% only after a retrace from below +25%, and after +25%
+ * the trail sells a 5-point giveback and will not sell under +20%.
+ * A floor order that is already working is canceled so price can trade through it.
  * Once the peak has reached the trail arm, any leftover profit sell is canceled too.
  */
 async function ensureSchwabGtcProtectives(input: {
@@ -2147,7 +2147,7 @@ async function ensureSchwabGtcProtectives(input: {
           .set({ status: "CANCELED" })
           .where(eq(brokerPaperOrders.id, String(sell.id)));
         console.warn(
-          `SCHWAB_GTC_TRAIL_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} — trail owns the exit, +30% order will not fill`,
+          `SCHWAB_GTC_TRAIL_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} — trail owns the exit, floor order will not fill`,
         );
         continue;
       }
@@ -2177,7 +2177,7 @@ async function ensureSchwabGtcProtectives(input: {
         const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
         if (!canceled) {
           console.error(
-            `SCHWAB_GTC_CAP_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — +30% order is still working and will fill before the trail`,
+            `SCHWAB_GTC_CAP_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — floor order is still working and will fill before the trail`,
           );
           return;
         }
@@ -2219,13 +2219,13 @@ async function ensureSchwabGtcProtectives(input: {
 
     if (trailArmed) {
       console.warn(
-        `SCHWAB_GTC_TRAIL_OWNS alert=${alertId} symbol=${input.symbol} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} arm=${cfg.spreadTrailActivatePct} — no resting +30% order`,
+        `SCHWAB_GTC_TRAIL_OWNS alert=${alertId} symbol=${input.symbol} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} arm=${cfg.spreadTrailActivatePct} — no resting floor order`,
       );
       return;
     }
 
     console.warn(
-      `SCHWAB_GTC_NO_CAP alert=${alertId} symbol=${input.symbol} floor=${targetCredit} arm=${cfg.spreadTrailActivatePct} — no resting +30% order, the trail can arm`,
+      `SCHWAB_GTC_NO_CAP alert=${alertId} symbol=${input.symbol} floor=${targetCredit} arm=${cfg.spreadTrailActivatePct} — no resting floor order, the trail can arm`,
     );
   } catch (e) {
     console.error(`SCHWAB_GTC_PROTECT_FAIL alert=${alertId} ${(e as Error).message}`);
@@ -10673,7 +10673,7 @@ async function buildEmitTradeWithExecution(
         }
 
         // Hard stop first. The only loss exit is −50%. A trade is not sold at entry
-        // after it has been green. Profit is the +30% bank or the trail after +35%.
+        // after it has been green. Profit is the +20% bank or the trail after +25%.
         if (!holdToExpiry && hardStopHit) {
           const exitPremiumLive = markRounded;
           const markPnl =
