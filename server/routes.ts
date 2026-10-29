@@ -59,6 +59,8 @@ import {
   contractFlowPickScore,
   pickBestFlowContract,
   passesLiveQualityEmitGate,
+  openingRangeWidthPct,
+  LIVE_MAX_ORB_WIDTH_PCT,
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
   LIVE_EMIT_SYMBOL_BLOCKLIST,
@@ -6376,6 +6378,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     premium: 0,
     momentum: 0,
     lateBreak: 0,
+    wideOrb: 0,
   };
 
   const trades: ScannerQualifiedTrade[] = [];
@@ -6399,6 +6402,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     premium: 0,
     momentum: 0,
     lateBreak: 0,
+    wideOrb: 0,
   });
   const mergeScannerBlockTally = (into: ScannerBlockTally, from: ScannerBlockTally) => {
     (Object.keys(into) as (keyof ScannerBlockTally)[]).forEach((k) => {
@@ -6418,6 +6422,11 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }
     const orbHigh = ob.high;
     const orbLow = ob.low;
+    // A wide 9:30–9:44 range already is the move. A later close through it is the end, not the start.
+    if (openingRangeWidthPct(orbHigh, orbLow) > LIVE_MAX_ORB_WIDTH_PCT) {
+      b.wideOrb++;
+      return { trade: null, b, sigDelta };
+    }
 
     // ── PRICE GATE: prefer last CLOSED 5m bar; if Schwab returns none but spot is valid, use spot as OHLC (ORB already locked).
     let lastClosedBar = await getLastFiveMinuteBar(symbol);

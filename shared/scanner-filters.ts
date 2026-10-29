@@ -64,6 +64,18 @@ export const LIVE_MIN_ORB_EXTENSION_PCT = 0.08;
  * A name already 1%+ through is a late chase, not that first candle.
  */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
+/**
+ * The first 15 minutes already are the move when the range is this wide.
+ * NOW on Oct 29 fell from $121.50 to $112.37 (7.8%) before 9:45, then a
+ * 0.25% close under that low at 10:56 was treated as a fresh breakdown.
+ */
+export const LIVE_MAX_ORB_WIDTH_PCT = 4;
+
+export function openingRangeWidthPct(high: number, low: number): number {
+  if (!(high > 0) || !(low > 0) || high < low) return 0;
+  const mid = (high + low) / 2;
+  return mid > 0 ? ((high - low) / mid) * 100 : 0;
+}
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
@@ -167,6 +179,7 @@ export type LiveFlowQualityReject =
   | "premium_too_high"
   | "premium_too_low"
   | "orb_extension_high"
+  | "orb_width_high"
   | "vol_oi_too_high_emit"
   | "vol_oi_too_low_emit"
   | "rank_too_high_emit"
@@ -321,6 +334,9 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
+  }
+  if (openingRangeWidthPct(input.openingHigh, input.openingLow) > LIVE_MAX_ORB_WIDTH_PCT) {
+    return { ok: false, reason: "orb_width_high" };
   }
   // Volume has to be real. Open interest is allowed to be higher.
   if (v < COND_VOL_OI_MIN_ABS_VOL) {
