@@ -136,6 +136,7 @@ import { snapshotSchwabOptionsBooks, type OptionsBookDepth } from "./schwab-opti
 /**
  * Scan universe. Removed after the Aug 3 – Oct 7 2026 live book (188 closed) — every one of these
  * was a net loser: SPY 5W/6L, ORCL 4W/6L, GDX 2W/3L, QCOM 1W/3L, UBER 1W/2L, MSTR 0W/1L, PYPL 0W/1L.
+ * XLE is out after the Nov 2 2026 trade: that ETF does not get another options alert.
  * They are not scanned, not ORB-locked, and cannot emit. SPY is still quoted separately
  * (`MARKET_BIAS_SYMBOL`) because the CALL/PUT bias check reads its intraday move.
  */
@@ -155,7 +156,7 @@ const SYMBOLS = [
   // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
   "SPCX",
   // Sector / thematic ETFs
-  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
+  "XLK", "XLF", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
   // High-momentum / growth
   "TSLA", "PLTR", "RCL", "COIN", "APP", "ABNB",
   "HOOD", "RDDT", "SOFI", "RBLX", "RKLB", "HIMS",

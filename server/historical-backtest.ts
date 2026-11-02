@@ -58,7 +58,7 @@ export const SYMBOLS = [
   // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
   "SPCX",
   // Sector / thematic ETFs
-  "XLK", "XLF", "XLE", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
+  "XLK", "XLF", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
   // High-momentum / growth
   "TSLA", "PLTR", "RCL", "COIN", "APP", "ABNB",
   "HOOD", "RDDT", "SOFI", "RBLX", "RKLB", "HIMS",

@@ -15,7 +15,8 @@ export const LIVE_SPREAD_MIN_NET_DEBIT = 1.1;
 /**
  * Emit blocklist — tickers that lost money over the full live book (Aug–Oct 2026):
  * SPY 5W/6L, ORCL 4W/6L, GDX 2W/3L, QCOM 1W/3L, UBER 1W/2L, MSTR 0W/1L, PYPL 0W/1L.
- * They stay in the scan universe (SPY feeds the market-regime check) but never emit an alert.
+ * XLE is blocked after the Nov 2 2026 put spread. It is also off the live scan list.
+ * Blocked names never emit an alert. SPY is quoted only for the market-regime check.
  */
 export const LIVE_EMIT_SYMBOL_BLOCKLIST: ReadonlySet<string> = new Set([
   "SPY",
@@ -25,6 +26,7 @@ export const LIVE_EMIT_SYMBOL_BLOCKLIST: ReadonlySet<string> = new Set([
   "UBER",
   "MSTR",
   "PYPL",
+  "XLE",
 ]);
 
 export const COND_GAMMA_MIN = 0.02;
