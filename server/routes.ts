@@ -1677,6 +1677,80 @@ async function fetchSchwabOrderStatus(
   }
 }
 
+function schwabSymbolKey(symbol: string | null | undefined): string {
+  return String(symbol ?? "").replace(/\s+/g, "").toUpperCase();
+}
+
+type SchwabPositionRow = {
+  instrument?: { symbol?: string; assetType?: string };
+  longQuantity?: number;
+  shortQuantity?: number;
+};
+
+/** Holdings currently at Schwab. Null means the read failed — do not treat that as a flat account. */
+async function fetchSchwabAccountPositions(userId: number): Promise<SchwabPositionRow[] | null> {
+  try {
+    const app = resolveSchwabTraderAppKind();
+    const accountHash = await resolveSchwabAccountHash(userId, app);
+    const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}?fields=positions`;
+    const resp = await schwabTraderFetchWithAuthRetry({
+      userId,
+      appKind: app,
+      url,
+      timeoutMs: SCHWAB_HTTP_TIMEOUT_MS,
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json() as { securitiesAccount?: { positions?: SchwabPositionRow[] } };
+    const account = json?.securitiesAccount;
+    if (!account) return null;
+    return Array.isArray(account.positions) ? account.positions : [];
+  } catch (e) {
+    console.error(`SCHWAB_POSITIONS_FAIL ${(e as Error).message}`);
+    return null;
+  }
+}
+
+type SchwabListedOrder = SchwabOrderPayload & {
+  orderId?: number | string;
+  status?: string;
+  price?: number;
+  enteredTime?: string;
+  closeTime?: string;
+  orderLegCollection?: Array<{
+    legId?: number;
+    instruction?: string;
+    positionEffect?: string;
+    instrument?: { symbol?: string };
+  }>;
+};
+
+async function fetchSchwabOrdersEnteredSince(
+  userId: number,
+  fromMs: number,
+): Promise<SchwabListedOrder[] | null> {
+  try {
+    const app = resolveSchwabTraderAppKind();
+    const accountHash = await resolveSchwabAccountHash(userId, app);
+    const from = new Date(fromMs).toISOString();
+    const to = new Date(Date.now() + 60_000).toISOString();
+    const url =
+      `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders` +
+      `?fromEnteredTime=${encodeURIComponent(from)}&toEnteredTime=${encodeURIComponent(to)}`;
+    const resp = await schwabTraderFetchWithAuthRetry({
+      userId,
+      appKind: app,
+      url,
+      timeoutMs: SCHWAB_HTTP_TIMEOUT_MS,
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    return Array.isArray(json) ? json as SchwabListedOrder[] : [];
+  } catch (e) {
+    console.error(`SCHWAB_ORDERS_LIST_FAIL ${(e as Error).message}`);
+    return null;
+  }
+}
+
 async function submitSchwabVerticalDebitSpreadOrder(input: {
   userId: number;
   symbol: string;
@@ -10465,9 +10539,173 @@ async function buildEmitTradeWithExecution(
     }
   }
 
+  let lastManualFlatSyncMs = 0;
+
+  /**
+   * A close the user places in Schwab never hits our order table, so the tracker stayed OPEN
+   * (NVDA 215/220, alert 8086, filled away at 0.92 while the card still showed the spread).
+   * If both legs are gone at the broker, book that fill and stop managing the trade.
+   */
+  async function syncManualSchwabCloses(open: Array<{
+    id: number;
+    alertId?: number | null;
+    symbol?: string | null;
+    strategy?: string | null;
+    strikePrice?: string | null;
+    shortStrikePrice?: string | null;
+    expirationDate?: string | null;
+    optionType?: string | null;
+    entryPrice?: string | null;
+    currentPrice?: string | null;
+    entryTime?: Date | string | null;
+  }>): Promise<void> {
+    if (!LIVE_SCHWAB_ORDERS_ENABLED || open.length === 0) return;
+    const nowMs = Date.now();
+    if (nowMs - lastManualFlatSyncMs < 15_000) return;
+    lastManualFlatSyncMs = nowMs;
+    const userId = await resolveSchwabExecUserIdAsync();
+    if (!userId) return;
+    const held = await fetchSchwabAccountPositions(userId);
+    if (!held) return;
+
+    const qtyFor = (symbol: string) => {
+      const want = schwabSymbolKey(symbol);
+      let longQ = 0;
+      let shortQ = 0;
+      for (const row of held) {
+        if (schwabSymbolKey(row.instrument?.symbol) !== want) continue;
+        longQ += Number(row.longQuantity) || 0;
+        shortQ += Number(row.shortQuantity) || 0;
+      }
+      return { longQ, shortQ };
+    };
+
+    const flat: Array<{
+      pos: (typeof open)[number];
+      longSym: string;
+      shortSym: string;
+    }> = [];
+    for (const pos of open) {
+      const strat = String(pos.strategy ?? "").toUpperCase();
+      const longK = parseFloat(String(pos.strikePrice ?? ""));
+      const shortK = parseFloat(String(pos.shortStrikePrice ?? ""));
+      const expiry = String(pos.expirationDate ?? "").trim();
+      const opt = String(pos.optionType ?? "").toUpperCase().startsWith("P") ? "PUT" : "CALL";
+      if (strat !== "DEBIT_SPREAD" && !(Number.isFinite(shortK) && shortK > 0)) continue;
+      if (!Number.isFinite(longK) || !Number.isFinite(shortK) || shortK <= 0 || !expiry) continue;
+      const longSym = occToSchwabOptionSymbol(buildOccTicker(String(pos.symbol), longK, expiry, opt));
+      const shortSym = occToSchwabOptionSymbol(buildOccTicker(String(pos.symbol), shortK, expiry, opt));
+      if (!longSym || !shortSym) continue;
+      const longLeg = qtyFor(longSym);
+      const shortLeg = qtyFor(shortSym);
+      if (longLeg.longQ >= 1 || shortLeg.shortQ >= 1) continue;
+      flat.push({ pos, longSym, shortSym });
+    }
+    if (flat.length === 0) return;
+
+    let fromMs = nowMs;
+    for (const row of flat) {
+      const t = row.pos.entryTime ? new Date(row.pos.entryTime).getTime() : NaN;
+      if (Number.isFinite(t)) fromMs = Math.min(fromMs, t - 60_000);
+    }
+    const orders = await fetchSchwabOrdersEnteredSince(userId, fromMs);
+    if (!orders) return;
+
+    for (const row of flat) {
+      const longKey = schwabSymbolKey(row.longSym);
+      const shortKey = schwabSymbolKey(row.shortSym);
+      const matches = orders.filter((order) => {
+        if (String(order.status ?? "").toUpperCase() !== "FILLED") return false;
+        const legs = order.orderLegCollection ?? [];
+        const sellsLong = legs.some((leg) =>
+          String(leg.instruction ?? "").toUpperCase().includes("SELL") &&
+          schwabSymbolKey(leg.instrument?.symbol) === longKey);
+        const buysShort = legs.some((leg) =>
+          String(leg.instruction ?? "").toUpperCase().includes("BUY") &&
+          schwabSymbolKey(leg.instrument?.symbol) === shortKey);
+        return sellsLong && buysShort;
+      });
+      matches.sort((a, b) =>
+        String(b.closeTime ?? b.enteredTime ?? "").localeCompare(String(a.closeTime ?? a.enteredTime ?? "")));
+      const fillOrder = matches[0];
+      const fromExec = fillOrder ? schwabVerticalFillCredit(fillOrder) : null;
+      const fromLimit = Number(fillOrder?.price);
+      const fromMark = Number(row.pos.currentPrice);
+      const credit = fromExec
+        ?? (Number.isFinite(fromLimit) && fromLimit > 0 ? fromLimit : fromMark);
+      if (!Number.isFinite(credit) || credit <= 0) {
+        console.error(
+          `SCHWAB_MANUAL_FLAT_NO_PRICE position=${row.pos.id} symbol=${row.pos.symbol} — still open until a fill price is known`,
+        );
+        continue;
+      }
+      const exitPx = schwabOrderPrice(credit);
+      const entry = parseFloat(String(row.pos.entryPrice ?? ""));
+      const pnl = Number.isFinite(entry) && entry > 0 ? ((exitPx - entry) / entry) * 100 : 0;
+      const exitStr = exitPx.toFixed(2);
+      const pnlStr = pnl.toFixed(2);
+      const closedAt = fillOrder?.closeTime ? new Date(fillOrder.closeTime) : new Date();
+      const exitTime = Number.isFinite(closedAt.getTime()) ? closedAt : new Date();
+      const orderId = fillOrder?.orderId != null ? String(fillOrder.orderId) : "";
+      const alertId = Number(row.pos.alertId ?? 0);
+      if (/^\d+$/.test(orderId) && alertId > 0) {
+        const existing = await db
+          .select({ id: brokerPaperOrders.id })
+          .from(brokerPaperOrders)
+          .where(eq(brokerPaperOrders.id, orderId));
+        if (existing.length === 0) {
+          await recordPaperOrder({
+            id: orderId,
+            userId,
+            symbol: String(row.pos.symbol),
+            side: "SELL",
+            quantity: SCHWAB_ORDER_CONTRACTS,
+            orderType: "LIMIT",
+            limitPrice: exitPx,
+            status: "FILLED",
+            fillPrice: exitPx,
+            createdAt: exitTime.toISOString(),
+            sourceAlertId: alertId,
+          });
+        }
+      }
+      await storage.updateBacktestPosition(row.pos.id, {
+        currentPrice: exitStr,
+        exitPrice: exitStr,
+        exitTime,
+        exitReason: "MANUAL",
+        pnlPct: pnlStr,
+        status: "CLOSED",
+      });
+      delete peakPnlByPosId[row.pos.id];
+      liveDebitSpreadShortKByPositionId.delete(Number(row.pos.id));
+      spreadPnlBasisMidByPositionId.delete(Number(row.pos.id));
+      void fillExitOnSheet({
+        symbol: String(row.pos.symbol),
+        expiration: String(row.pos.expirationDate ?? ""),
+        strike: String(row.pos.strikePrice ?? ""),
+        entryPrice: String(row.pos.entryPrice ?? ""),
+        entryTime: row.pos.entryTime ? new Date(row.pos.entryTime).toISOString() : "",
+        exitPrice: exitStr,
+        exitTime: exitTime.toISOString(),
+        pnlPct: pnlStr,
+        optionType: String(row.pos.optionType ?? ""),
+        alertId: row.pos.alertId ?? null,
+      });
+      console.warn(
+        `POSITION_MANUAL_FLAT id=${row.pos.id} alert=${alertId} symbol=${row.pos.symbol} exit=${exitStr} pnl=${pnlStr} order=${orderId || "(none)"}`,
+      );
+    }
+  }
+
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (LIVE_SCHWAB_ORDERS_ENABLED) {
+      try {
+        await syncManualSchwabCloses(await storage.getOpenBacktestPositions());
+      } catch (e) {
+        console.error(`SCHWAB_MANUAL_FLAT_TICK ${(e as Error).message}`);
+      }
       try {
         await placeGtcProtectivesForOpenPositions(await storage.getOpenBacktestPositions());
       } catch (e) {
