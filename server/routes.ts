@@ -4780,8 +4780,10 @@ async function quoteDebitSpreadForAlert(trade: {
 }): Promise<{
   usedDebitSpread: boolean;
   netDebitQuoted: number | null;
-  /** Mid−mid spread at quote time — P&L % baseline (avoids bid/ask phantom loss). */
+  /** Mid−mid spread at quote time. */
   netDebitMid: number | null;
+  /** Thinkorswim position mark: long mark − short mark. This is the buy limit. */
+  tosMark: number | null;
   spreadCommitShortK: number | null;
   spreadCommitExpiry: string | null;
   /** Capture only (Phase 18) — the short wing that previously survived as a bare strike. */
@@ -4797,10 +4799,11 @@ async function quoteDebitSpreadForAlert(trade: {
   let spreadCommitExpiry: string | null = null;
   let netDebitQuoted: number | null = null;
   let netDebitMid: number | null = null;
+  let tosMark: number | null = null;
   let shortLegCapture: SpreadShortLegCapture | null = null;
 
   if (!liveDebitSpreadExecutionEnabled() || !Number.isFinite(strikeNum) || strikeNum <= 0 || !expiry) {
-    return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
+    return { usedDebitSpread, netDebitQuoted, netDebitMid, tosMark, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
   }
 
   try {
@@ -4819,7 +4822,7 @@ async function quoteDebitSpreadForAlert(trade: {
     // definition and silently selects the wrong short wing.
     if (!Number.isFinite(spotFallback) || spotFallback <= 0) {
       console.warn(`SPREAD_QUOTE_DATA_UNAVAILABLE symbol=${trade.symbol} missing=stock_price`);
-      return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
+      return { usedDebitSpread, netDebitQuoted, netDebitMid, tosMark, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
     }
     const spot = spotFallback;
     const shortLegCandidates = collectDebitSpreadShortStrikeCandidates(
@@ -4858,14 +4861,16 @@ async function quoteDebitSpreadForAlert(trade: {
       const shortLegQ = quoteMap.get(occShort) ?? null;
       const nd = debitSpreadNaturalNet(longLegQ, shortLegQ);
       const mid = debitSpreadMidNet(longLegQ, shortLegQ);
+      const tos = debitSpreadLiveMark(longLegQ, shortLegQ);
       const openOk = validateSpreadOpenQuote({
         naturalNet: nd,
         midNet: mid,
         minPremium: LIVE_SPREAD_MIN_NET_DEBIT,
       });
-      if (openOk.ok) {
+      if (openOk.ok && tos != null && tos > 0) {
         netDebitQuoted = openOk.naturalNet;
         netDebitMid = openOk.midNet;
+        tosMark = tos;
         usedDebitSpread = true;
         spreadCommitShortK = shortK;
         spreadCommitExpiry = expiry;
@@ -4893,7 +4898,7 @@ async function quoteDebitSpreadForAlert(trade: {
     console.warn(`DEBIT_SPREAD_SETUP_SKIP symbol=${trade?.symbol}: ${(e as Error).message}`);
   }
 
-  return { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
+  return { usedDebitSpread, netDebitQuoted, netDebitMid, tosMark, spreadCommitShortK, spreadCommitExpiry, shortLegCapture };
 }
 
 function extractGammaFromSchwabQuoteNode(node: any): number | null {
@@ -9324,7 +9329,7 @@ async function buildEmitTradeWithExecution(
     const optionType = optNorm as "CALL" | "PUT";
 
     const spreadQuote = await quoteDebitSpreadForAlert(trade);
-    const { usedDebitSpread, netDebitQuoted, netDebitMid, spreadCommitShortK, spreadCommitExpiry } =
+    const { usedDebitSpread, netDebitQuoted, netDebitMid, tosMark, spreadCommitShortK, spreadCommitExpiry } =
       spreadQuote;
 
     if (liveOpenDebitSpreadOnly() && !usedDebitSpread) {
@@ -9482,8 +9487,8 @@ async function buildEmitTradeWithExecution(
     const scannerPremium = parseFloat(String(trade.premium ?? "0"));
 
     const rawEntryDebit =
-      spreadOpen?.ok
-        ? spreadOpen.naturalNet
+      spreadOpen?.ok && tosMark != null && tosMark > 0
+        ? tosMark
         : usedDebitSpread
           ? NaN
           : Number.isFinite(scannerPremium) && scannerPremium > 0
