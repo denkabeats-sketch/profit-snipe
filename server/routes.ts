@@ -1289,6 +1289,69 @@ function schwabOrderPrice(px: number): number {
   return Number(px.toFixed(2));
 }
 
+/** Buy limit at or under the Thinkorswim mark. Rounding up would pay through the mark and open red. */
+function markLimitDebit(mark: number): number {
+  if (!Number.isFinite(mark) || mark <= 0) return NaN;
+  return Math.floor(mark * 100) / 100;
+}
+
+const filledBuyAlertIds = new Set<number>();
+
+async function buyFillIsBooked(alertId: number): Promise<boolean> {
+  if (!Number.isFinite(alertId) || alertId <= 0) return false;
+  if (filledBuyAlertIds.has(alertId)) return true;
+  const rows = await db
+    .select({ status: brokerPaperOrders.status, side: brokerPaperOrders.side })
+    .from(brokerPaperOrders)
+    .where(eq(brokerPaperOrders.sourceAlertId, alertId));
+  const filled = rows.some(
+    (row) =>
+      String(row.side ?? "").toUpperCase() === "BUY" &&
+      String(row.status ?? "").toUpperCase() === "FILLED",
+  );
+  if (filled) filledBuyAlertIds.add(alertId);
+  return filled;
+}
+
+/**
+ * Thinkorswim position mark (long mark − short mark), in cents, floored.
+ * This is the only debit we will bid. The natural ask sits above it and opens the trade red.
+ */
+async function freshDebitSpreadTosMark(input: {
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+}): Promise<number | null> {
+  const occLong = buildOccTicker(input.symbol, input.longStrike, input.expirationDate, input.optionType);
+  const occShort = buildOccTicker(input.symbol, input.shortStrike, input.expirationDate, input.optionType);
+  const batch = await fetchSchwabOptionQuotesBatch([occLong, occShort]);
+  const mark = debitSpreadLiveMark(batch.get(occLong) ?? null, batch.get(occShort) ?? null);
+  const limit = markLimitDebit(mark ?? NaN);
+  return Number.isFinite(limit) && limit > 0 ? limit : null;
+}
+
+/**
+ * A working buy is not a loss, and the first seconds after a fill stay on the fill.
+ * The live mark takes over after that, so a real drop still shows. A gap through −50% is never hidden.
+ */
+async function openCardMark(input: {
+  alertId: number;
+  entryTime?: Date | string | null;
+  entry: number;
+  mark: number;
+  pnlPct: number;
+}): Promise<{ premium: number; pnlPct: number }> {
+  const real = { premium: input.mark, pnlPct: input.pnlPct };
+  if (!(input.entry > 0) || !(input.pnlPct < 0) || input.pnlPct <= -50) return real;
+  if (!(await buyFillIsBooked(input.alertId))) return { premium: input.entry, pnlPct: 0 };
+  const opened = input.entryTime ? new Date(input.entryTime).getTime() : NaN;
+  const age = Number.isFinite(opened) ? Date.now() - opened : Number.POSITIVE_INFINITY;
+  if (age >= 0 && age < 20_000) return { premium: input.entry, pnlPct: 0 };
+  return real;
+}
+
 /**
  * Credit floor for a protective close. A NET_CREDIT limit is the minimum credit Schwab may fill,
  * so a stop has to sit under the live mark or the order just rests while the spread keeps falling.
@@ -1619,7 +1682,11 @@ type LiveSchwabCloseResult = {
 type SchwabOrderPayload = {
   status?: string;
   price?: number;
-  orderLegCollection?: Array<{ legId?: number; instruction?: string }>;
+  orderLegCollection?: Array<{
+    legId?: number;
+    instruction?: string;
+    instrument?: { symbol?: string };
+  }>;
   orderActivityCollection?: Array<{
     executionLegs?: Array<{ legId?: number; price?: number; quantity?: number }>;
   }>;
@@ -1676,17 +1743,26 @@ async function applySchwabExecutionToPosition(input: {
   if (!pos) return;
   if (input.side === "BUY") {
     const closed = String(pos.status ?? "").toUpperCase() === "CLOSED";
-    const oldEntry = parseFloat(String(pos.entryPrice ?? ""));
-    const mark = parseFloat(String(closed ? (pos.exitPrice ?? pos.currentPrice ?? "") : (pos.currentPrice ?? "")));
-    const markIsOldLimit = !closed && Number.isFinite(oldEntry) && Number.isFinite(mark) && Math.abs(mark - oldEntry) < 0.005;
-    const basis = markIsOldLimit ? px : (Number.isFinite(mark) && mark > 0 ? mark : px);
-    const pnl = ((basis - px) / px) * 100;
+    filledBuyAlertIds.add(input.alertId);
+    if (!closed) {
+      // Open at the fill. Keeping a lower quote here is what printed a loss on the first tick.
+      await db
+        .update(backtestPositions)
+        .set({
+          entryPrice: px.toFixed(2),
+          currentPrice: px.toFixed(2),
+          pnlPct: "0.00",
+        })
+        .where(eq(backtestPositions.id, pos.id));
+      return;
+    }
+    const exitPx = parseFloat(String(pos.exitPrice ?? pos.currentPrice ?? ""));
+    const pnl = Number.isFinite(exitPx) ? ((exitPx - px) / px) * 100 : 0;
     await db
       .update(backtestPositions)
       .set({
         entryPrice: px.toFixed(2),
         pnlPct: pnl.toFixed(2),
-        ...(closed ? {} : { currentPrice: basis.toFixed(2) }),
       })
       .where(eq(backtestPositions.id, pos.id));
     return;
@@ -3315,6 +3391,18 @@ async function maybeAutoPaperOrderFromAlert(alert: {
       );
       return;
     }
+    const tosLimit = await freshDebitSpreadTosMark({
+      symbol: String(alert.symbol),
+      optionType: opt as "CALL" | "PUT",
+      longStrike: longK,
+      shortStrike: shortK,
+      expirationDate: expiry,
+    });
+    if (tosLimit == null) {
+      console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=no_tos_mark — not buying above the Thinkorswim mark`);
+      return;
+    }
+    fill = tosLimit;
     try {
       const result = await submitSchwabVerticalDebitSpreadOrder({
         userId,
@@ -3360,11 +3448,41 @@ async function maybeAutoPaperOrderFromAlert(alert: {
             entryDebit,
           });
         };
+        const pullIfMarkDropped = async (): Promise<"keep" | "filled" | "canceled"> => {
+          const markNow = await freshDebitSpreadTosMark({
+            symbol: String(alert.symbol),
+            optionType: opt as "CALL" | "PUT",
+            longStrike: longK,
+            shortStrike: shortK,
+            expirationDate: expiry,
+          });
+          if (markNow == null || !(fill - markNow > 0.01)) return "keep";
+          const canceled = await cancelSchwabOrder(userId, result.orderId, alert.id);
+          if (!canceled) return "keep";
+          const again = await fetchSchwabOrderStatus(userId, result.orderId);
+          if (again?.filled) return "filled";
+          await db
+            .update(brokerPaperOrders)
+            .set({ status: "CANCELED" })
+            .where(eq(brokerPaperOrders.id, result.orderId));
+          await dropUnfilledLiveTracker(alert.id, "mark_below_buy_limit");
+          console.warn(
+            `SCHWAB_BUY_CANCELED_ABOVE_MARK alert=${alert.id} limit=${fill.toFixed(2)} mark=${markNow.toFixed(2)}`,
+          );
+          return "canceled";
+        };
         let terminal = false;
         for (let i = 0; i < 8; i++) {
           await new Promise<void>((r) => setTimeout(r, 1000));
           const polled = await fetchSchwabOrderStatus(userId, result.orderId);
           if (!polled) continue;
+          if (!polled.filled && !polled.rejected && i > 0) {
+            const pulled = await pullIfMarkDropped();
+            if (pulled === "canceled") {
+              terminal = true;
+              break;
+            }
+          }
           if (polled.rejected || polled.filled) {
             await db
               .update(brokerPaperOrders)
@@ -3394,8 +3512,16 @@ async function maybeAutoPaperOrderFromAlert(alert: {
           void (async () => {
             for (let i = 0; i < 120; i++) {
               await new Promise<void>((r) => setTimeout(r, 15_000));
-              const polled = await fetchSchwabOrderStatus(userId, result.orderId);
+              let polled = await fetchSchwabOrderStatus(userId, result.orderId);
               if (!polled) continue;
+              if (!polled.filled && !polled.rejected) {
+                const pulled = await pullIfMarkDropped();
+                if (pulled === "canceled") return;
+                if (pulled !== "filled") continue;
+                const again = await fetchSchwabOrderStatus(userId, result.orderId);
+                if (!again?.filled) continue;
+                polled = again;
+              }
               if (polled.filled) {
                 await db
                   .update(brokerPaperOrders)
@@ -11160,9 +11286,16 @@ async function buildEmitTradeWithExecution(
           });
           }
         } else {
+          const shown = await openCardMark({
+            alertId: Number(pos.alertId ?? 0),
+            entryTime: (pos as { entryTime?: Date | string | null }).entryTime,
+            entry: entryPrem,
+            mark: currentPremium,
+            pnlPct,
+          });
           await storage.updateBacktestPosition(pos.id, {
-            currentPrice: currentPremium.toFixed(2),
-            pnlPct: pnlPct.toFixed(2),
+            currentPrice: shown.premium.toFixed(2),
+            pnlPct: shown.pnlPct.toFixed(2),
           });
           if (POSITION_UPDATE_TRACE) {
             console.warn(
@@ -11241,10 +11374,18 @@ async function buildEmitTradeWithExecution(
             quoteBatch,
           );
           if (fromLive) {
+            const entryHold = parseFloat(String(p.entryPrice ?? ""));
+            const shown = await openCardMark({
+              alertId: Number(p.alertId ?? 0),
+              entryTime: p.entryTime,
+              entry: entryHold,
+              mark: currentPremium,
+              pnlPct,
+            });
             return {
               ...p,
-              currentPrice: currentPremium.toFixed(2),
-              pnlPct: pnlPct.toFixed(2),
+              currentPrice: shown.premium.toFixed(2),
+              pnlPct: shown.pnlPct.toFixed(2),
             };
           }
         } catch {
