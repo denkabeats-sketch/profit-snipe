@@ -123,26 +123,24 @@ export function debitSpreadLiveMark(longLeg: SpreadLegQuote, shortLeg: SpreadLeg
 }
 
 /**
- * Journal mark for debit-spread entry booked at natural debit (long ask − short bid).
- * Same formula as entry → open P&L starts ~0%; moves when the open quote moves.
+ * Natural debit to buy the spread (long ask − short bid). This is the order price, not the
+ * Thinkorswim position mark.
  */
 export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
   return debitSpreadNaturalNet(longLeg, shortLeg);
 }
 
 /**
- * Live reprice for an open debit spread. Use the same natural quote the order paid
- * (long ask − short bid). Marking a fresh fill at the leg-mark or the exit bid
- * prints a fake loss of about 10–15% before the market has moved.
- * Fallback: mid−mid, then Schwab leg marks, then the natural exit.
+ * Open mark for a debit spread. Thinkorswim prices the position at each leg's mark
+ * (long mark − short mark). That is the number on the account, including when a new
+ * fill is already down because the mark sits under the debit that was paid.
+ * Fallback: mid−mid, then the natural exit (long bid − short ask).
  */
 export function debitSpreadRepriceMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  const journal = debitSpreadJournalMark(longLeg, shortLeg);
-  if (journal != null) return journal;
-  const mid = debitSpreadMidNet(longLeg, shortLeg);
-  if (mid != null) return mid;
   const mtm = debitSpreadLiveMark(longLeg, shortLeg);
   if (mtm != null) return mtm;
+  const mid = debitSpreadMidNet(longLeg, shortLeg);
+  if (mid != null) return mid;
   return debitSpreadNaturalMark(longLeg, shortLeg);
 }
 
