@@ -1648,8 +1648,62 @@ function schwabVerticalFillCredit(json: SchwabOrderPayload): number | null {
   const sellPx = avg(sellLeg?.legId);
   const buyPx = avg(buyLeg?.legId);
   if (sellPx == null || buyPx == null) return null;
-  const net = sellPx - buyPx;
+  const opening = legs.some((leg) => String(leg.instruction ?? "").toUpperCase().includes("OPEN"));
+  // Open is the debit paid (buy minus sell). Close is the credit received (sell minus buy).
+  // SPCX on Nov 4 filled at a $1.32 debit against a $1.39 limit; booking the limit showed a $24 win instead of $31.
+  const net = opening ? buyPx - sellPx : sellPx - buyPx;
   return Number.isFinite(net) && net > 0 ? schwabOrderPrice(net) : null;
+}
+
+/** Write the Schwab execution onto the order and the tracker so P&L is cash, not the limit. */
+async function applySchwabExecutionToPosition(input: {
+  orderId: string;
+  alertId: number;
+  side: "BUY" | "SELL";
+  premium: number;
+}): Promise<void> {
+  const px = schwabOrderPrice(input.premium);
+  if (!(px > 0) || !Number.isFinite(input.alertId) || input.alertId <= 0) return;
+  await db
+    .update(brokerPaperOrders)
+    .set({ status: "FILLED", fillPrice: px.toFixed(2) })
+    .where(eq(brokerPaperOrders.id, input.orderId));
+  const [pos] = await db
+    .select()
+    .from(backtestPositions)
+    .where(eq(backtestPositions.alertId, input.alertId))
+    .limit(1);
+  if (!pos) return;
+  if (input.side === "BUY") {
+    const closed = String(pos.status ?? "").toUpperCase() === "CLOSED";
+    const oldEntry = parseFloat(String(pos.entryPrice ?? ""));
+    const mark = parseFloat(String(closed ? (pos.exitPrice ?? pos.currentPrice ?? "") : (pos.currentPrice ?? "")));
+    const markIsOldLimit = !closed && Number.isFinite(oldEntry) && Number.isFinite(mark) && Math.abs(mark - oldEntry) < 0.005;
+    const basis = markIsOldLimit ? px : (Number.isFinite(mark) && mark > 0 ? mark : px);
+    const pnl = ((basis - px) / px) * 100;
+    await db
+      .update(backtestPositions)
+      .set({
+        entryPrice: px.toFixed(2),
+        pnlPct: pnl.toFixed(2),
+        ...(closed ? {} : { currentPrice: basis.toFixed(2) }),
+      })
+      .where(eq(backtestPositions.id, pos.id));
+    return;
+  }
+  const entry = parseFloat(String(pos.entryPrice ?? ""));
+  const pnl = Number.isFinite(entry) && entry > 0 ? ((px - entry) / entry) * 100 : 0;
+  await db
+    .update(backtestPositions)
+    .set({
+      exitPrice: px.toFixed(2),
+      currentPrice: px.toFixed(2),
+      pnlPct: pnl.toFixed(2),
+      status: "CLOSED",
+      exitReason: pos.exitReason ?? "MANUAL",
+      exitTime: pos.exitTime ?? new Date(),
+    })
+    .where(eq(backtestPositions.id, pos.id));
 }
 
 async function fetchSchwabOrderStatus(
@@ -1675,6 +1729,57 @@ async function fetchSchwabOrderStatus(
     };
   } catch {
     return null;
+  }
+}
+
+const schwabExecutionSyncedOrderIds = new Set<string>();
+let lastExecutionSyncMs = 0;
+
+/** Replace limit prices with Schwab's actual spread fills so tracker dollars match the account. */
+async function syncSchwabExecutionPrices(): Promise<void> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  const now = Date.now();
+  if (now - lastExecutionSyncMs < 20_000) return;
+  lastExecutionSyncMs = now;
+  const userId = await resolveSchwabExecUserIdAsync();
+  if (!userId) return;
+  const positions = await db.select({ alertId: backtestPositions.alertId }).from(backtestPositions);
+  const alertIds = positions.map((p) => Number(p.alertId)).filter((id) => Number.isFinite(id) && id > 0);
+  if (alertIds.length === 0) return;
+  const orders = await db
+    .select()
+    .from(brokerPaperOrders)
+    .where(inArray(brokerPaperOrders.sourceAlertId, alertIds));
+  const ranked = [...orders].sort((a, b) => {
+    const aBuy = String(a.side ?? "").toUpperCase() === "BUY" ? 0 : 1;
+    const bBuy = String(b.side ?? "").toUpperCase() === "BUY" ? 0 : 1;
+    return aBuy - bBuy;
+  });
+  for (const row of ranked) {
+    const orderId = String(row.id);
+    if (!/^\d+$/.test(orderId) || schwabExecutionSyncedOrderIds.has(orderId)) continue;
+    const st = String(row.status ?? "").toUpperCase();
+    if (st === "REJECTED" || st === "CANCELED" || st === "CANCELLED" || st === "EXPIRED") {
+      schwabExecutionSyncedOrderIds.add(orderId);
+      continue;
+    }
+    const polled = await fetchSchwabOrderStatus(userId, orderId);
+    if (!polled) continue;
+    if (!polled.filled || polled.fillPrice == null) {
+      if (polled.rejected) schwabExecutionSyncedOrderIds.add(orderId);
+      continue;
+    }
+    const side = String(row.side ?? "").toUpperCase() === "SELL" ? "SELL" : "BUY";
+    await applySchwabExecutionToPosition({
+      orderId,
+      alertId: Number(row.sourceAlertId),
+      side,
+      premium: polled.fillPrice,
+    });
+    schwabExecutionSyncedOrderIds.add(orderId);
+    console.warn(
+      `SCHWAB_FILL_SYNC order=${orderId} alert=${row.sourceAlertId} side=${side} premium=${polled.fillPrice.toFixed(2)}`,
+    );
   }
 }
 
@@ -3241,8 +3346,8 @@ async function maybeAutoPaperOrderFromAlert(alert: {
         console.warn(
           `SCHWAB_AUTO_ORDER alert=${alert.id} ok=true orderId=${result.orderId} status=${result.status} limit=${result.limitPrice}`,
         );
-        const placeProtectivesIfFilled = async (filled: boolean) => {
-          if (!filled) return;
+        const placeProtectivesIfFilled = async (entryDebit: number) => {
+          if (!(entryDebit > 0)) return;
           await ensureSchwabGtcProtectives({
             userId,
             sourceAlertId: alert.id,
@@ -3252,7 +3357,7 @@ async function maybeAutoPaperOrderFromAlert(alert: {
             shortStrike: shortK,
             expirationDate: expiry,
             quantity: qty,
-            entryDebit: fill,
+            entryDebit,
           });
         };
         let terminal = false;
@@ -3271,7 +3376,15 @@ async function maybeAutoPaperOrderFromAlert(alert: {
             if (polled.rejected) {
               await dropUnfilledLiveTracker(alert.id, `schwab_rejected:${polled.status}`);
             } else {
-              await placeProtectivesIfFilled(true);
+              if (polled.fillPrice != null) {
+                await applySchwabExecutionToPosition({
+                  orderId: result.orderId,
+                  alertId: alert.id,
+                  side: "BUY",
+                  premium: polled.fillPrice,
+                });
+              }
+              await placeProtectivesIfFilled(polled.fillPrice ?? fill);
             }
             terminal = true;
             break;
@@ -3288,7 +3401,15 @@ async function maybeAutoPaperOrderFromAlert(alert: {
                   .update(brokerPaperOrders)
                   .set({ status: "FILLED" })
                   .where(eq(brokerPaperOrders.id, result.orderId));
-                await placeProtectivesIfFilled(true);
+                if (polled.fillPrice != null) {
+                  await applySchwabExecutionToPosition({
+                    orderId: result.orderId,
+                    alertId: alert.id,
+                    side: "BUY",
+                    premium: polled.fillPrice,
+                  });
+                }
+                await placeProtectivesIfFilled(polled.fillPrice ?? fill);
                 return;
               }
               if (polled.rejected) {
@@ -9471,6 +9592,24 @@ async function buildEmitTradeWithExecution(
           spreadPnlBasisMidByPositionId.set(Number(bp.id), basisNatural);
           alertSpreadBasisByAlertId.set(Number(inserted.id), basisNatural);
         }
+        const [filledBuy] = await db
+          .select()
+          .from(brokerPaperOrders)
+          .where(and(
+            eq(brokerPaperOrders.sourceAlertId, inserted.id),
+            eq(brokerPaperOrders.side, "BUY"),
+            eq(brokerPaperOrders.status, "FILLED"),
+          ))
+          .limit(1);
+        const execEntry = Number(filledBuy?.fillPrice);
+        if (filledBuy && execEntry > 0) {
+          await applySchwabExecutionToPosition({
+            orderId: String(filledBuy.id),
+            alertId: inserted.id,
+            side: "BUY",
+            premium: execEntry,
+          });
+        }
       }
       console.log(
         usedDebitSpread && spreadCommitShortK != null
@@ -10702,6 +10841,11 @@ async function buildEmitTradeWithExecution(
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (LIVE_SCHWAB_ORDERS_ENABLED) {
+      try {
+        await syncSchwabExecutionPrices();
+      } catch (e) {
+        console.error(`SCHWAB_FILL_SYNC_TICK ${(e as Error).message}`);
+      }
       try {
         await syncManualSchwabCloses(await storage.getOpenBacktestPositions());
       } catch (e) {

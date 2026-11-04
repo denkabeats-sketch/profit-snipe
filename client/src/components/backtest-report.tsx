@@ -253,6 +253,28 @@ function debitOneContract(entryPremium: number | string | null | undefined): num
   return Number.isFinite(n) && n > 0 ? n * OPTION_MULTIPLIER : 0;
 }
 
+/** Cash P&L for one contract: (exit or live mark − entry) × 100. Percent is that cash divided by the debit. */
+function positionCash(p: {
+  status?: string | null;
+  entryPrice?: string | number | null;
+  exitPrice?: string | number | null;
+  currentPrice?: string | number | null;
+  pnlPct?: string | number | null;
+}): { pct: number; dollars: number } {
+  const entry = parseFloat(String(p.entryPrice ?? "0"));
+  const closed = String(p.status ?? "").toUpperCase() === "CLOSED";
+  const mark = parseFloat(String(closed ? (p.exitPrice ?? p.currentPrice ?? "") : (p.currentPrice ?? "")));
+  if (entry > 0 && Number.isFinite(mark)) {
+    const dollars = (mark - entry) * OPTION_MULTIPLIER;
+    return { dollars, pct: (dollars / (entry * OPTION_MULTIPLIER)) * 100 };
+  }
+  const pct = parseFloat(String(p.pnlPct ?? "0"));
+  return {
+    pct: Number.isFinite(pct) ? pct : 0,
+    dollars: Number.isFinite(pct) && entry > 0 ? (pct / 100) * entry * OPTION_MULTIPLIER : 0,
+  };
+}
+
 function formatInvested(n: number): string {
   return `$${Math.round(n).toLocaleString("en-US")}`;
 }
@@ -462,32 +484,28 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
   // ── Live stats ────────────────────────────────────────────────────────────
   const openPos   = positions.filter(p => p.status === "OPEN");
   const closed    = positions.filter(p => p.status === "CLOSED");
-  const openUp    = openPos.filter(p => parseFloat(p.pnlPct as string ?? "0") >= 0);
-  const openDown  = openPos.filter(p => parseFloat(p.pnlPct as string ?? "0") < 0);
-  const avgOpenUp   = openUp.length   ? openUp.reduce((s, p)   => s + parseFloat(p.pnlPct as string ?? "0"), 0) / openUp.length   : 0;
-  const avgOpenDown = openDown.length ? openDown.reduce((s, p) => s + parseFloat(p.pnlPct as string ?? "0"), 0) / openDown.length : 0;
+  const openUp    = openPos.filter(p => positionCash(p).pct >= 0);
+  const openDown  = openPos.filter(p => positionCash(p).pct < 0);
+  const avgOpenUp   = openUp.length   ? openUp.reduce((s, p)   => s + positionCash(p).pct, 0) / openUp.length   : 0;
+  const avgOpenDown = openDown.length ? openDown.reduce((s, p) => s + positionCash(p).pct, 0) / openDown.length : 0;
 
-  const winTrades  = closed.filter(p => parseFloat(p.pnlPct as string ?? "0") > 0);
-  const flatTrades = closed.filter(p => parseFloat(p.pnlPct as string ?? "0") === 0);
-  const lossTrades = closed.filter(p => parseFloat(p.pnlPct as string ?? "0") < 0);
+  const winTrades  = closed.filter(p => positionCash(p).pct > 0);
+  const flatTrades = closed.filter(p => positionCash(p).pct === 0);
+  const lossTrades = closed.filter(p => positionCash(p).pct < 0);
   const wins   = winTrades.length;
   const losses = lossTrades.length;
   const decisive  = wins + losses;
   const winRate   = decisive ? (wins   / decisive) * 100 : 0;
   const lossRate  = decisive ? (losses / decisive) * 100 : 0;
 
-  const grossGainsPct  = winTrades.reduce((s, p)  => s + parseFloat(p.pnlPct as string ?? "0"), 0);
-  const grossLossesPct = lossTrades.reduce((s, p) => s + Math.abs(parseFloat(p.pnlPct as string ?? "0")), 0);
+  const grossGainsPct  = winTrades.reduce((s, p)  => s + positionCash(p).pct, 0);
+  const grossLossesPct = lossTrades.reduce((s, p) => s + Math.abs(positionCash(p).pct), 0);
   const avgWin   = wins   ? grossGainsPct  / wins   : 0;
   const avgLoss  = losses ? -(grossLossesPct / losses) : 0;
 
-  // Dollar-based P&L and profit factor — uses the same sizing assumption
-  // (1 contract per trade, priced off entry premium) for both metrics so
-  // they can never contradict each other.
+  // Cash P&L for 1 contract: (exit − entry) × 100. Same prices drive the percent.
   function dollarPnl(p: BacktestPosition): number {
-    const pct   = parseFloat(p.pnlPct as string ?? "0") / 100;
-    const entry = parseFloat(p.entryPrice as string ?? "0");
-    return pct * entry * 100;
+    return positionCash(p).dollars;
   }
 
   const totalDollar = closed.reduce((s, p) => s + dollarPnl(p), 0);
@@ -586,7 +604,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
     const e = symClosedMap[sym];
     e.trades++;
     e.invested += debitOneContract(p.entryPrice);
-    const pnl = parseFloat(p.pnlPct as string ?? "0");
+    const pnl = positionCash(p).pct;
     if (pnl > 0) e.wins++;
     else if (pnl < 0) e.losses++;
     else e.flat++;
@@ -866,7 +884,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                         </thead>
                         <tbody>
                           {openPos.map(p => {
-                            const pnl = parseFloat(p.pnlPct as string ?? "0");
+                            const pnl = positionCash(p).pct;
                             const entry = parseFloat(p.entryPrice as string ?? "0");
                             const inv = debitOneContract(p.entryPrice);
                             const current = parseFloat(p.currentPrice as string ?? p.entryPrice as string ?? "0");
@@ -904,7 +922,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                 {Object.entries(byStrategy).map(([strat, stratPos]) => {
                   const stratWins   = stratPos.filter(p => p.exitReason === "PROFIT_TARGET").length;
                   const stratLosses = stratPos.filter(p => p.exitReason === "STOP_LOSS").length;
-                  const stratPnl    = stratPos.reduce((s, p) => s + parseFloat(p.pnlPct as string ?? "0"), 0);
+                  const stratPnl    = stratPos.reduce((s, p) => s + positionCash(p).pct, 0);
                   const stratAvg    = stratPnl / stratPos.length;
                   return (
                     <div key={strat}>
@@ -937,7 +955,7 @@ export function BacktestReport({ open, onOpenChange, isBellReport, isAdmin = fal
                           </thead>
                           <tbody>
                             {stratPos.map(p => {
-                              const pnl = parseFloat(p.pnlPct as string ?? "0");
+                              const pnl = positionCash(p).pct;
                               const displayDir = (p.optionType ?? p.direction ?? "").toUpperCase();
                               return (
                                 <tr key={p.id} className="border-t border-border/40 hover:bg-card/40">
