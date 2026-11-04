@@ -131,16 +131,18 @@ export function debitSpreadJournalMark(longLeg: SpreadLegQuote, shortLeg: Spread
 }
 
 /**
- * Live reprice for an open debit spread — same basis as Schwab Positions (leg marks).
- * Fallback: mid−mid, then natural exit (long bid − short ask). Do not use natural open
- * (long ask − short bid) here: that is the cost to buy another spread, so the book
- * stays green while the account is red.
+ * Live reprice for an open debit spread. Use the same natural quote the order paid
+ * (long ask − short bid). Marking a fresh fill at the leg-mark or the exit bid
+ * prints a fake loss of about 10–15% before the market has moved.
+ * Fallback: mid−mid, then Schwab leg marks, then the natural exit.
  */
 export function debitSpreadRepriceMark(longLeg: SpreadLegQuote, shortLeg: SpreadLegQuote): number | null {
-  const mtm = debitSpreadLiveMark(longLeg, shortLeg);
-  if (mtm != null) return mtm;
+  const journal = debitSpreadJournalMark(longLeg, shortLeg);
+  if (journal != null) return journal;
   const mid = debitSpreadMidNet(longLeg, shortLeg);
   if (mid != null) return mid;
+  const mtm = debitSpreadLiveMark(longLeg, shortLeg);
+  if (mtm != null) return mtm;
   return debitSpreadNaturalMark(longLeg, shortLeg);
 }
 
