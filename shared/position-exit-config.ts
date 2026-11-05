@@ -4,9 +4,9 @@
  *
  * Intended flow (defaults below):
  *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — the only loss exit. There is no breakeven rule.
- *   2. Pre-trail bank: peak reached the bank level but trailing is not armed yet; exit when
- *      price retraces through that bank. Singles: POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%).
- *      Debit spreads: POSITION_SPREAD_PRE_TRAIL_TAKE_PROFIT_PCT (+20%).
+ *   2. Debit spreads rest a GTC sell at the bank the moment the position is open, so a
+ *      touch of +20% fills instead of waiting for a giveback. Singles still bank on a
+ *      retrace through POSITION_PRE_TRAIL_TAKE_PROFIT_PCT (+20%).
  *   3. Trailing arms after peak ≥ the trail arm (+25% singles and debit spreads); then exit
  *      when profit gives back POSITION_TRAIL_DRAWDOWN_PCT (5 percentage points from peak).
  *      A debit-spread TARGET exit never books below +20%, including an overnight gap.

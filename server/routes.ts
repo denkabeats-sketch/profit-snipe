@@ -2328,6 +2328,12 @@ async function ensureSchwabGtcProtectives(input: {
       .from(brokerPaperOrders)
       .where(eq(brokerPaperOrders.sourceAlertId, alertId));
     const sellRows = rows.filter((r) => String(r.side ?? "").toUpperCase() === "SELL");
+    const buyFilled = rows.some(
+      (r) =>
+        String(r.side ?? "").toUpperCase() === "BUY" &&
+        String(r.status ?? "").toUpperCase() === "FILLED",
+    );
+    if (!buyFilled) return;
     if (isHoldToExpiryTrade(alertId)) {
       for (const sell of sellRows) {
         if (!/^\d+$/.test(String(sell.id))) continue;
@@ -2430,24 +2436,6 @@ async function ensureSchwabGtcProtectives(input: {
         );
         continue;
       }
-      // A GTC parked at +30% fills on the way up. Pull it so the mark can reach the trail arm.
-      if (!trailArmed && orderType === "GTC_PROFIT") {
-        const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
-        if (!canceled) {
-          console.error(
-            `SCHWAB_GTC_CAP_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — floor order is still working and will fill before the trail`,
-          );
-          return;
-        }
-        await db
-          .update(brokerPaperOrders)
-          .set({ status: "CANCELED" })
-          .where(eq(brokerPaperOrders.id, String(sell.id)));
-        console.warn(
-          `SCHWAB_GTC_CAP_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} — pulled so the trade can reach the +${cfg.spreadTrailActivatePct} trail`,
-        );
-        continue;
-      }
       if (orderType === "GTC_PROFIT" && Number.isFinite(limit) && limit + 0.05 < targetCredit) {
         const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
         if (!canceled) {
@@ -2482,8 +2470,42 @@ async function ensureSchwabGtcProtectives(input: {
       return;
     }
 
+    const placed = await submitSchwabVerticalDebitSpreadCloseOrder({
+      userId: input.userId,
+      symbol: input.symbol,
+      optionType: input.optionType,
+      longStrike: input.longStrike,
+      shortStrike: input.shortStrike,
+      expirationDate: input.expirationDate,
+      quantity: input.quantity,
+      limitNetCredit: targetCredit,
+      sourceAlertId: alertId,
+      exitReason: "PROFIT_TARGET",
+      duration: "GOOD_TILL_CANCEL",
+    });
+    if (placed.orderId) {
+      await recordPaperOrder({
+        id: placed.orderId,
+        userId: input.userId,
+        symbol: input.symbol,
+        side: "SELL",
+        quantity: input.quantity,
+        orderType: "GTC_PROFIT",
+        limitPrice: placed.limitPrice,
+        status: placed.ok ? placed.status : "REJECTED",
+        fillPrice: placed.limitPrice,
+        createdAt: new Date().toISOString(),
+        sourceAlertId: alertId,
+      });
+    }
+    if (!placed.ok) {
+      console.error(
+        `SCHWAB_GTC_PROFIT_FAIL alert=${alertId} symbol=${input.symbol} floor=${targetCredit} status=${placed.status}`,
+      );
+      return;
+    }
     console.warn(
-      `SCHWAB_GTC_NO_CAP alert=${alertId} symbol=${input.symbol} floor=${targetCredit} arm=${cfg.spreadTrailActivatePct} — no resting floor order, the trail can arm`,
+      `SCHWAB_GTC_PROFIT_WORKING alert=${alertId} symbol=${input.symbol} orderId=${placed.orderId} floor=${targetCredit} — sell is working at +${cfg.spreadPreTrailTakeProfitPct}%`,
     );
   } catch (e) {
     console.error(`SCHWAB_GTC_PROTECT_FAIL alert=${alertId} ${(e as Error).message}`);
@@ -2503,6 +2525,7 @@ async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
   limitNetCredit: number;
   sourceAlertId: number;
   exitReason: string;
+  duration?: "DAY" | "GOOD_TILL_CANCEL";
 }): Promise<SchwabOrderSubmitResult> {
   if (!BROKER_ORDER_DISPATCH_ENABLED) {
     console.warn(`SCHWAB_CLOSE_SKIP alert=${input.sourceAlertId} reason=dispatch_disconnected`);
@@ -2518,7 +2541,7 @@ async function submitSchwabVerticalDebitSpreadCloseOrder(input: {
     input.exitReason === "BREAKEVEN";
   const body = buildSchwabVerticalDebitSpreadCloseOrder({
     ...input,
-    duration: protectiveExit ? "GOOD_TILL_CANCEL" : "DAY",
+    duration: input.duration ?? (protectiveExit ? "GOOD_TILL_CANCEL" : "DAY"),
   });
   const url = `${SCHWAB_API_BASE}/accounts/${encodeURIComponent(accountHash)}/orders`;
   console.warn(
@@ -11233,9 +11256,7 @@ async function buildEmitTradeWithExecution(
               pnlPct: pnlPct.toFixed(2),
             });
           } else {
-            const sellCredit = markRounded <= floorCredit
-              ? schwabOrderPrice(Math.max(0.01, markRounded - 0.01))
-              : floorCredit;
+            const sellCredit = floorCredit;
             const bookedPnlPct = pnlAt(entryPrem, sellCredit);
             await closePositionWithBrokerExit({
               pos: pos as any,
