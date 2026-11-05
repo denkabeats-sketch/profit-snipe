@@ -2317,6 +2317,12 @@ async function ensureSchwabGtcProtectives(input: {
   if (manualCancelHoldActive(alertId)) return;
   if (gtcProtectiveInFlight.has(alertId)) return;
 
+  const cfgEarly = resolvePositionExitConfig();
+  const peakNow = Number(input.peakPnlPct ?? 0);
+  // No profit order until the spread has actually printed +20%. Parking one at entry
+  // is not the rule, and canceling it at +25% left the trail with nothing working.
+  if (peakNow + 1e-9 < cfgEarly.spreadPreTrailTakeProfitPct) return;
+
   const now = Date.now();
   const last = gtcProtectiveLastAttemptMs.get(alertId) ?? 0;
   if (now - last < 15_000) return;
@@ -2360,9 +2366,14 @@ async function ensureSchwabGtcProtectives(input: {
       );
       return;
     }
-    const cfg = resolvePositionExitConfig();
-    const targetCredit = schwabOrderPrice(Math.max(0.01, entry * (1 + cfg.spreadPreTrailTakeProfitPct / 100)));
-    const trailArmed = Number(input.peakPnlPct ?? 0) + 1e-9 >= cfg.spreadTrailActivatePct;
+    const cfg = cfgEarly;
+    const peak = peakNow;
+    const floorPct = cfg.spreadPreTrailTakeProfitPct;
+    const trailArmed = peak + 1e-9 >= cfg.spreadTrailActivatePct;
+    // At +25% the working sell is the trail: 5 points under the peak, never under +20%.
+    const exitPct = trailArmed ? Math.max(floorPct, peak - cfg.trailDrawdownPct) : floorPct;
+    const targetCredit = schwabOrderPrice(Math.max(0.01, entry * (1 + exitPct / 100)));
+    const profitOrderType = trailArmed ? "GTC_TRAIL" : "GTC_PROFIT";
     for (const sell of sellRows) {
       if (!/^\d+$/.test(String(sell.id))) continue;
       if (String(sell.status ?? "").toUpperCase() === "FILLED") {
@@ -2397,24 +2408,9 @@ async function ensureSchwabGtcProtectives(input: {
       const limit = Number(sell.limitPrice);
       const orderType = String(sell.orderType ?? "").toUpperCase();
       const profitOrder =
-        orderType === "GTC_PROFIT" || (Number.isFinite(limit) && limit + 0.01 >= entry);
-      if (trailArmed && profitOrder) {
-        const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
-        if (!canceled) {
-          console.error(
-            `SCHWAB_GTC_TRAIL_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)}`,
-          );
-          return;
-        }
-        await db
-          .update(brokerPaperOrders)
-          .set({ status: "CANCELED" })
-          .where(eq(brokerPaperOrders.id, String(sell.id)));
-        console.warn(
-          `SCHWAB_GTC_TRAIL_CANCELED alert=${alertId} symbol=${input.symbol} orderId=${sell.id} limit=${String(sell.limitPrice)} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} — trail owns the exit, floor order will not fill`,
-        );
-        continue;
-      }
+        orderType === "GTC_PROFIT" ||
+        orderType === "GTC_TRAIL" ||
+        (Number.isFinite(limit) && limit + 0.01 >= entry);
       // A sell parked at the entry price is a breakeven order. It is not a rule.
       // Cancel it so the +30% profit order can go back out.
       const flatExit =
@@ -2436,7 +2432,7 @@ async function ensureSchwabGtcProtectives(input: {
         );
         continue;
       }
-      if (orderType === "GTC_PROFIT" && Number.isFinite(limit) && limit + 0.05 < targetCredit) {
+      if (profitOrder && Number.isFinite(limit) && limit + 0.01 < targetCredit) {
         const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
         if (!canceled) {
           console.error(
@@ -2463,13 +2459,6 @@ async function ensureSchwabGtcProtectives(input: {
       return;
     }
 
-    if (trailArmed) {
-      console.warn(
-        `SCHWAB_GTC_TRAIL_OWNS alert=${alertId} symbol=${input.symbol} peak=${Number(input.peakPnlPct ?? 0).toFixed(2)} arm=${cfg.spreadTrailActivatePct} — no resting floor order`,
-      );
-      return;
-    }
-
     const placed = await submitSchwabVerticalDebitSpreadCloseOrder({
       userId: input.userId,
       symbol: input.symbol,
@@ -2490,7 +2479,7 @@ async function ensureSchwabGtcProtectives(input: {
         symbol: input.symbol,
         side: "SELL",
         quantity: input.quantity,
-        orderType: "GTC_PROFIT",
+        orderType: profitOrderType,
         limitPrice: placed.limitPrice,
         status: placed.ok ? placed.status : "REJECTED",
         fillPrice: placed.limitPrice,
@@ -2505,7 +2494,7 @@ async function ensureSchwabGtcProtectives(input: {
       return;
     }
     console.warn(
-      `SCHWAB_GTC_PROFIT_WORKING alert=${alertId} symbol=${input.symbol} orderId=${placed.orderId} floor=${targetCredit} — sell is working at +${cfg.spreadPreTrailTakeProfitPct}%`,
+      `SCHWAB_GTC_PROFIT_WORKING alert=${alertId} symbol=${input.symbol} orderId=${placed.orderId} limit=${targetCredit} exitPct=${exitPct.toFixed(2)} peak=${peak.toFixed(2)}`,
     );
   } catch (e) {
     console.error(`SCHWAB_GTC_PROTECT_FAIL alert=${alertId} ${(e as Error).message}`);
@@ -11244,38 +11233,34 @@ async function buildEmitTradeWithExecution(
           });
         } else if (
           isDebitSpreadOpen &&
-          peak + EPS >= spreadProfitFloorPct &&
-          peak + EPS < trailArmPct &&
-          pnlPct <= spreadProfitFloorPct + EPS &&
-          peak >= pnlPct + 1
+          pnlPct + EPS >= spreadProfitFloorPct &&
+          peak + EPS < trailArmPct
         ) {
           const floorCredit = schwabOrderPrice(Math.max(0.01, entryPrem * (1 + spreadProfitFloorPct / 100)));
-          if (markRounded + 0.05 < floorCredit) {
-            await storage.updateBacktestPosition(pos.id, {
-              currentPrice: currentPremium.toFixed(2),
-              pnlPct: pnlPct.toFixed(2),
-            });
-          } else {
-            const sellCredit = floorCredit;
-            const bookedPnlPct = pnlAt(entryPrem, sellCredit);
-            await closePositionWithBrokerExit({
-              pos: pos as any,
-              exitStr: sellCredit.toFixed(2),
-              pnlStr: (Number.isFinite(bookedPnlPct) ? bookedPnlPct : pnlPct).toFixed(2),
-              exitReason: "PROFIT_TARGET",
-              exitPremium: sellCredit,
-              now,
-              triggerLog:
-                `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=bank markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : "na"} floor=${spreadProfitFloorPct} peakPct=${peak.toFixed(2)}`,
-              consoleLog: `✅ Banked ${pos.optionType} ${pos.symbol} at ${spreadProfitFloorPct}% after a retrace`,
-            });
-          }
+          const sellCredit = floorCredit;
+          const bookedPnlPct = pnlAt(entryPrem, sellCredit);
+          await closePositionWithBrokerExit({
+            pos: pos as any,
+            exitStr: sellCredit.toFixed(2),
+            pnlStr: (Number.isFinite(bookedPnlPct) ? bookedPnlPct : pnlPct).toFixed(2),
+            exitReason: "PROFIT_TARGET",
+            exitPremium: sellCredit,
+            now,
+            triggerLog:
+              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=at_20 markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : "na"} floor=${spreadProfitFloorPct} peakPct=${peak.toFixed(2)}`,
+            consoleLog: `✅ Sell working ${pos.optionType} ${pos.symbol} at ${spreadProfitFloorPct}%`,
+          });
         } else if (
           inTrailingRegime &&
           pnlPct <= peak - TRAIL_PCT + EPS
         ) {
-          const exitStr = markRounded.toFixed(2);
-          const bookedPnlPct = pnlAt(entryPrem, markRounded);
+          const floorCredit = schwabOrderPrice(Math.max(0.01, entryPrem * (1 + spreadProfitFloorPct / 100)));
+          const trailCredit = schwabOrderPrice(
+            Math.max(floorCredit, entryPrem * (1 + Math.max(0, peak - TRAIL_PCT) / 100)),
+          );
+          const sellCredit = schwabOrderPrice(Math.max(floorCredit, Math.min(trailCredit, markRounded - 0.01)));
+          const exitStr = sellCredit.toFixed(2);
+          const bookedPnlPct = pnlAt(entryPrem, sellCredit);
           const pnlStr = bookedPnlPct.toFixed(2);
           if (
             isDebitSpreadOpen &&
@@ -11299,7 +11284,7 @@ async function buildEmitTradeWithExecution(
             exitStr,
             pnlStr,
             exitReason: "PROFIT_TARGET",
-            exitPremium: markRounded,
+            exitPremium: isDebitSpreadOpen && Number.isFinite(sellCredit) ? sellCredit : markRounded,
             now,
             triggerLog:
               `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=trail markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} peakPct=${peak.toFixed(2)} trailArm=${trailArmPct} giveback=${TRAIL_PCT} fromLive=${fromLive}`,
