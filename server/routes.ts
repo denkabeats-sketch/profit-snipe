@@ -8821,6 +8821,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const pnlPct = pos?.pnlPct != null ? Number(pos.pnlPct) : null;
       const outcome =
         !pos ? "UNTRACKED"
+        : String(pos.exitReason ?? "").toUpperCase() === "VOID" ? "UNTRACKED"
         : String(pos.status) === "OPEN" ? "OPEN"
         : (pnlPct ?? 0) > 0 ? "WIN"
         : (pnlPct ?? 0) < 0 ? "LOSS"
@@ -10911,11 +10912,25 @@ async function buildEmitTradeWithExecution(
       matches.sort((a, b) =>
         String(b.closeTime ?? b.enteredTime ?? "").localeCompare(String(a.closeTime ?? a.enteredTime ?? "")));
       const fillOrder = matches[0];
-      const fromExec = fillOrder ? schwabVerticalFillCredit(fillOrder) : null;
+      const alertId = Number(row.pos.alertId ?? 0);
+      if (!fillOrder) {
+        const buyFilled = alertId > 0 && (await buyFillIsBooked(alertId));
+        if (!buyFilled) {
+          await dropUnfilledLiveTracker(alertId, "rejected_buy_not_a_close");
+          console.warn(
+            `POSITION_UNFILLED_NOT_A_WIN id=${row.pos.id} alert=${alertId} symbol=${row.pos.symbol} — buy never filled, not a close`,
+          );
+          continue;
+        }
+        console.error(
+          `SCHWAB_MANUAL_FLAT_NO_PRICE position=${row.pos.id} symbol=${row.pos.symbol} — still open until a fill price is known`,
+        );
+        continue;
+      }
+      const fromExec = schwabVerticalFillCredit(fillOrder);
       const fromLimit = Number(fillOrder?.price);
-      const fromMark = Number(row.pos.currentPrice);
       const credit = fromExec
-        ?? (Number.isFinite(fromLimit) && fromLimit > 0 ? fromLimit : fromMark);
+        ?? (Number.isFinite(fromLimit) && fromLimit > 0 ? fromLimit : NaN);
       if (!Number.isFinite(credit) || credit <= 0) {
         console.error(
           `SCHWAB_MANUAL_FLAT_NO_PRICE position=${row.pos.id} symbol=${row.pos.symbol} — still open until a fill price is known`,
@@ -10930,7 +10945,6 @@ async function buildEmitTradeWithExecution(
       const closedAt = fillOrder?.closeTime ? new Date(fillOrder.closeTime) : new Date();
       const exitTime = Number.isFinite(closedAt.getTime()) ? closedAt : new Date();
       const orderId = fillOrder?.orderId != null ? String(fillOrder.orderId) : "";
-      const alertId = Number(row.pos.alertId ?? 0);
       if (/^\d+$/.test(orderId) && alertId > 0) {
         const existing = await db
           .select({ id: brokerPaperOrders.id })
