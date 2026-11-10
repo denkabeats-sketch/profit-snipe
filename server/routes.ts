@@ -3192,34 +3192,185 @@ async function dropUnfilledLiveTracker(alertId: number, reason: string): Promise
       );
       return;
     }
+    const voided = {
+      status: "CLOSED" as const,
+      exitReason: "VOID" as const,
+      exitTime: new Date(),
+      exitPrice: null,
+      pnlPct: "0",
+    };
     const closed = await db
       .update(backtestPositions)
-      .set({
-        status: "CLOSED",
-        exitReason: "VOID",
-        exitTime: new Date(),
-        pnlPct: "0",
-      })
+      .set(voided)
       .where(and(eq(backtestPositions.alertId, id), eq(backtestPositions.status, "OPEN")))
+      .returning({ id: backtestPositions.id });
+    const phantom = await db
+      .update(backtestPositions)
+      .set(voided)
+      .where(and(
+        eq(backtestPositions.alertId, id),
+        eq(backtestPositions.status, "CLOSED"),
+        sql`upper(coalesce(${backtestPositions.exitReason}, '')) <> 'VOID'`,
+      ))
       .returning({ id: backtestPositions.id });
     await db.update(optionTrades).set({ archived: true }).where(eq(optionTrades.id, id));
     console.warn(
-      `TRACKER_DROP_UNFILLED alert=${id} reason=${reason} voided=${closed.length}`,
+      `TRACKER_DROP_UNFILLED alert=${id} reason=${reason} voided=${closed.length + phantom.length}`,
     );
   } catch (e) {
     console.error(`TRACKER_DROP_UNFILLED_FAIL alert=${id} ${(e as Error).message}`);
   }
 }
 
-/** True when Schwab never accepted/filled this alert — do not keep it on the live tracker. */
+/** True unless this alert has a FILLED buy. A working or rejected order is not a position. */
 async function liveBrokerDidNotFill(alertId: number): Promise<boolean> {
   if (!LIVE_SCHWAB_ORDERS_ENABLED) return false;
+  return !(await buyFillIsBooked(alertId));
+}
+
+/**
+ * A buy that fills after the alert path returned still needs a tracker row.
+ * A closed row with no filled sell was a fake win and comes back OPEN at the fill.
+ */
+async function ensureOpenTrackerForFilledBuy(alertId: number, fillPrice: number): Promise<void> {
+  const id = Number(alertId);
+  const px = schwabOrderPrice(fillPrice);
+  if (!Number.isFinite(id) || id <= 0 || !(px > 0)) return;
+  const existing = await db
+    .select()
+    .from(backtestPositions)
+    .where(eq(backtestPositions.alertId, id))
+    .limit(1);
+  if (existing.length > 0) {
+    const pos = existing[0];
+    if (String(pos.status ?? "").toUpperCase() !== "CLOSED") return;
+    const sells = await db
+      .select({ id: brokerPaperOrders.id })
+      .from(brokerPaperOrders)
+      .where(and(
+        eq(brokerPaperOrders.sourceAlertId, id),
+        eq(brokerPaperOrders.side, "SELL"),
+        eq(brokerPaperOrders.status, "FILLED"),
+      ))
+      .limit(1);
+    if (sells.length > 0) return;
+    await db
+      .update(backtestPositions)
+      .set({
+        status: "OPEN",
+        exitReason: null,
+        exitPrice: null,
+        exitTime: null,
+        entryPrice: px.toFixed(2),
+        currentPrice: px.toFixed(2),
+        pnlPct: "0.00",
+      })
+      .where(eq(backtestPositions.id, pos.id));
+    await db.update(optionTrades).set({ archived: false }).where(eq(optionTrades.id, id));
+    console.warn(`TRACKER_REOPEN_ON_FILL alert=${id} position=${pos.id} fill=${px.toFixed(2)}`);
+    return;
+  }
+  const [trade] = await db.select().from(optionTrades).where(eq(optionTrades.id, id)).limit(1);
+  if (!trade) return;
+  const stock = parseFloat(String(trade.stockPrice ?? ""));
+  if (!Number.isFinite(stock) || stock <= 0) return;
+  const shortK = parseFloat(String(trade.shortStrikePrice ?? ""));
+  const spread = Number.isFinite(shortK) && shortK > 0;
+  await storage.insertBacktestPosition({
+    alertId: id,
+    symbol: trade.symbol,
+    direction: "LONG",
+    strategy: spread ? "DEBIT_SPREAD" : String(trade.strategy || "SINGLE"),
+    strikePrice: String(trade.strikePrice),
+    shortStrikePrice: spread ? shortK.toFixed(2) : null,
+    optionIV: String(trade.impliedVolatility),
+    expirationDate: trade.expirationDate,
+    optionType: trade.optionType,
+    stockEntryPrice: String(stock),
+    entryPrice: px.toFixed(2),
+    currentPrice: px.toFixed(2),
+    exitPrice: null,
+    exitTime: null,
+    exitReason: null,
+    pnlPct: "0.00",
+    status: "OPEN",
+    tradeDate: todayET(),
+  });
+  await db.update(optionTrades).set({ archived: false }).where(eq(optionTrades.id, id));
+  console.warn(`TRACKER_BOOKED_ON_FILL alert=${id} fill=${px.toFixed(2)}`);
+}
+
+/** Already-closed rows whose buy never filled are not wins. Working orders are left alone. */
+async function voidClosedUnfilledTrackers(): Promise<void> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  const result = await db.execute(sql`
+    UPDATE backtest_positions p
+    SET status = 'CLOSED',
+        exit_reason = 'VOID',
+        pnl_pct = '0',
+        exit_price = NULL,
+        current_price = p.entry_price
+    WHERE coalesce(p.exit_reason, '') <> 'VOID'
+      AND EXISTS (
+        SELECT 1 FROM broker_paper_orders o
+        WHERE o.source_alert_id = p.alert_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM broker_paper_orders o
+        WHERE o.source_alert_id = p.alert_id
+          AND upper(o.side) = 'BUY'
+          AND upper(o.status) = 'FILLED'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM broker_paper_orders o
+        WHERE o.source_alert_id = p.alert_id
+          AND upper(o.status) IN (
+            'FILLED','WORKING','SUBMITTED','QUEUED','ACCEPTED',
+            'PENDING_ACTIVATION','AWAITING_PARENT_ORDER','AWAITING_MANUAL_REVIEW',
+            'AWAITING_CONDITION','PENDING_CANCEL','PENDING_REPLACE'
+          )
+      )
+    RETURNING p.id
+  `);
+  const n = Array.isArray((result as any)?.rows) ? (result as any).rows.length : 0;
+  if (n > 0) console.warn(`TRACKER_VOID_UNFILLED_CLOSED count=${n}`);
+}
+
+/** Hide a tracker row when Schwab has an order for it and that buy is not FILLED. */
+async function hidePositionsWithoutFilledBuy(positions: any[]): Promise<any[]> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED || positions.length === 0) return positions;
+  const alertIds = [
+    ...new Set(
+      positions.map((p) => Number(p.alertId)).filter((id) => Number.isFinite(id) && id > 0),
+    ),
+  ];
+  if (alertIds.length === 0) return positions;
   const rows = await db
-    .select({ status: brokerPaperOrders.status })
+    .select({
+      sourceAlertId: brokerPaperOrders.sourceAlertId,
+      status: brokerPaperOrders.status,
+      side: brokerPaperOrders.side,
+    })
     .from(brokerPaperOrders)
-    .where(eq(brokerPaperOrders.sourceAlertId, alertId));
-  if (rows.length === 0) return true;
-  return !rows.some((row) => isLiveBrokerStatus(row.status));
+    .where(inArray(brokerPaperOrders.sourceAlertId, alertIds));
+  const hasOrder = new Set<number>();
+  const filledBuy = new Set<number>();
+  for (const row of rows) {
+    const id = Number(row.sourceAlertId);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    hasOrder.add(id);
+    if (
+      String(row.side ?? "").toUpperCase() === "BUY" &&
+      String(row.status ?? "").toUpperCase() === "FILLED"
+    ) {
+      filledBuy.add(id);
+    }
+  }
+  return positions.filter((p) => {
+    const id = Number(p.alertId);
+    if (!hasOrder.has(id)) return true;
+    return filledBuy.has(id);
+  });
 }
 
 async function sweepUnfilledOpenTracker<T extends { alertId?: number | null }>(
@@ -3506,6 +3657,8 @@ async function maybeAutoPaperOrderFromAlert(alert: {
             if (polled.rejected) {
               await dropUnfilledLiveTracker(alert.id, `schwab_rejected:${polled.status}`);
             } else {
+              const booked = polled.fillPrice ?? fill;
+              await ensureOpenTrackerForFilledBuy(alert.id, booked);
               if (polled.fillPrice != null) {
                 await applySchwabExecutionToPosition({
                   orderId: result.orderId,
@@ -3514,7 +3667,7 @@ async function maybeAutoPaperOrderFromAlert(alert: {
                   premium: polled.fillPrice,
                 });
               }
-              await placeProtectivesIfFilled(polled.fillPrice ?? fill);
+              await placeProtectivesIfFilled(booked);
             }
             terminal = true;
             break;
@@ -3539,6 +3692,8 @@ async function maybeAutoPaperOrderFromAlert(alert: {
                   .update(brokerPaperOrders)
                   .set({ status: "FILLED" })
                   .where(eq(brokerPaperOrders.id, result.orderId));
+                const booked = polled.fillPrice ?? fill;
+                await ensureOpenTrackerForFilledBuy(alert.id, booked);
                 if (polled.fillPrice != null) {
                   await applySchwabExecutionToPosition({
                     orderId: result.orderId,
@@ -3547,7 +3702,7 @@ async function maybeAutoPaperOrderFromAlert(alert: {
                     premium: polled.fillPrice,
                   });
                 }
-                await placeProtectivesIfFilled(polled.fillPrice ?? fill);
+                await placeProtectivesIfFilled(booked);
                 return;
               }
               if (polled.rejected) {
@@ -7755,7 +7910,9 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
                 : []),
             ))
             .limit(1);
-          if (existsOpen.length === 0) {
+          if (await liveBrokerDidNotFill(row.id)) {
+            await dropUnfilledLiveTracker(row.id, "backfill_unfilled");
+          } else if (existsOpen.length === 0) {
             await storage.insertBacktestPosition({
               alertId: row.id,
               symbol,
@@ -8819,8 +8976,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const linked = orders.map((o) => {
       const pos = posByAlertId.get(o.sourceAlertId) ?? null;
       const pnlPct = pos?.pnlPct != null ? Number(pos.pnlPct) : null;
+      const buyNeverFilled =
+        String(o.side ?? "").toUpperCase() === "BUY" &&
+        String(o.status ?? "").toUpperCase() !== "FILLED";
       const outcome =
-        !pos ? "UNTRACKED"
+        buyNeverFilled || !pos ? "UNTRACKED"
         : String(pos.exitReason ?? "").toUpperCase() === "VOID" ? "UNTRACKED"
         : String(pos.status) === "OPEN" ? "OPEN"
         : (pnlPct ?? 0) > 0 ? "WIN"
@@ -9682,7 +9842,12 @@ async function buildEmitTradeWithExecution(
       inserted.id,
     ]);
 
-    const existingOpenSameContract = await db
+    const existingForAlert = await db
+      .select({ id: backtestPositions.id })
+      .from(backtestPositions)
+      .where(eq(backtestPositions.alertId, inserted.id))
+      .limit(1);
+    const existingOpenSameContract = existingForAlert.length > 0 ? existingForAlert : await db
       .select({ id: backtestPositions.id })
       .from(backtestPositions)
       .where(
@@ -10913,15 +11078,15 @@ async function buildEmitTradeWithExecution(
         String(b.closeTime ?? b.enteredTime ?? "").localeCompare(String(a.closeTime ?? a.enteredTime ?? "")));
       const fillOrder = matches[0];
       const alertId = Number(row.pos.alertId ?? 0);
+      const buyFilled = alertId > 0 && (await buyFillIsBooked(alertId));
+      if (!buyFilled) {
+        await dropUnfilledLiveTracker(alertId, "rejected_buy_not_a_close");
+        console.warn(
+          `POSITION_UNFILLED_NOT_A_WIN id=${row.pos.id} alert=${alertId} symbol=${row.pos.symbol} — buy never filled, not a close`,
+        );
+        continue;
+      }
       if (!fillOrder) {
-        const buyFilled = alertId > 0 && (await buyFillIsBooked(alertId));
-        if (!buyFilled) {
-          await dropUnfilledLiveTracker(alertId, "rejected_buy_not_a_close");
-          console.warn(
-            `POSITION_UNFILLED_NOT_A_WIN id=${row.pos.id} alert=${alertId} symbol=${row.pos.symbol} — buy never filled, not a close`,
-          );
-          continue;
-        }
         console.error(
           `SCHWAB_MANUAL_FLAT_NO_PRICE position=${row.pos.id} symbol=${row.pos.symbol} — still open until a fill price is known`,
         );
@@ -10998,6 +11163,11 @@ async function buildEmitTradeWithExecution(
   // Live position monitor — uses shared POSITION_* env config (see GET /api/strategy/exit-settings).
   setInterval(async () => {
     if (LIVE_SCHWAB_ORDERS_ENABLED) {
+      try {
+        await voidClosedUnfilledTrackers();
+      } catch (e) {
+        console.error(`TRACKER_VOID_UNFILLED_CLOSED_FAIL ${(e as Error).message}`);
+      }
       try {
         await syncSchwabExecutionPrices();
       } catch (e) {
@@ -11340,7 +11510,8 @@ async function buildEmitTradeWithExecution(
 
   /** Live Schwab marks on read — reconnects UI polls to quotes without changing reprice math. */
   async function enrichBacktestPositionsForDisplay(positions: any[]): Promise<any[]> {
-    const filtered = positions.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
+    const visible = await hidePositionsWithoutFilledBuy(positions);
+    const filtered = visible.filter((p: any) => String(p.exitReason ?? "").toUpperCase() !== "VOID");
     const allowLive = isMarketOpen();
     tracePnlDisplaySession(allowLive);
 
