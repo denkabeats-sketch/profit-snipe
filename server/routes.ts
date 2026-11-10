@@ -3426,6 +3426,38 @@ async function voidClosedUnfilledTrackers(): Promise<void> {
   if (n > 0) console.warn(`TRACKER_VOID_UNFILLED_CLOSED count=${n}`);
 }
 
+/** A filled buy with no filled sell is still open. Booking the mark as a win is how IWM printed +5.65%. */
+async function reopenUnsoldCloses(): Promise<void> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  const result = await db.execute(sql`
+    UPDATE backtest_positions p
+    SET status = 'OPEN',
+        exit_reason = NULL,
+        exit_price = NULL,
+        exit_time = NULL,
+        pnl_pct = '0',
+        current_price = p.entry_price
+    WHERE p.status = 'CLOSED'
+      AND upper(coalesce(p.exit_reason, '')) = 'MANUAL'
+      AND p.entry_time > now() - interval '2 days'
+      AND EXISTS (
+        SELECT 1 FROM broker_paper_orders o
+        WHERE o.source_alert_id = p.alert_id
+          AND upper(o.side) = 'BUY'
+          AND upper(o.status) = 'FILLED'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM broker_paper_orders o
+        WHERE o.source_alert_id = p.alert_id
+          AND upper(o.side) = 'SELL'
+          AND upper(o.status) = 'FILLED'
+      )
+    RETURNING p.id, p.symbol
+  `);
+  const rows = Array.isArray((result as any)?.rows) ? (result as any).rows : [];
+  if (rows.length > 0) console.warn(`TRACKER_REOPEN_UNSOLD count=${rows.length}`);
+}
+
 /** Hide a tracker row when Schwab has an order for it and that buy is not FILLED. */
 async function hidePositionsWithoutFilledBuy(positions: any[]): Promise<any[]> {
   if (!LIVE_SCHWAB_ORDERS_ENABLED || positions.length === 0) return positions;
@@ -11255,6 +11287,7 @@ async function buildEmitTradeWithExecution(
     if (LIVE_SCHWAB_ORDERS_ENABLED) {
       try {
         await voidClosedUnfilledTrackers();
+        await reopenUnsoldCloses();
       } catch (e) {
         console.error(`TRACKER_VOID_UNFILLED_CLOSED_FAIL ${(e as Error).message}`);
       }
