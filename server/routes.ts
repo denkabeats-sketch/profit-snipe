@@ -6238,8 +6238,11 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
           try {
             clearPendingCapitalReservations();
             sidewaysBySymbolCache.clear();
+            const keptOpen = await loadSessionOpenSnapshot(etDate);
             const freshRecover = await fetchLivePrices();
-            sessionOpenPrices = { ...freshRecover };
+            if (!keptOpen) {
+              void restoreSessionOpensHeldForDay(etDate);
+            }
             for (const sym of Object.keys(freshRecover)) {
               const px = freshRecover[sym];
               if (typeof px === "number" && Number.isFinite(px) && px > 0) {
@@ -6262,7 +6265,12 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       sidewaysBySymbolCache.clear();
 
       const fresh = await fetchLivePrices();
-      sessionOpenPrices = { ...fresh };
+      if (getMarketMinutesSinceOpen() <= 2) {
+        sessionOpenPrices = { ...fresh };
+        await saveSessionOpenSnapshot(etDate);
+      } else {
+        void restoreSessionOpensHeldForDay(etDate);
+      }
       for (const sym of Object.keys(fresh)) {
         const px = fresh[sym];
         if (typeof px === "number" && Number.isFinite(px) && px > 0) {
@@ -6625,6 +6633,9 @@ async function updateRealPriceState(): Promise<void> {
 
   await performEtSessionResetIfNeeded();
   const etDate = getOrbFetchDate();
+  if (Object.keys(sessionOpenPrices).length === 0 && minutesSinceOpen > 2) {
+    await restoreSessionOpensHeldForDay(etDate);
+  }
   await restoreOrbBoundsFast(etDate);
 
   const prices = await fetchLivePrices();
@@ -6749,74 +6760,100 @@ let lastLiveAlertsClearAtMs = 0;
 const POST_CLEAR_SYNTHETIC_BAR_BLOCK_MS = 15 * 60 * 1000;
 
 // ── MARKET REGIME DETECTOR ──────────────────────────────────────────────────
-// SPY vs its 9:30 print. Down → puts only. Up → calls only.
-// A restart must not treat the current price as the open, or a red day looks flat and calls fire.
+// Computes the average intraday drift across all priced symbols vs. session open.
+// BULL  = avg > +band → only CALL alerts fire
+// BEAR  = avg < -band → only PUT alerts fire
+// NEUTRAL = in between → both directions allowed (band 0.5% vs old 0.2% → more time in NEUTRAL, more alerts)
 const SESSION_OPEN_SNAPSHOT_KEY = "session_open_prices_v1";
-let spyOpenIsSessionPrint = false;
-let sessionOpenSnapshotLoadedFor = "";
+let sessionOpenRestoreInFlight: Promise<void> | null = null;
 
-async function ensureSpySessionOpen(): Promise<void> {
-  const etDate = todayET();
-  if (sessionOpenSnapshotLoadedFor === etDate && spyOpenIsSessionPrint && sessionOpenPrices["SPY"] > 0) return;
+async function saveSessionOpenSnapshot(etDate: string): Promise<void> {
+  const prices: Record<string, number> = {};
+  for (const [sym, px] of Object.entries(sessionOpenPrices)) {
+    if (typeof px === "number" && px > 0) prices[sym] = px;
+  }
+  if (Object.keys(prices).length === 0) return;
+  await setRuntimeStateValue(SESSION_OPEN_SNAPSHOT_KEY, JSON.stringify({ etDate, prices }));
+}
+
+async function loadSessionOpenSnapshot(etDate: string): Promise<boolean> {
   try {
     const raw = await getRuntimeStateValue(SESSION_OPEN_SNAPSHOT_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { etDate?: string; spy?: number };
-      if (parsed.etDate === etDate && Number(parsed.spy) > 0) {
-        sessionOpenPrices["SPY"] = Number(parsed.spy);
-        spyOpenIsSessionPrint = true;
-        sessionOpenSnapshotLoadedFor = etDate;
-        return;
-      }
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { etDate?: string; prices?: Record<string, number> };
+    if (parsed.etDate !== etDate || !parsed.prices) return false;
+    const next: Record<string, number> = {};
+    for (const [sym, px] of Object.entries(parsed.prices)) {
+      const n = Number(px);
+      if (n > 0) next[sym] = n;
     }
+    if (Object.keys(next).length === 0) return false;
+    sessionOpenPrices = next;
+    return true;
   } catch {
-    /* read the 9:30 bar */
-  }
-  try {
-    const start = etWallTimeToUtcMs(etDate, 9, 30);
-    const end = etWallTimeToUtcMs(etDate, 9, 32);
-    const params = new URLSearchParams({
-      symbol: "SPY",
-      periodType: "day",
-      period: "1",
-      frequencyType: "minute",
-      frequency: "1",
-      needExtendedHoursData: "false",
-      startDate: String(start),
-      endDate: String(end),
-    });
-    const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
-    const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; open?: number; o?: number }> | undefined;
-    const bar = (candles ?? []).find((b) => {
-      const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
-      if (!Number.isFinite(tms)) return false;
-      const { hour, minute } = getEtHourMinute(tms);
-      return hour === 9 && minute === 30;
-    });
-    const open = Number(bar?.open ?? bar?.o);
-    if (!Number.isFinite(open) || open <= 0) return;
-    sessionOpenPrices["SPY"] = open;
-    spyOpenIsSessionPrint = true;
-    sessionOpenSnapshotLoadedFor = etDate;
-    await setRuntimeStateValue(SESSION_OPEN_SNAPSHOT_KEY, JSON.stringify({ etDate, spy: open }));
-    console.warn(`SESSION_OPEN_SPY et=${etDate} open=${open.toFixed(2)}`);
-  } catch (e) {
-    console.warn(`SESSION_OPEN_SPY_FAIL ${(e as Error).message}`);
+    return false;
   }
 }
 
+function nineThirtyCandleOpen(candles: Array<{ datetime?: number; t?: number; open?: number; o?: number }>): number | null {
+  const bar = candles.find((b) => {
+    const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
+    if (!Number.isFinite(tms)) return false;
+    const { hour, minute } = getEtHourMinute(tms);
+    return hour === 9 && minute === 30;
+  });
+  const open = Number(bar?.open ?? bar?.o);
+  return Number.isFinite(open) && open > 0 ? open : null;
+}
+
+/** The regime compares each name to the price at the open. A restart was writing the current quote over that. */
+async function restoreSessionOpensHeldForDay(etDate: string): Promise<void> {
+  if (sessionOpenRestoreInFlight) return sessionOpenRestoreInFlight;
+  sessionOpenRestoreInFlight = (async () => {
+    if (await loadSessionOpenSnapshot(etDate)) return;
+    if (getMarketMinutesSinceOpen() <= 2) return;
+    const start = etWallTimeToUtcMs(etDate, 9, 30);
+    const end = etWallTimeToUtcMs(etDate, 9, 32);
+    const opens: Record<string, number> = {};
+    for (const symbol of SYMBOLS) {
+      try {
+        const params = new URLSearchParams({
+          symbol: symbol.toUpperCase(),
+          periodType: "day",
+          period: "1",
+          frequencyType: "minute",
+          frequency: "1",
+          needExtendedHoursData: "false",
+          startDate: String(start),
+          endDate: String(end),
+        });
+        const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
+        const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; open?: number; o?: number }> | undefined;
+        const open = nineThirtyCandleOpen(candles ?? []);
+        if (open != null) opens[symbol] = open;
+      } catch {
+        /* one missing name does not change the rest of the average */
+      }
+      await sleep(150);
+    }
+    if (Object.keys(opens).length === 0) return;
+    sessionOpenPrices = opens;
+    await saveSessionOpenSnapshot(etDate);
+    console.warn(`SESSION_OPEN_RESTORED et=${etDate} symbols=${Object.keys(opens).length}`);
+  })().finally(() => {
+    sessionOpenRestoreInFlight = null;
+  });
+  return sessionOpenRestoreInFlight;
+}
+
 function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
-  const spy = livePrices["SPY"];
-  const spyOpen = sessionOpenPrices["SPY"];
-  if (spyOpenIsSessionPrint && Number.isFinite(spy) && spy > 0 && Number.isFinite(spyOpen) && spyOpen > 0) {
-    if (spy < spyOpen) return "BEAR";
-    if (spy > spyOpen) return "BULL";
-    return "NEUTRAL";
-  }
-  const orbL = lockedOrbLow["SPY"];
-  const orbH = lockedOrbHigh["SPY"];
-  if (Number.isFinite(spy) && spy > 0 && Number.isFinite(orbL) && orbL > 0 && spy < orbL) return "BEAR";
-  if (Number.isFinite(spy) && spy > 0 && Number.isFinite(orbH) && orbH > 0 && spy > orbH) return "BULL";
+  const tracked = SYMBOLS.filter(s => sessionOpenPrices[s] > 0 && livePrices[s]);
+  if (tracked.length === 0) return "NEUTRAL";
+  const drifts = tracked.map(s => (livePrices[s] - sessionOpenPrices[s]) / sessionOpenPrices[s]);
+  const avg = drifts.reduce((a, b) => a + b, 0) / drifts.length;
+  const band = 0.005;
+  if (avg < -band) return "BEAR";
+  if (avg > band) return "BULL";
   return "NEUTRAL";
 }
 
@@ -6970,7 +7007,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
   // Capture-only VIX refresh; deliberately not awaited so it cannot delay or fail a scan.
   void refreshVixContext();
   await restoreOrbBoundsFast(getOrbFetchDate());
-  await ensureSpySessionOpen();
   const cooldownCutoff = new Date(now - ALERT_COOLDOWN_MS);
   let symbolsInCooldown = new Set<string>();
   let cooldownLastEmitBySymbol = new Map<string, number>();
@@ -9366,13 +9402,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Record session-open SPY price to anchor the market bias baseline
       updateMarketBias(prices);
 
-      // Capture session-open prices at startup (best-effort; refreshed at 9:30 AM ET)
-      sessionOpenPrices = { ...prices };
+      // The open is fixed at 9:30. A later boot must not replace it with the quote at deploy time,
+      // or the existing regime average goes flat and calls fire on a down day.
+      const minsElapsed = getMarketMinutesSinceOpen();
+      const etDateForOpen = todayET();
+      if (minsElapsed <= 2) {
+        sessionOpenPrices = { ...prices };
+        await saveSessionOpenSnapshot(etDateForOpen);
+      } else {
+        const loadedOpen = await loadSessionOpenSnapshot(etDateForOpen);
+        if (!loadedOpen) void restoreSessionOpensHeldForDay(etDateForOpen);
+      }
       console.log(`📌 Session-open prices captured: ${Object.keys(sessionOpenPrices).length} symbols`);
 
       // Initialize real session high/low from current prices.
       // If we're already >15 min into the market, updateRealPriceState will lock ORB from Polygon.
-      const minsElapsed = getMarketMinutesSinceOpen();
       for (const symbol of SYMBOLS) {
         const open = prices[symbol];
         if (!open) continue;
