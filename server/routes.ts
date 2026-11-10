@@ -1382,7 +1382,8 @@ function stopExitLimitCredit(entryPrice: string | null | undefined, liveMark: nu
   const cap = stopLossCredit(entryPrice);
   const marketable = marketableProtectiveCredit("STOP_LOSS", liveMark);
   if (cap == null) return marketable;
-  if (Number.isFinite(liveMark) && liveMark + 0.02 < cap) return schwabOrderPrice(0.01);
+  // At the stop, a limit at the -50% price sits above the bid and never fills.
+  if (Number.isFinite(liveMark) && liveMark <= cap + 0.001) return schwabOrderPrice(0.01);
   return schwabOrderPrice(Math.max(0.01, Math.min(cap, marketable)));
 }
 
@@ -2130,6 +2131,7 @@ function buildSchwabVerticalDebitSpreadCloseOrder(input: {
 }
 
 const gtcProtectiveLastAttemptMs = new Map<number, number>();
+const gtcStopLastAttemptMs = new Map<number, number>();
 const gtcProtectiveInFlight = new Set<number>();
 /** After the user deletes a working order, do not send a replacement until this time. */
 const MANUAL_CANCEL_HOLD_MS = 60_000;
@@ -2297,6 +2299,90 @@ async function recordLiveSellOrder(input: {
  * A floor order that is already working is canceled so price can trade through it.
  * Once the peak has reached the trail arm, any leftover profit sell is canceled too.
  */
+/** Rest the -50% sell at Schwab as soon as the buy fills. The monitor replaces it with a bid take if price gaps through. */
+async function ensureWorkingHardStop(input: {
+  userId: number;
+  sourceAlertId: number;
+  symbol: string;
+  optionType: "CALL" | "PUT";
+  longStrike: number;
+  shortStrike: number;
+  expirationDate: string;
+  quantity: number;
+  entryDebit: number;
+  peakPnlPct?: number;
+}): Promise<void> {
+  const alertId = Number(input.sourceAlertId);
+  if (!Number.isFinite(alertId) || alertId <= 0) return;
+  if (manualCancelHoldActive(alertId)) return;
+  if (isHoldToExpiryTrade(alertId)) return;
+  const credit = stopLossCredit(String(input.entryDebit));
+  if (credit == null) return;
+  const peak = Number(input.peakPnlPct ?? 0);
+  const stopPct = resolvePositionExitConfig().stopLossPct;
+  if (Number.isFinite(peak) && peak <= stopPct) return;
+  const nowMs = Date.now();
+  if (nowMs - (gtcStopLastAttemptMs.get(alertId) ?? 0) < 15_000) return;
+  gtcStopLastAttemptMs.set(alertId, nowMs);
+  try {
+    const rows = await db
+      .select()
+      .from(brokerPaperOrders)
+      .where(eq(brokerPaperOrders.sourceAlertId, alertId));
+    const buyFilled = rows.some(
+      (r) =>
+        String(r.side ?? "").toUpperCase() === "BUY" &&
+        String(r.status ?? "").toUpperCase() === "FILLED",
+    );
+    if (!buyFilled) return;
+    const liveSell = rows.some(
+      (r) =>
+        String(r.side ?? "").toUpperCase() === "SELL" &&
+        isLiveBrokerStatus(r.status),
+    );
+    if (liveSell) return;
+    const placed = await submitSchwabVerticalDebitSpreadCloseOrder({
+      userId: input.userId,
+      symbol: input.symbol,
+      optionType: input.optionType,
+      longStrike: input.longStrike,
+      shortStrike: input.shortStrike,
+      expirationDate: input.expirationDate,
+      quantity: input.quantity,
+      limitNetCredit: credit,
+      sourceAlertId: alertId,
+      exitReason: "STOP_LOSS",
+      duration: "GOOD_TILL_CANCEL",
+    });
+    if (placed.orderId) {
+      await recordPaperOrder({
+        id: placed.orderId,
+        userId: input.userId,
+        symbol: input.symbol,
+        side: "SELL",
+        quantity: input.quantity,
+        orderType: "GTC_STOP",
+        limitPrice: placed.limitPrice,
+        status: placed.ok ? placed.status : "REJECTED",
+        fillPrice: placed.limitPrice,
+        createdAt: new Date().toISOString(),
+        sourceAlertId: alertId,
+      });
+    }
+    if (!placed.ok) {
+      console.error(
+        `SCHWAB_GTC_STOP_FAIL alert=${alertId} symbol=${input.symbol} credit=${credit} status=${placed.status}`,
+      );
+      return;
+    }
+    console.warn(
+      `SCHWAB_GTC_STOP_WORKING alert=${alertId} symbol=${input.symbol} orderId=${placed.orderId} credit=${credit}`,
+    );
+  } catch (e) {
+    console.error(`SCHWAB_GTC_STOP_FAIL alert=${alertId} ${(e as Error).message}`);
+  }
+}
+
 async function ensureSchwabGtcProtectives(input: {
   userId: number;
   sourceAlertId: number;
@@ -2321,7 +2407,11 @@ async function ensureSchwabGtcProtectives(input: {
   const peakNow = Number(input.peakPnlPct ?? 0);
   // No profit order until the spread has actually printed +20%. Parking one at entry
   // is not the rule, and canceling it at +25% left the trail with nothing working.
-  if (peakNow + 1e-9 < cfgEarly.spreadPreTrailTakeProfitPct) return;
+  // The -50% stop is separate and has to be working at Schwab the whole time.
+  if (peakNow + 1e-9 < cfgEarly.spreadPreTrailTakeProfitPct) {
+    await ensureWorkingHardStop(input);
+    return;
+  }
 
   const now = Date.now();
   const last = gtcProtectiveLastAttemptMs.get(alertId) ?? 0;
@@ -2728,7 +2818,7 @@ async function submitLiveSchwabCloseFromPosition(input: {
       const blocking = protectiveExit
         ? workingSells.filter((s) => {
             const limit = Number(s.limitPrice);
-            return !Number.isFinite(limit) || limit > neededCredit + 0.05;
+            return !Number.isFinite(limit) || limit > neededCredit + 0.01;
           })
         : trailReplacesCap
           ? workingSells.filter((s) => {
@@ -11302,6 +11392,22 @@ async function buildEmitTradeWithExecution(
           quoteBatch,
         );
         if (!fromLive) {
+          const storedPnl = parseFloat(String((pos as { pnlPct?: string | null }).pnlPct ?? ""));
+          const storedMark = parseFloat(String((pos as { currentPrice?: string | null }).currentPrice ?? ""));
+          if (Number.isFinite(storedPnl) && storedPnl <= exitCfg.stopLossPct) {
+            const exitPremiumLive = Number.isFinite(storedMark) && storedMark > 0 ? storedMark : 0.01;
+            await closePositionWithBrokerExit({
+              pos: pos as any,
+              exitStr: exitPremiumLive.toFixed(2),
+              pnlStr: storedPnl.toFixed(2),
+              exitReason: "STOP_LOSS",
+              exitPremium: exitPremiumLive,
+              now,
+              triggerLog:
+                `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${storedPnl.toFixed(2)} stop=${exitCfg.stopLossPct} fromLive=0`,
+              consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${storedPnl.toFixed(2)}% (no fresh quote, stored loss is through the stop)`,
+            });
+          }
           continue;
         }
         // LIVE TRADING SYSTEM: risk management must act on the live mark in real time. We never
