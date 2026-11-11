@@ -1812,6 +1812,59 @@ async function fetchSchwabOrderStatus(
 const schwabExecutionSyncedOrderIds = new Set<string>();
 let lastExecutionSyncMs = 0;
 
+/**
+ * A restart drops the in-memory fill watcher. A buy that fills after that has an order
+ * and no tracker row, so the position sync never sees it. PLTR 8122 sat WORKING for that reason.
+ */
+async function bookLateBuyFills(userId: number): Promise<void> {
+  const rows = await db
+    .select()
+    .from(brokerPaperOrders)
+    .where(and(
+      eq(brokerPaperOrders.side, "BUY"),
+      inArray(brokerPaperOrders.status, [
+        "WORKING",
+        "SUBMITTED",
+        "QUEUED",
+        "ACCEPTED",
+        "PENDING_ACTIVATION",
+      ]),
+      sql`${brokerPaperOrders.createdAt} > now() - interval '2 days'`,
+    ));
+  for (const row of rows) {
+    const orderId = String(row.id);
+    if (!/^\d+$/.test(orderId)) continue;
+    const polled = await fetchSchwabOrderStatus(userId, orderId);
+    if (!polled) continue;
+    const alertId = Number(row.sourceAlertId);
+    if (polled.filled) {
+      const px = polled.fillPrice ?? Number(row.limitPrice);
+      if (!(px > 0)) continue;
+      await db
+        .update(brokerPaperOrders)
+        .set({ status: "FILLED", fillPrice: px.toFixed(2) })
+        .where(eq(brokerPaperOrders.id, orderId));
+      await ensureOpenTrackerForFilledBuy(alertId, px);
+      if (polled.fillPrice != null) {
+        await applySchwabExecutionToPosition({
+          orderId,
+          alertId,
+          side: "BUY",
+          premium: polled.fillPrice,
+        });
+      }
+      console.warn(`SCHWAB_LATE_FILL_BOOKED order=${orderId} alert=${alertId} premium=${px.toFixed(2)}`);
+      continue;
+    }
+    if (polled.rejected) {
+      await db
+        .update(brokerPaperOrders)
+        .set({ status: polled.status || "CANCELED" })
+        .where(eq(brokerPaperOrders.id, orderId));
+    }
+  }
+}
+
 /** Replace limit prices with Schwab's actual spread fills so tracker dollars match the account. */
 async function syncSchwabExecutionPrices(): Promise<void> {
   if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
@@ -1820,6 +1873,7 @@ async function syncSchwabExecutionPrices(): Promise<void> {
   lastExecutionSyncMs = now;
   const userId = await resolveSchwabExecUserIdAsync();
   if (!userId) return;
+  await bookLateBuyFills(userId);
   const positions = await db.select({ alertId: backtestPositions.alertId }).from(backtestPositions);
   const alertIds = positions.map((p) => Number(p.alertId)).filter((id) => Number.isFinite(id) && id > 0);
   if (alertIds.length === 0) return;
