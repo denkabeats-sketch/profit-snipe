@@ -61,7 +61,6 @@ import {
   passesLiveQualityEmitGate,
   openingRangeWidthPct,
   LIVE_MAX_ORB_WIDTH_PCT,
-  LIVE_MAX_ORB_EXTENSION_PCT,
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
   LIVE_EMIT_SYMBOL_BLOCKLIST,
@@ -7184,16 +7183,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       breakPct = (orbLow - close5m) / orbLow;
     } else {
       b.insideOrb++;
-      return { trade: null, b, sigDelta };
-    }
-
-    // The 1% chase cap is the furthest price this candle already traded, not a spot
-    // that bounced back under the cap. SPCX wicked to 1.28% through and still filled.
-    const throughPct = isCall
-      ? ((high5m - orbHigh) / orbHigh) * 100
-      : ((orbLow - low5m) / orbLow) * 100;
-    if (throughPct > LIVE_MAX_ORB_EXTENSION_PCT) {
-      b.lateBreak++;
       return { trade: null, b, sigDelta };
     }
 
