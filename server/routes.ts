@@ -6713,19 +6713,17 @@ async function updateRealPriceState(): Promise<void> {
 // Quality thresholds — compromise between strict backtest settings and the
 // more active behavior you liked this morning.
 const MIN_DELTA        = 0.40;
-/** 1–28 days. Same-day options stay blocked in the zero_dte check. Tomorrow’s expiration is where the volume is. */
-const MIN_DTE          = 1;
+/** Wider DTE window (7–28) so spread net debits can clear the $1.00 floor on real verticals. */
+const MIN_DTE          = 7;
 const MAX_DTE          = 28;
-/** 80% so a liquid breakout is not thrown out. HOOD was ~76% and SPCX ~63% on Oct 29. Names over 80% still fail. */
-const MAX_IV           = 0.80;
+const MAX_IV           = 0.60;
 const MIN_PREMIUM      = COND_MIN_PREMIUM;
 const MIN_PREMIUM_RELAXED = COND_MIN_PREMIUM;
 const PREFERRED_MAX_PREMIUM = 2.50;
 const MAX_PREMIUM      = 5.00;
 const MIN_CONTRACT_VOLUME = COND_VOL_OI_MIN_ABS_VOL;
 const MIN_CONTRACT_OI = COND_VOL_OI_MIN_ABS_OI;
-/** 0–3% from the stock. The strike the stock just crossed is allowed. */
-const MIN_ATM_DISTANCE = 0;
+const MIN_ATM_DISTANCE = 0.01;
 const MAX_ATM_DISTANCE = 0.03;
 const MIN_STOCK_PRICE  = 25.00;
 const MIN_BREAKOUT_PCT = 0.005;
@@ -7265,7 +7263,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       console.log(`⚠️ BREAKOUT ${symbol} ${optionType} — 0 contracts (Schwab chain)`);
     }
 
-    // Contract selection: 1–28 DTE, no same-day, strike within 3% of the stock, IV at most 80%, $1–$5 premium.
+    // Contract selection guardrails (signal logic unchanged): 7–28 DTE, no 0DTE, $1+ premium/spread floor.
     const basicOk = (c: OptionChainContract) =>
       c.premium >= dynamicMinPremium && c.premium <= MAX_PREMIUM &&
       contractDte(c) >= MIN_DTE && contractDte(c) <= MAX_DTE &&
@@ -7939,7 +7937,7 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
         Math.abs(c.strikePrice - S) / S <= MAX_ATM_DISTANCE &&
         c.volume >= MIN_CONTRACT_VOLUME &&
         c.openInterest >= MIN_CONTRACT_OI &&
-        c.impliedVolatility <= 0.90 && c.impliedVolatility >= 0.05;
+        c.impliedVolatility <= MAX_IV && c.impliedVolatility >= 0.05;
 
       const qualifying = contracts.filter((c) => {
         const dte = contractDte(c);
