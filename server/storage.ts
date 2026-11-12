@@ -77,14 +77,14 @@ export class DatabaseStorage implements IStorage {
   async insertTrade(trade: typeof optionTrades.$inferInsert): Promise<OptionTradeResponse> {
     const volume = toNum(trade.volume);
     const openInterest = toNum(trade.openInterest);
+    // Scanner already enforces the entry policy. Do not hard-reject here, or
+    // storage can suppress valid alerts when live quote fields update between
+    // scan-time and insert-time.
     if (!contractPassesVolOiFilter({ volume, openInterest })) {
       const symbol = String(trade.symbol ?? "UNKNOWN");
       const optionType = String(trade.optionType ?? "UNKNOWN");
       console.warn(
-        `🚫 BLOCKED ALERT ${symbol} ${optionType} — V/OI miss (vol=${volume}, oi=${openInterest})`,
-      );
-      throw new Error(
-        `Alert rejected: vol_oi (volume ${volume} is not above open interest ${openInterest})`,
+        `⚠️ Persisting ${symbol} ${optionType} despite V/OI miss (vol=${volume}, oi=${openInterest}); scanner accepted by score.`,
       );
     }
 

@@ -142,30 +142,30 @@ const SYMBOLS = [
   // Mega-cap tech / quality growth
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   // Software / cloud
-  "CRM", "ADBE", "NOW", "NET", "SNOW",
+  "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
   // Semiconductors
-  "MU", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
+  "MU", "QCOM", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
   // Consumer / retail
   "COST", "NKE",
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
   // Broad market & index ETFs / proxies
-  "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
+  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
   // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
   "SPCX",
   // Sector / thematic ETFs
-  "XLK", "XLF", "XLU", "SMH", "TLT", "GLD", "HYG", "EEM",
+  "XLK", "XLF", "XLU", "SMH", "TLT", "GLD", "GDX", "HYG", "EEM",
   // High-momentum / growth
-  "TSLA", "PLTR", "RCL", "COIN", "APP", "ABNB",
+  "TSLA", "PLTR", "RCL", "COIN", "UBER", "APP", "ABNB", "MSTR",
   "HOOD", "RDDT", "SOFI", "RBLX", "RKLB", "HIMS",
   // Entertainment / media
   "NFLX",
   // Cybersecurity
   "CRWD", "PANW",
   // Other
-  "ARM",
+  "ARM", "PYPL",
 ];
-/** Quoted for the market-bias check only — not in SYMBOLS, never scanned or emitted. */
+/** Also quoted for the market-bias check. */
 const MARKET_BIAS_SYMBOL = "SPY";
 
 /** Live scanner + emit: 4/5 signal conditions + $150k notional (LIVE_EMIT_MIN_FILTER_HITS).
@@ -7375,7 +7375,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const eligibleHits = withHits.filter(
       (x) =>
         x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
-        contractPassesVolOiFilter(x.c) &&
         x.c.premium >= COND_MIN_PREMIUM &&
         contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
     );
@@ -7858,12 +7857,6 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
             openInterest: best.openInterest,
             premium: best.premium,
           },
-        );
-        continue;
-      }
-      if (!contractPassesVolOiFilter(best)) {
-        console.warn(
-          `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — V/OI miss (vol=${best.volume}, oi=${best.openInterest})`,
         );
         continue;
       }

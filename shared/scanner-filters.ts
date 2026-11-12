@@ -13,19 +13,9 @@ export const COND_MIN_PREMIUM = 1.0;
 export const LIVE_SPREAD_MIN_NET_DEBIT = 1.0;
 
 /**
- * Emit blocklist — tickers that lost money over the full live book (Aug–Oct 2026):
- * SPY 5W/6L, ORCL 4W/6L, GDX 2W/3L, QCOM 1W/3L, UBER 1W/2L, MSTR 0W/1L, PYPL 0W/1L.
- * XLE is blocked after the Nov 2 2026 put spread. It is also off the live scan list.
- * Blocked names never emit an alert. SPY is quoted only for the market-regime check.
+ * XLE is off the scan and never emits an alert.
  */
 export const LIVE_EMIT_SYMBOL_BLOCKLIST: ReadonlySet<string> = new Set([
-  "SPY",
-  "ORCL",
-  "GDX",
-  "QCOM",
-  "UBER",
-  "MSTR",
-  "PYPL",
   "XLE",
 ]);
 
@@ -66,18 +56,6 @@ export const LIVE_MIN_ORB_EXTENSION_PCT = 0.08;
  * mid-morning). Keep a ceiling so 3%+ verticals still get cut.
  */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 2.5;
-/**
- * The first 15 minutes already are the move when the range is this wide.
- * NOW on Oct 29 fell from $121.50 to $112.37 (7.8%) before 9:45, then a
- * 0.25% close under that low at 10:56 was treated as a fresh breakdown.
- */
-export const LIVE_MAX_ORB_WIDTH_PCT = 4;
-
-export function openingRangeWidthPct(high: number, low: number): number {
-  if (!(high > 0) || !(low > 0) || high < low) return 0;
-  const mid = (high + low) / 2;
-  return mid > 0 ? ((high - low) / mid) * 100 : 0;
-}
 
 /** Hard reject above this per-share premium ($5 → $500/contract max debit). */
 export const LIVE_MAX_EMIT_PREMIUM = 5;
@@ -105,9 +83,6 @@ export const LIVE_EMIT_MIN_GAMMA = 0.025;
  * raising to 78 keeps the cluster while dropping the mega-flow/hedge outliers above.
  */
 export const LIVE_MAX_EMIT_RANK_SCORE = 78;
-
-/** Rank floor — live book: score < 55 went 17W/13L (57%); ≥ 55 went 104W/54L. */
-export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /**
  * Alert window: 9:45 AM–12:30 PM ET.
@@ -179,11 +154,9 @@ export type LiveFlowQualityReject =
   | "premium_too_high"
   | "premium_too_low"
   | "orb_extension_high"
-  | "orb_width_high"
   | "vol_oi_too_high_emit"
   | "vol_oi_too_low_emit"
   | "rank_too_high_emit"
-  | "rank_too_low_emit"
   | "symbol_blocked"
   | "weak_gamma"
   | "orb_window"
@@ -335,10 +308,7 @@ export function passesLiveQualityEmitGate(input: {
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
   }
-  // V/OI is required even when the other filters are 4/5. Volume must be above open interest.
-  if (!contractPassesVolOiFilter({ volume: v, openInterest: input.openInterest ?? 0 })) {
-    return { ok: false, reason: "vol_oi_too_low_emit" };
-  }
+  // Blocks hedging prints (volume ≤ 0.5× open interest).
   if (volOi < LIVE_MIN_VOL_OI_EMIT_RATIO) {
     return { ok: false, reason: "vol_oi_too_low_emit" };
   }
@@ -403,7 +373,6 @@ export function pickBestFlowContract<T extends {
   const pool = withHits.filter(
     (x) =>
       x.hits >= LIVE_EMIT_MIN_FILTER_HITS &&
-      contractPassesVolOiFilter(x.c) &&
       x.c.premium >= COND_MIN_PREMIUM &&
       contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
   );
