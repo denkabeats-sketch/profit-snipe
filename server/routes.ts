@@ -2368,71 +2368,9 @@ async function ensureWorkingHardStop(input: {
   if (!Number.isFinite(alertId) || alertId <= 0) return;
   if (manualCancelHoldActive(alertId)) return;
   if (isHoldToExpiryTrade(alertId)) return;
-  const credit = stopLossCredit(String(input.entryDebit));
-  if (credit == null) return;
-  const peak = Number(input.peakPnlPct ?? 0);
-  const stopPct = resolvePositionExitConfig().stopLossPct;
-  if (Number.isFinite(peak) && peak <= stopPct) return;
-  const nowMs = Date.now();
-  if (nowMs - (gtcStopLastAttemptMs.get(alertId) ?? 0) < 15_000) return;
-  gtcStopLastAttemptMs.set(alertId, nowMs);
-  try {
-    const rows = await db
-      .select()
-      .from(brokerPaperOrders)
-      .where(eq(brokerPaperOrders.sourceAlertId, alertId));
-    const buyFilled = rows.some(
-      (r) =>
-        String(r.side ?? "").toUpperCase() === "BUY" &&
-        String(r.status ?? "").toUpperCase() === "FILLED",
-    );
-    if (!buyFilled) return;
-    const liveSell = rows.some(
-      (r) =>
-        String(r.side ?? "").toUpperCase() === "SELL" &&
-        isLiveBrokerStatus(r.status),
-    );
-    if (liveSell) return;
-    const placed = await submitSchwabVerticalDebitSpreadCloseOrder({
-      userId: input.userId,
-      symbol: input.symbol,
-      optionType: input.optionType,
-      longStrike: input.longStrike,
-      shortStrike: input.shortStrike,
-      expirationDate: input.expirationDate,
-      quantity: input.quantity,
-      limitNetCredit: credit,
-      sourceAlertId: alertId,
-      exitReason: "STOP_LOSS",
-      duration: "GOOD_TILL_CANCEL",
-    });
-    if (placed.orderId) {
-      await recordPaperOrder({
-        id: placed.orderId,
-        userId: input.userId,
-        symbol: input.symbol,
-        side: "SELL",
-        quantity: input.quantity,
-        orderType: "GTC_STOP",
-        limitPrice: placed.limitPrice,
-        status: placed.ok ? placed.status : "REJECTED",
-        fillPrice: placed.limitPrice,
-        createdAt: new Date().toISOString(),
-        sourceAlertId: alertId,
-      });
-    }
-    if (!placed.ok) {
-      console.error(
-        `SCHWAB_GTC_STOP_FAIL alert=${alertId} symbol=${input.symbol} credit=${credit} status=${placed.status}`,
-      );
-      return;
-    }
-    console.warn(
-      `SCHWAB_GTC_STOP_WORKING alert=${alertId} symbol=${input.symbol} orderId=${placed.orderId} credit=${credit}`,
-    );
-  } catch (e) {
-    console.error(`SCHWAB_GTC_STOP_FAIL alert=${alertId} ${(e as Error).message}`);
-  }
+  // A credit at half the debit is a minimum, so Schwab sells at the bid.
+  // AMZN was bought at $1.11 and sold at $0.62 the moment this order was sent.
+  return;
 }
 
 async function ensureSchwabGtcProtectives(input: {
