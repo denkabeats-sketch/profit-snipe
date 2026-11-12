@@ -10,7 +10,7 @@ export const COND_MIN_PREMIUM = 1.0;
  * $1.20 starved live IWM/ETF quotes (spread_quote_required all morning). Builder walks short
  * strikes until mid clears this floor.
  */
-export const LIVE_SPREAD_MIN_NET_DEBIT = 1.1;
+export const LIVE_SPREAD_MIN_NET_DEBIT = 1.0;
 
 /**
  * Emit blocklist — tickers that lost money over the full live book (Aug–Oct 2026):
@@ -62,10 +62,10 @@ export const LIVE_EMIT_NOTIONAL_SWEET_MAX = 400_000;
  */
 export const LIVE_MIN_ORB_EXTENSION_PCT = 0.08;
 /**
- * Blow-off cap. Alerts belong on the first close through the opening range.
- * A name already 1%+ through is a late chase, not that first candle.
+ * Blow-off cap. 1.0% rejected the actual movers (AAPL/AMZN routinely 1–2% by
+ * mid-morning). Keep a ceiling so 3%+ verticals still get cut.
  */
-export const LIVE_MAX_ORB_EXTENSION_PCT = 1.0;
+export const LIVE_MAX_ORB_EXTENSION_PCT = 2.5;
 /**
  * The first 15 minutes already are the move when the range is this wide.
  * NOW on Oct 29 fell from $121.50 to $112.37 (7.8%) before 9:45, then a
@@ -89,7 +89,7 @@ export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
  * Real momentum flow floor. 0.50× starved live NVDA/SPCX this session (flow_vol_oi_too_low_emit
  * with nothing else left to fire). 0.25× still cuts dead 0.10× hedge prints.
  */
-export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.25;
+export const LIVE_MIN_VOL_OI_EMIT_RATIO = 0.5;
 
 /** Vol/OI emit cap — avoid extreme chase prints; pick scoring still prefers 1–4×. */
 export const LIVE_MAX_VOL_OI_EMIT_RATIO = 8;
@@ -110,14 +110,12 @@ export const LIVE_MAX_EMIT_RANK_SCORE = 78;
 export const LIVE_MIN_EMIT_RANK_SCORE = 55;
 
 /**
- * Alert window: 9:45 AM–11:30 AM ET.
+ * Alert window: 9:45 AM–12:30 PM ET.
  * 9:30–9:45 is ORB only — no alerts until the opening range locks.
- * The first close through that range can happen any time before 11:30.
- * Live book: alerts after 11:30 were 19W/19L; alerts before 11:30 were 102W/48L.
- * 120 min after 9:30 = 11:30 AM ET.
+ * 180 min after 9:30 = 12:30 PM ET.
  */
 export const LIVE_MIN_MINS_SINCE_OPEN_ET = 15;
-export const LIVE_MAX_MINS_SINCE_OPEN_ET = 120;
+export const LIVE_MAX_MINS_SINCE_OPEN_ET = 180;
 
 export function contractNotionalUsd(input: {
   volume: number;
@@ -337,11 +335,8 @@ export function passesLiveQualityEmitGate(input: {
   if (orbExt > LIVE_MAX_ORB_EXTENSION_PCT) {
     return { ok: false, reason: "orb_extension_high" };
   }
-  if (openingRangeWidthPct(input.openingHigh, input.openingLow) > LIVE_MAX_ORB_WIDTH_PCT) {
-    return { ok: false, reason: "orb_width_high" };
-  }
-  // Volume has to be real. Open interest is allowed to be higher.
-  if (v < COND_VOL_OI_MIN_ABS_VOL) {
+  // V/OI is required even when the other filters are 4/5. Volume must be above open interest.
+  if (!contractPassesVolOiFilter({ volume: v, openInterest: input.openInterest ?? 0 })) {
     return { ok: false, reason: "vol_oi_too_low_emit" };
   }
   if (volOi < LIVE_MIN_VOL_OI_EMIT_RATIO) {
@@ -356,9 +351,6 @@ export function passesLiveQualityEmitGate(input: {
   }
   if (Number.isFinite(rankScore) && rankScore > LIVE_MAX_EMIT_RANK_SCORE) {
     return { ok: false, reason: "rank_too_high_emit" };
-  }
-  if (Number.isFinite(rankScore) && rankScore < LIVE_MIN_EMIT_RANK_SCORE) {
-    return { ok: false, reason: "rank_too_low_emit" };
   }
   const minsOpen =
     input.minsSinceOpenEt != null && Number.isFinite(Number(input.minsSinceOpenEt))
@@ -411,6 +403,7 @@ export function pickBestFlowContract<T extends {
   const pool = withHits.filter(
     (x) =>
       x.hits >= LIVE_EMIT_MIN_FILTER_HITS &&
+      contractPassesVolOiFilter(x.c) &&
       x.c.premium >= COND_MIN_PREMIUM &&
       contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
   );

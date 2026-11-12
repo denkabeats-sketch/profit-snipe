@@ -59,8 +59,6 @@ import {
   contractFlowPickScore,
   pickBestFlowContract,
   passesLiveQualityEmitGate,
-  openingRangeWidthPct,
-  LIVE_MAX_ORB_WIDTH_PCT,
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
   LIVE_EMIT_SYMBOL_BLOCKLIST,
@@ -2370,10 +2368,71 @@ async function ensureWorkingHardStop(input: {
   if (!Number.isFinite(alertId) || alertId <= 0) return;
   if (manualCancelHoldActive(alertId)) return;
   if (isHoldToExpiryTrade(alertId)) return;
-  // A NET_CREDIT at half the debit is a minimum, so Schwab fills it at the bid
-  // and closes a spread that is still well above the stop. PLTR was at $1.10
-  // when a $0.67 sell went out. The monitor sends the stop when the mark is there.
-  return;
+  const credit = stopLossCredit(String(input.entryDebit));
+  if (credit == null) return;
+  const peak = Number(input.peakPnlPct ?? 0);
+  const stopPct = resolvePositionExitConfig().stopLossPct;
+  if (Number.isFinite(peak) && peak <= stopPct) return;
+  const nowMs = Date.now();
+  if (nowMs - (gtcStopLastAttemptMs.get(alertId) ?? 0) < 15_000) return;
+  gtcStopLastAttemptMs.set(alertId, nowMs);
+  try {
+    const rows = await db
+      .select()
+      .from(brokerPaperOrders)
+      .where(eq(brokerPaperOrders.sourceAlertId, alertId));
+    const buyFilled = rows.some(
+      (r) =>
+        String(r.side ?? "").toUpperCase() === "BUY" &&
+        String(r.status ?? "").toUpperCase() === "FILLED",
+    );
+    if (!buyFilled) return;
+    const liveSell = rows.some(
+      (r) =>
+        String(r.side ?? "").toUpperCase() === "SELL" &&
+        isLiveBrokerStatus(r.status),
+    );
+    if (liveSell) return;
+    const placed = await submitSchwabVerticalDebitSpreadCloseOrder({
+      userId: input.userId,
+      symbol: input.symbol,
+      optionType: input.optionType,
+      longStrike: input.longStrike,
+      shortStrike: input.shortStrike,
+      expirationDate: input.expirationDate,
+      quantity: input.quantity,
+      limitNetCredit: credit,
+      sourceAlertId: alertId,
+      exitReason: "STOP_LOSS",
+      duration: "GOOD_TILL_CANCEL",
+    });
+    if (placed.orderId) {
+      await recordPaperOrder({
+        id: placed.orderId,
+        userId: input.userId,
+        symbol: input.symbol,
+        side: "SELL",
+        quantity: input.quantity,
+        orderType: "GTC_STOP",
+        limitPrice: placed.limitPrice,
+        status: placed.ok ? placed.status : "REJECTED",
+        fillPrice: placed.limitPrice,
+        createdAt: new Date().toISOString(),
+        sourceAlertId: alertId,
+      });
+    }
+    if (!placed.ok) {
+      console.error(
+        `SCHWAB_GTC_STOP_FAIL alert=${alertId} symbol=${input.symbol} credit=${credit} status=${placed.status}`,
+      );
+      return;
+    }
+    console.warn(
+      `SCHWAB_GTC_STOP_WORKING alert=${alertId} symbol=${input.symbol} orderId=${placed.orderId} credit=${credit}`,
+    );
+  } catch (e) {
+    console.error(`SCHWAB_GTC_STOP_FAIL alert=${alertId} ${(e as Error).message}`);
+  }
 }
 
 async function ensureSchwabGtcProtectives(input: {
@@ -6038,29 +6097,6 @@ async function getRecentFiveMinuteBars(symbol: string, lookbackMinutes = 60): Pr
   return out;
 }
 
-/**
- * Earliest 5-minute bar today that starts at or after 9:45 ET and closes outside the ORB.
- * That first close is the alert, whether it prints at 9:50 or later, until 11:30 AM ET.
- */
-function firstPostOrbCloseBreak(
-  bars: FiveMinBarExt[],
-  orbHigh: number,
-  orbLow: number,
-  etDate: string,
-): { callStartMs: number | null; putStartMs: number | null } {
-  let callStartMs: number | null = null;
-  let putStartMs: number | null = null;
-  for (const b of bars) {
-    if (getEtClockParts(new Date(b.t)).ymd !== etDate) continue;
-    const { hour, minute } = getEtHourMinute(b.t);
-    if (hour < 9 || (hour === 9 && minute < 45)) continue;
-    if (callStartMs == null && b.close > orbHigh) callStartMs = b.t;
-    if (putStartMs == null && b.close < orbLow) putStartMs = b.t;
-    if (callStartMs != null && putStartMs != null) break;
-  }
-  return { callStartMs, putStartMs };
-}
-
 function calcApproxVwap(bars: FiveMinBarExt[]): number | null {
   let pxVol = 0;
   let vol = 0;
@@ -6231,11 +6267,8 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
           try {
             clearPendingCapitalReservations();
             sidewaysBySymbolCache.clear();
-            const keptOpen = await loadSessionOpenSnapshot(etDate);
             const freshRecover = await fetchLivePrices();
-            if (!keptOpen) {
-              void restoreSessionOpensHeldForDay(etDate);
-            }
+            sessionOpenPrices = { ...freshRecover };
             for (const sym of Object.keys(freshRecover)) {
               const px = freshRecover[sym];
               if (typeof px === "number" && Number.isFinite(px) && px > 0) {
@@ -6258,12 +6291,7 @@ async function performEtSessionResetIfNeeded(): Promise<void> {
       sidewaysBySymbolCache.clear();
 
       const fresh = await fetchLivePrices();
-      if (getMarketMinutesSinceOpen() <= 2) {
-        sessionOpenPrices = { ...fresh };
-        await saveSessionOpenSnapshot(etDate);
-      } else {
-        void restoreSessionOpensHeldForDay(etDate);
-      }
+      sessionOpenPrices = { ...fresh };
       for (const sym of Object.keys(fresh)) {
         const px = fresh[sym];
         if (typeof px === "number" && Number.isFinite(px) && px > 0) {
@@ -6626,9 +6654,6 @@ async function updateRealPriceState(): Promise<void> {
 
   await performEtSessionResetIfNeeded();
   const etDate = getOrbFetchDate();
-  if (Object.keys(sessionOpenPrices).length === 0 && minutesSinceOpen > 2) {
-    await restoreSessionOpensHeldForDay(etDate);
-  }
   await restoreOrbBoundsFast(etDate);
 
   const prices = await fetchLivePrices();
@@ -6755,88 +6780,6 @@ const POST_CLEAR_SYNTHETIC_BAR_BLOCK_MS = 15 * 60 * 1000;
 // BULL  = avg > +band → only CALL alerts fire
 // BEAR  = avg < -band → only PUT alerts fire
 // NEUTRAL = in between → both directions allowed (band 0.5% vs old 0.2% → more time in NEUTRAL, more alerts)
-const SESSION_OPEN_SNAPSHOT_KEY = "session_open_prices_v1";
-let sessionOpenRestoreInFlight: Promise<void> | null = null;
-
-async function saveSessionOpenSnapshot(etDate: string): Promise<void> {
-  const prices: Record<string, number> = {};
-  for (const [sym, px] of Object.entries(sessionOpenPrices)) {
-    if (typeof px === "number" && px > 0) prices[sym] = px;
-  }
-  if (Object.keys(prices).length === 0) return;
-  await setRuntimeStateValue(SESSION_OPEN_SNAPSHOT_KEY, JSON.stringify({ etDate, prices }));
-}
-
-async function loadSessionOpenSnapshot(etDate: string): Promise<boolean> {
-  try {
-    const raw = await getRuntimeStateValue(SESSION_OPEN_SNAPSHOT_KEY);
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as { etDate?: string; prices?: Record<string, number> };
-    if (parsed.etDate !== etDate || !parsed.prices) return false;
-    const next: Record<string, number> = {};
-    for (const [sym, px] of Object.entries(parsed.prices)) {
-      const n = Number(px);
-      if (n > 0) next[sym] = n;
-    }
-    if (Object.keys(next).length === 0) return false;
-    sessionOpenPrices = next;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function nineThirtyCandleOpen(candles: Array<{ datetime?: number; t?: number; open?: number; o?: number }>): number | null {
-  const bar = candles.find((b) => {
-    const tms = normalizeSchwabCandleTimeMs(Number(b.datetime ?? b.t ?? 0));
-    if (!Number.isFinite(tms)) return false;
-    const { hour, minute } = getEtHourMinute(tms);
-    return hour === 9 && minute === 30;
-  });
-  const open = Number(bar?.open ?? bar?.o);
-  return Number.isFinite(open) && open > 0 ? open : null;
-}
-
-/** The regime compares each name to the price at the open. A restart was writing the current quote over that. */
-async function restoreSessionOpensHeldForDay(etDate: string): Promise<void> {
-  if (sessionOpenRestoreInFlight) return sessionOpenRestoreInFlight;
-  sessionOpenRestoreInFlight = (async () => {
-    if (await loadSessionOpenSnapshot(etDate)) return;
-    if (getMarketMinutesSinceOpen() <= 2) return;
-    const start = etWallTimeToUtcMs(etDate, 9, 30);
-    const end = etWallTimeToUtcMs(etDate, 9, 32);
-    const opens: Record<string, number> = {};
-    for (const symbol of SYMBOLS) {
-      try {
-        const params = new URLSearchParams({
-          symbol: symbol.toUpperCase(),
-          periodType: "day",
-          period: "1",
-          frequencyType: "minute",
-          frequency: "1",
-          needExtendedHoursData: "false",
-          startDate: String(start),
-          endDate: String(end),
-        });
-        const data = await fetchSchwabJsonAnyUser(`/marketdata/v1/pricehistory?${params.toString()}`);
-        const candles = (data?.candles ?? data?.results) as Array<{ datetime?: number; t?: number; open?: number; o?: number }> | undefined;
-        const open = nineThirtyCandleOpen(candles ?? []);
-        if (open != null) opens[symbol] = open;
-      } catch {
-        /* one missing name does not change the rest of the average */
-      }
-      await sleep(150);
-    }
-    if (Object.keys(opens).length === 0) return;
-    sessionOpenPrices = opens;
-    await saveSessionOpenSnapshot(etDate);
-    console.warn(`SESSION_OPEN_RESTORED et=${etDate} symbols=${Object.keys(opens).length}`);
-  })().finally(() => {
-    sessionOpenRestoreInFlight = null;
-  });
-  return sessionOpenRestoreInFlight;
-}
-
 function getMarketRegime(): "BULL" | "BEAR" | "NEUTRAL" {
   const tracked = SYMBOLS.filter(s => sessionOpenPrices[s] > 0 && livePrices[s]);
   if (tracked.length === 0) return "NEUTRAL";
@@ -7122,11 +7065,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     }
     const orbHigh = ob.high;
     const orbLow = ob.low;
-    // A wide 9:30–9:44 range already is the move. A later close through it is the end, not the start.
-    if (openingRangeWidthPct(orbHigh, orbLow) > LIVE_MAX_ORB_WIDTH_PCT) {
-      b.wideOrb++;
-      return { trade: null, b, sigDelta };
-    }
 
     // ── PRICE GATE: prefer last CLOSED 5m bar; if Schwab returns none but spot is valid, use spot as OHLC (ORB already locked).
     let lastClosedBar = await getLastFiveMinuteBar(symbol);
@@ -7174,18 +7112,6 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
       breakPct = (orbLow - close5m) / orbLow;
     } else {
       b.insideOrb++;
-      return { trade: null, b, sigDelta };
-    }
-
-    // First close through the range, at any time until 11:30 AM ET. A later candle
-    // does not alert if an earlier one already closed outside.
-    const sessionBars = await getRecentFiveMinuteBars(symbol, 420);
-    const barStartMs = breakoutBarEndMs - 5 * 60 * 1000;
-    const etDate = getEtClockParts(new Date(barStartMs)).ymd;
-    const firstBreak = firstPostOrbCloseBreak(sessionBars, orbHigh, orbLow, etDate);
-    const firstStartMs = isCall ? firstBreak.callStartMs : firstBreak.putStartMs;
-    if (firstStartMs == null || Math.abs(barStartMs - firstStartMs) >= 15_000) {
-      b.lateBreak++;
       return { trade: null, b, sigDelta };
     }
 
@@ -7511,6 +7437,7 @@ async function generateQualifiedTrades(): Promise<ScannerQualifiedTrade[]> {
     const eligibleHits = withHits.filter(
       (x) =>
         x.hits >= LIVE_ALERT_FILTER_HITS_REQUIRED &&
+        contractPassesVolOiFilter(x.c) &&
         x.c.premium >= COND_MIN_PREMIUM &&
         contractInEmitSweetSpot({ volume: x.c.volume, premium: x.c.premium }),
     );
@@ -7996,9 +7923,9 @@ async function backfillTodaysAlerts(targetEtDate?: string): Promise<BackfillResu
         );
         continue;
       }
-      if (best.volume < COND_VOL_OI_MIN_ABS_VOL) {
+      if (!contractPassesVolOiFilter(best)) {
         console.warn(
-          `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — volume ${best.volume} is below ${COND_VOL_OI_MIN_ABS_VOL}`,
+          `🚫 BLOCKED BACKFILL ${symbol} ${isCall ? "CALL" : "PUT"} — V/OI miss (vol=${best.volume}, oi=${best.openInterest})`,
         );
         continue;
       }
@@ -9393,18 +9320,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Record session-open SPY price to anchor the market bias baseline
       updateMarketBias(prices);
 
-      // The open is fixed at 9:30. A later boot must not replace it with the quote at deploy time,
-      // or the existing regime average goes flat and calls fire on a down day.
-      const minsElapsed = getMarketMinutesSinceOpen();
-      const etDateForOpen = todayET();
-      if (minsElapsed <= 2) {
-        sessionOpenPrices = { ...prices };
-        await saveSessionOpenSnapshot(etDateForOpen);
-      } else {
-        const loadedOpen = await loadSessionOpenSnapshot(etDateForOpen);
-        if (!loadedOpen) void restoreSessionOpensHeldForDay(etDateForOpen);
-      }
+      // Capture session-open prices at startup (best-effort; refreshed at 9:30 AM ET)
+      sessionOpenPrices = { ...prices };
       console.log(`📌 Session-open prices captured: ${Object.keys(sessionOpenPrices).length} symbols`);
+      const minsElapsed = getMarketMinutesSinceOpen();
 
       // Initialize real session high/low from current prices.
       // If we're already >15 min into the market, updateRealPriceState will lock ORB from Polygon.
