@@ -150,7 +150,7 @@ const SYMBOLS = [
   // Healthcare / industrials
   "HON", "JNJ", "UNH",
   // Broad market & index ETFs / proxies
-  "SPY", "QQQ", "IWM", "DIA", "SPX", "XSP", "RUT", "NDX",
+  "SPY", "QQQ", "IWM", "SPX", "XSP", "RUT", "NDX",
   // SpaceX (Space Exploration Technologies — NASDAQ: SPCX)
   "SPCX",
   // Sector / thematic ETFs

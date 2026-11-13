@@ -13,10 +13,11 @@ export const COND_MIN_PREMIUM = 1.0;
 export const LIVE_SPREAD_MIN_NET_DEBIT = 1.0;
 
 /**
- * XLE is off the scan and never emits an alert.
+ * XLE and DIA are off the scan and never emit an alert.
  */
 export const LIVE_EMIT_SYMBOL_BLOCKLIST: ReadonlySet<string> = new Set([
   "XLE",
+  "DIA",
 ]);
 
 export const COND_GAMMA_MIN = 0.02;
