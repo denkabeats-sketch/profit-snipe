@@ -142,7 +142,7 @@ const SYMBOLS = [
   // Mega-cap tech / quality growth
   "AAPL", "MSFT", "AMZN", "NVDA", "META", "GOOGL",
   // Software / cloud
-  "ORCL", "CRM", "ADBE", "NOW", "NET", "SNOW",
+  "ORCL", "CRM", "ADBE", "NET", "SNOW",
   // Semiconductors
   "MU", "QCOM", "TXN", "AMD", "AVGO", "ASML", "TSM", "SMCI",
   // Consumer / retail
