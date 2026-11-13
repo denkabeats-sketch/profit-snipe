@@ -116,7 +116,9 @@ function exitBadge(reason: string | null, pnl?: number) {
     return <span className={`${pill} bg-red-500/20 text-red-400 border-red-500/30`} title="Stop loss">STOP</span>;
   if (reason === "VOID")
     return <span className={`${pill} bg-muted/40 text-muted-foreground border-border/40`} title="Void">VOID</span>;
-  return <span className={`${pill} bg-yellow-500/20 text-yellow-400 border-yellow-500/30`} title="Open">OPEN</span>;
+  if (!reason)
+    return <span className={`${pill} bg-yellow-500/20 text-yellow-400 border-yellow-500/30`} title="Open">OPEN</span>;
+  return <span className={`${pill} bg-muted/30 text-muted-foreground border-border/50`} title="Closed">CLOSED</span>;
 }
 
 function StatCards({ cards }: { cards: { label: string; value: string; sub?: string; color: string }[] }) {
