@@ -63,6 +63,7 @@ import {
   LIVE_EMIT_MIN_FILTER_HITS,
   LIVE_EMIT_SYMBOL_BLOCKLIST,
   LIVE_MAX_EMIT_PREMIUM,
+  LIVE_MAX_MINS_SINCE_OPEN_ET,
 } from "@shared/scanner-filters";
 import {
   SCANNER_MAX_CLOSED_BAR_AGE_MS,
@@ -1810,6 +1811,40 @@ async function fetchSchwabOrderStatus(
 
 const schwabExecutionSyncedOrderIds = new Set<string>();
 let lastExecutionSyncMs = 0;
+let lastCutoffBuyCancelMs = 0;
+
+/** A buy that is still working after 12:30 ET can fill later. Cancel it. Do not touch sells. */
+async function cancelUnfilledBuysAfterCutoff(): Promise<void> {
+  if (!LIVE_SCHWAB_ORDERS_ENABLED) return;
+  if (minutesSinceMarketOpenEt(Date.now()) <= LIVE_MAX_MINS_SINCE_OPEN_ET) return;
+  const now = Date.now();
+  if (now - lastCutoffBuyCancelMs < 15_000) return;
+  lastCutoffBuyCancelMs = now;
+  const userId = await resolveSchwabExecUserIdAsync();
+  if (!userId) return;
+  const rows = await db
+    .select()
+    .from(brokerPaperOrders)
+    .where(and(
+      eq(brokerPaperOrders.side, "BUY"),
+      inArray(brokerPaperOrders.status, ["WORKING", "SUBMITTED", "QUEUED", "ACCEPTED", "PENDING_ACTIVATION"]),
+      sql`${brokerPaperOrders.createdAt} > now() - interval '2 days'`,
+    ));
+  for (const row of rows) {
+    const orderId = String(row.id);
+    if (!/^\d+$/.test(orderId)) continue;
+    const alertId = Number(row.sourceAlertId);
+    const polled = await fetchSchwabOrderStatus(userId, orderId);
+    if (polled?.filled) continue;
+    const canceled = await cancelSchwabOrder(userId, orderId, alertId);
+    if (!canceled) continue;
+    await db
+      .update(brokerPaperOrders)
+      .set({ status: "CANCELED" })
+      .where(eq(brokerPaperOrders.id, orderId));
+    console.warn(`SCHWAB_BUY_CUTOFF_CANCEL order=${orderId} alert=${alertId} — no entry after 12:30 ET`);
+  }
+}
 
 /**
  * A restart drops the in-memory fill watcher. A buy that fills after that has an order
@@ -3571,6 +3606,10 @@ async function maybeAutoPaperOrderFromAlert(alert: {
   optionType?: string | null;
   contracts?: number | null;
 }): Promise<void> {
+  if (minutesSinceMarketOpenEt(Date.now()) > LIVE_MAX_MINS_SINCE_OPEN_ET) {
+    console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=after_1230_et`);
+    return;
+  }
   schwabOrderTrace("ENTER maybeAutoPaperOrderFromAlert", {
     alertId: alert.id,
     symbol: alert.symbol,
@@ -11239,6 +11278,11 @@ async function buildEmitTradeWithExecution(
         await reopenUnsoldCloses();
       } catch (e) {
         console.error(`TRACKER_VOID_UNFILLED_CLOSED_FAIL ${(e as Error).message}`);
+      }
+      try {
+        await cancelUnfilledBuysAfterCutoff();
+      } catch (e) {
+        console.error(`SCHWAB_BUY_CUTOFF_TICK ${(e as Error).message}`);
       }
       try {
         await syncSchwabExecutionPrices();
