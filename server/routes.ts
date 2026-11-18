@@ -62,6 +62,7 @@ import {
   contractInEmitSweetSpot,
   LIVE_EMIT_MIN_FILTER_HITS,
   LIVE_EMIT_SYMBOL_BLOCKLIST,
+  LIVE_MAX_EMIT_PREMIUM,
 } from "@shared/scanner-filters";
 import {
   SCANNER_MAX_CLOSED_BAR_AGE_MS,
@@ -3677,6 +3678,12 @@ async function maybeAutoPaperOrderFromAlert(alert: {
       console.warn(`SCHWAB_ORDER_SKIP alert=${alert.id} reason=no_tos_mark — not buying above the Thinkorswim mark`);
       return;
     }
+    if (tosLimit > LIVE_MAX_EMIT_PREMIUM) {
+      console.warn(
+        `SCHWAB_ORDER_SKIP alert=${alert.id} reason=debit_above_cap limit=${tosLimit} cap=${LIVE_MAX_EMIT_PREMIUM}`,
+      );
+      return;
+    }
     fill = tosLimit;
     try {
       const result = await submitSchwabVerticalDebitSpreadOrder({
@@ -6682,8 +6689,8 @@ const MAX_DTE          = 28;
 const MAX_IV           = 0.60;
 const MIN_PREMIUM      = COND_MIN_PREMIUM;
 const MIN_PREMIUM_RELAXED = COND_MIN_PREMIUM;
-const PREFERRED_MAX_PREMIUM = 2.50;
-const MAX_PREMIUM      = 5.00;
+const PREFERRED_MAX_PREMIUM = 1.00;
+const MAX_PREMIUM      = 1.20;
 const MIN_CONTRACT_VOLUME = COND_VOL_OI_MIN_ABS_VOL;
 const MIN_CONTRACT_OI = COND_VOL_OI_MIN_ABS_OI;
 const MIN_ATM_DISTANCE = 0.01;

@@ -59,10 +59,10 @@ export const LIVE_MIN_ORB_EXTENSION_PCT = 0.08;
  */
 export const LIVE_MAX_ORB_EXTENSION_PCT = 2.5;
 
-/** Hard reject above this per-share premium ($5 → $500/contract max debit). */
-export const LIVE_MAX_EMIT_PREMIUM = 5;
+/** Hard reject above this per-share debit. $1.20 was the original cap; $5 let a $2.90 buy through. */
+export const LIVE_MAX_EMIT_PREMIUM = 1.2;
 
-/** Align soft premium quality with hard max — $1.50–$2.50 mid-net starved valid verticals. */
+/** Same ceiling. A spread net debit above $1.20 does not emit. */
 export const LIVE_EMIT_QUALITY_MAX_PREMIUM = LIVE_MAX_EMIT_PREMIUM;
 
 /**
