@@ -4,10 +4,10 @@
  *
  * Intended flow (defaults below):
  *   1. Hard stop ≈ POSITION_STOP_LOSS_PCT (-50%) — the only loss exit. There is no breakeven rule.
- *   2. Debit spreads: the +20% sell is sent when the live mark first reaches +20%.
- *      It is not parked at entry, and it is not held back until price falls through 20%.
- *   3. At +25% that working sell becomes the trail (peak minus 5 points, never under +20%).
- *      Reaching +25% does not cancel the sell and leave the trade with no order.
+ *   2. +20% does not close a debit spread and does not arm the trail.
+ *   3. Trailing arms at +25% (spreadTrailActivatePct). The position stays open.
+ *      After that, the peak keeps updating and the exit is peak minus 5 points.
+ *      A trail fill is not priced under +20%; that floor is not a hard close.
  *
  * Env vars (optional):
  *   POSITION_STOP_LOSS_PCT          default -50
@@ -78,4 +78,30 @@ export function resolvePositionExitConfig(
 /** Minimum booked P&L % for any PROFIT_TARGET exit (trail, fixed TP, pre-trail). Stop-loss unchanged. */
 export function minTakeProfitExitPct(cfg: ResolvedPositionExitConfig): number {
   return Math.max(0, cfg.preTrailTakeProfitPct);
+}
+
+/** +25% for debit spreads (arm, or floor + 5-point giveback, whichever is higher). Singles use trailActivatePct. */
+export function liveTrailArmPct(cfg: ResolvedPositionExitConfig, isDebitSpread: boolean): number {
+  if (!isDebitSpread) return cfg.trailActivatePct;
+  return Math.max(cfg.spreadTrailActivatePct, cfg.spreadPreTrailTakeProfitPct + cfg.trailDrawdownPct);
+}
+
+export type LivePositionExitAction = "hold" | "stop" | "trail";
+
+/**
+ * Live monitor decision. +20% is not an exit. The trail arms at +25% and sells on a 5-point
+ * giveback from the peak. The -50% stop is unchanged.
+ */
+export function decideLivePositionExit(input: {
+  pnlPct: number;
+  peakPct: number;
+  isDebitSpread: boolean;
+  cfg: ResolvedPositionExitConfig;
+}): LivePositionExitAction {
+  const EPS = 1e-9;
+  if (input.pnlPct <= input.cfg.stopLossPct + EPS) return "stop";
+  const arm = liveTrailArmPct(input.cfg, input.isDebitSpread);
+  const armed = !input.cfg.trailingDisabled && input.peakPct + EPS >= arm;
+  if (armed && input.pnlPct <= input.peakPct - input.cfg.trailDrawdownPct + EPS) return "trail";
+  return "hold";
 }

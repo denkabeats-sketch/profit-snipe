@@ -41,7 +41,7 @@ import {
   validateSpreadOpenQuote,
 } from "@shared/spread-math";
 import { api } from "@shared/routes";
-import { resolvePositionExitConfig, minTakeProfitExitPct } from "@shared/position-exit-config";
+import { resolvePositionExitConfig, minTakeProfitExitPct, decideLivePositionExit, liveTrailArmPct } from "@shared/position-exit-config";
 import {
   COND_MIN_PREMIUM,
   LIVE_SPREAD_MIN_NET_DEBIT,
@@ -2380,13 +2380,65 @@ async function recordLiveSellOrder(input: {
 
 /**
  * Working sells for open spreads.
- * A resting floor sell fills the moment the bid touches +20%, so the trade is gone
- * before the +25% trail can arm. Do not park that order.
- * The monitor banks +20% only after a retrace from below +25%, and after +25%
- * the trail sells a 5-point giveback and will not sell under +20%.
- * A floor order that is already working is canceled so price can trade through it.
- * Once the peak has reached the trail arm, any leftover profit sell is canceled too.
+ * +20% does not close the trade and must not leave a resting profit sell.
+ * The trail arms at +25%. After that, the working sell is peak minus 5 points
+ * and is not priced under +20%.
  */
+const prematureProfitCancelAt = new Map<number, number>();
+
+/** Drop a bot profit sell that would fill before the +25% trail arms. Stops are left working. */
+async function cancelUnarmedProfitSells(input: {
+  userId: number;
+  sourceAlertId: number;
+  entryDebit: number;
+}): Promise<void> {
+  const alertId = Number(input.sourceAlertId);
+  if (!Number.isFinite(alertId) || alertId <= 0) return;
+  if (manualCancelHoldActive(alertId) || isHoldToExpiryTrade(alertId)) return;
+  const now = Date.now();
+  const last = prematureProfitCancelAt.get(alertId) ?? 0;
+  if (now - last < 15_000) return;
+  prematureProfitCancelAt.set(alertId, now);
+  const entry = Number(input.entryDebit);
+  if (!Number.isFinite(entry) || entry <= 0) return;
+  const floorPct = resolvePositionExitConfig().spreadPreTrailTakeProfitPct;
+  const floorCredit = entry * (1 + floorPct / 100);
+  const rows = await db
+    .select()
+    .from(brokerPaperOrders)
+    .where(eq(brokerPaperOrders.sourceAlertId, alertId));
+  for (const sell of rows) {
+    if (String(sell.side ?? "").toUpperCase() !== "SELL") continue;
+    if (!/^\d+$/.test(String(sell.id))) continue;
+    const status = String(sell.status ?? "").toUpperCase();
+    if (status === "FILLED" || status === "CANCELED" || status === "REJECTED") continue;
+    if (!isLiveBrokerStatus(status)) continue;
+    const orderType = String(sell.orderType ?? "").toUpperCase();
+    if (orderType === "GTC_STOP" || orderType === "STOP") continue;
+    const limit = Number(sell.limitPrice);
+    // Only the +20% floor sell. A higher trail limit is left working.
+    const atProfitFloor =
+      Number.isFinite(limit) && limit + 0.001 >= entry && limit <= floorCredit + 0.05;
+    const profitSell =
+      atProfitFloor &&
+      (orderType === "GTC_PROFIT" || orderType === "GTC_TRAIL" || orderType === "LIMIT");
+    if (!profitSell) continue;
+    const canceled = await cancelSchwabOrder(input.userId, String(sell.id), alertId);
+    if (!canceled) {
+      console.error(
+        `SCHWAB_PROFIT_CAP_STUCK alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — +20% sell still working before the trail arms`,
+      );
+      continue;
+    }
+    await db
+      .update(brokerPaperOrders)
+      .set({ status: "CANCELED" })
+      .where(eq(brokerPaperOrders.id, String(sell.id)));
+    console.warn(
+      `SCHWAB_PROFIT_CAP_CANCELED alert=${alertId} orderId=${sell.id} limit=${String(sell.limitPrice)} — removed so +20% cannot fill before the +25% trail`,
+    );
+  }
+}
 /** Rest the -50% sell at Schwab as soon as the buy fills. The monitor replaces it with a bid take if price gaps through. */
 async function ensureWorkingHardStop(input: {
   userId: number;
@@ -2431,11 +2483,12 @@ async function ensureSchwabGtcProtectives(input: {
 
   const cfgEarly = resolvePositionExitConfig();
   const peakNow = Number(input.peakPnlPct ?? 0);
-  // No profit order until the spread has actually printed +20%. Parking one at entry
-  // is not the rule, and canceling it at +25% left the trail with nothing working.
-  // The -50% stop is separate and has to be working at Schwab the whole time.
-  if (peakNow + 1e-9 < cfgEarly.spreadPreTrailTakeProfitPct) {
+  // No profit order until the trail arms at +25%. A resting +20% sell fills as soon
+  // as the mark gets there, so the trail never starts. The -50% stop is separate.
+  const trailArmEarly = liveTrailArmPct(cfgEarly, true);
+  if (peakNow + 1e-9 < trailArmEarly) {
     await ensureWorkingHardStop(input);
+    await cancelUnarmedProfitSells(input);
     return;
   }
 
@@ -2485,11 +2538,12 @@ async function ensureSchwabGtcProtectives(input: {
     const cfg = cfgEarly;
     const peak = peakNow;
     const floorPct = cfg.spreadPreTrailTakeProfitPct;
-    const trailArmed = peak + 1e-9 >= cfg.spreadTrailActivatePct;
+    const trailArmed = peak + 1e-9 >= liveTrailArmPct(cfg, true);
+    if (!trailArmed) return;
     // At +25% the working sell is the trail: 5 points under the peak, never under +20%.
-    const exitPct = trailArmed ? Math.max(floorPct, peak - cfg.trailDrawdownPct) : floorPct;
+    const exitPct = Math.max(floorPct, peak - cfg.trailDrawdownPct);
     const targetCredit = schwabOrderPrice(Math.max(0.01, entry * (1 + exitPct / 100)));
-    const profitOrderType = trailArmed ? "GTC_TRAIL" : "GTC_PROFIT";
+    const profitOrderType = "GTC_TRAIL";
     for (const sell of sellRows) {
       if (!/^\d+$/.test(String(sell.id))) continue;
       if (String(sell.status ?? "").toUpperCase() === "FILLED") {
@@ -11354,7 +11408,6 @@ async function buildEmitTradeWithExecution(
       // miss the exit threshold by 1 ULP. 1e-9 is well below any tradable
       // price granularity but absorbs the FP error.
       const EPS = 1e-9;
-      const spreadTrailArmPct = exitCfg.spreadTrailActivatePct;
       /** Money rounding used by the UI (`normalizeClosedPositionDisplayPnl`) — TARGET must clear the floor AFTER this. */
       const money2 = (n: number) => Math.round(n * 100) / 100;
       const pnlAt = (entry: number, exit: number) =>
@@ -11462,9 +11515,13 @@ async function buildEmitTradeWithExecution(
           (pos.id != null && liveDebitSpreadShortKByPositionId.has(Number(pos.id)));
 
         const spreadProfitFloorPct = exitCfg.spreadPreTrailTakeProfitPct;
-        const trailArmPct = isDebitSpreadOpen
-          ? Math.max(spreadTrailArmPct, spreadProfitFloorPct + TRAIL_PCT)
-          : exitCfg.trailActivatePct;
+        const trailArmPct = liveTrailArmPct(exitCfg, isDebitSpreadOpen);
+        const exitAction = decideLivePositionExit({
+          pnlPct,
+          peakPct: peak,
+          isDebitSpread: isDebitSpreadOpen,
+          cfg: exitCfg,
+        });
 
         const entryPrem = parseFloat(String(pos.entryPrice ?? ""));
         const markRounded = money2(currentPremium);
@@ -11474,11 +11531,8 @@ async function buildEmitTradeWithExecution(
           ? money2(entryPrem * (1 + STOP_LOSS_PCT / 100))
           : NaN;
         const hardStopHit =
-          pnlPct <= STOP_LOSS_PCT + EPS ||
+          exitAction === "stop" ||
           (Number.isFinite(stopMark) && markRounded <= stopMark + EPS);
-
-        const inTrailingRegime =
-          !exitCfg.trailingDisabled && peak + EPS >= trailArmPct;
         const holdToExpiry = isHoldToExpiryTrade(Number(pos.alertId), Number(pos.id));
         if (holdToExpiry && schwabFilledCloseAlertIds.has(Number(pos.alertId))) {
           const sellRows = await db
@@ -11526,8 +11580,8 @@ async function buildEmitTradeWithExecution(
           continue;
         }
 
-        // Hard stop first. The only loss exit is −50%. A trade is not sold at entry
-        // after it has been green. Profit is the +20% bank or the trail after +25%.
+        // Hard stop first. The only loss exit is −50%. +20% does not close the trade.
+        // The trail arms at +25% and sells on a 5-point giveback from the peak.
         if (!holdToExpiry && hardStopHit) {
           const exitPremiumLive = markRounded;
           const markPnl =
@@ -11548,29 +11602,7 @@ async function buildEmitTradeWithExecution(
               `POSITION_STOP_TRIGGER id=${pos.id} symbol=${pos.symbol} markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${pnlStr} stop=${STOP_LOSS_PCT} fromLive=${fromLive}`,
             consoleLog: `🔴 Backtest stopped out ${pos.optionType} ${pos.symbol}: ${pnlStr}% (≤ ${STOP_LOSS_PCT}%)`,
           });
-        } else if (
-          isDebitSpreadOpen &&
-          pnlPct + EPS >= spreadProfitFloorPct &&
-          peak + EPS < trailArmPct
-        ) {
-          const floorCredit = schwabOrderPrice(Math.max(0.01, entryPrem * (1 + spreadProfitFloorPct / 100)));
-          const sellCredit = floorCredit;
-          const bookedPnlPct = pnlAt(entryPrem, sellCredit);
-          await closePositionWithBrokerExit({
-            pos: pos as any,
-            exitStr: sellCredit.toFixed(2),
-            pnlStr: (Number.isFinite(bookedPnlPct) ? bookedPnlPct : pnlPct).toFixed(2),
-            exitReason: "PROFIT_TARGET",
-            exitPremium: sellCredit,
-            now,
-            triggerLog:
-              `POSITION_PROFIT_TRIGGER id=${pos.id} symbol=${pos.symbol} kind=at_20 markPnlPct=${pnlPct.toFixed(2)} bookedPnlPct=${Number.isFinite(bookedPnlPct) ? bookedPnlPct.toFixed(2) : "na"} floor=${spreadProfitFloorPct} peakPct=${peak.toFixed(2)}`,
-            consoleLog: `✅ Sell working ${pos.optionType} ${pos.symbol} at ${spreadProfitFloorPct}%`,
-          });
-        } else if (
-          inTrailingRegime &&
-          pnlPct <= peak - TRAIL_PCT + EPS
-        ) {
+        } else if (exitAction === "trail") {
           const floorCredit = schwabOrderPrice(Math.max(0.01, entryPrem * (1 + spreadProfitFloorPct / 100)));
           const trailCredit = schwabOrderPrice(
             Math.max(floorCredit, entryPrem * (1 + Math.max(0, peak - TRAIL_PCT) / 100)),
