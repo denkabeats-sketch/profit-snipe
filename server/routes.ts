@@ -6729,7 +6729,8 @@ const MAX_IV           = 0.60;
 const MIN_PREMIUM      = COND_MIN_PREMIUM;
 const MIN_PREMIUM_RELAXED = COND_MIN_PREMIUM;
 const PREFERRED_MAX_PREMIUM = 1.00;
-const MAX_PREMIUM      = 1.20;
+/** Long-leg qualification ceiling. The $1.20 cap applies only to spread net debit (LIVE_MAX_EMIT_PREMIUM). */
+const MAX_PREMIUM      = 5.00;
 const MIN_CONTRACT_VOLUME = COND_VOL_OI_MIN_ABS_VOL;
 const MIN_CONTRACT_OI = COND_VOL_OI_MIN_ABS_OI;
 const MIN_ATM_DISTANCE = 0.01;
